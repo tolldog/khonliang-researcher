@@ -13,17 +13,19 @@ Layering:
 * ``extract_normative_claims`` is also store-free, but it does call the
   LLM via the supplied ``pool``. Use it as the building block when you
   want the transform without the cache.
-* ``distill_repo_docs`` is the cache-aware orchestrator. It calls the LLM
-  AND routes store I/O through a ``store_request`` callable so the bus
-  RPC mechanism (envelope unwrap, agent-type routing) lives in the
-  agent-side handler. Tests inject a fake store_request to exercise
-  hit/miss / error / truncated branches without bringing up the bus.
+* ``distill_repo_docs`` orchestrates cache lookup, LLM extraction and
+  publication through the selected artifact backend.
 """
 
 from __future__ import annotations
 
 import hashlib
-from typing import Any
+import json
+from typing import TYPE_CHECKING, Any
+from uuid import uuid4
+
+if TYPE_CHECKING:
+    from khonliang_bus.store_client import StoreClient
 
 
 NORMATIVE_CLAIM_PROMPT_VERSION = "v1"
@@ -68,14 +70,7 @@ DOCS:
 # scaffold + response. Tunable per-call.
 MAX_CORPUS_CHARS = 80_000
 
-# Read-side cap on cache-hit ``artifact_get`` calls. Matches the
-# bus/store HARD_MAX_CHARS=20000 ceiling (see
-# ``khonliang_bus.bus.artifacts.HARD_MAX_CHARS`` and
-# ``khonliang_store.store.local_store.HARD_MAX_CHARS``) so the requested
-# size matches what we'll actually receive. Distillations land well
-# under this (``max_tokens=3000`` ≈ 12 KB of text), so a cache hit
-# returning ``truncated=True`` is an integrity signal worth surfacing
-# rather than something to silently work around.
+# The legacy cache reader refuses a body that does not fit one window.
 _CACHE_GET_MAX_CHARS = 20_000
 
 # Sentinel distinguishing an absent body field (store contract break) from a
@@ -189,12 +184,7 @@ async def extract_normative_claims(
 
 
 def cache_artifact_id(source_sha256: str, model: str, prompt_version: str) -> str:
-    """Deterministic ``art_repodocs_<24-hex>`` id derived from the cache key.
-
-    Stable across processes — two callers asking for the same (source,
-    model, prompt_version) produce the same id, so a simple
-    ``artifact_metadata(id=...)`` is a cache lookup.
-    """
+    """Return the deterministic ID used only by the legacy artifact backend."""
     key = f"{source_sha256}|{model}|{prompt_version}".encode("utf-8")
     return f"art_repodocs_{hashlib.sha256(key).hexdigest()[:24]}"
 
@@ -203,7 +193,8 @@ async def distill_repo_docs(
     *,
     content: dict[str, str],
     pool: Any,
-    store_request: Any,
+    store_request: Any = None,
+    store_client: StoreClient | None = None,
     repo_name: str = "",
     model_role: str = "summarizer",
     prompt_version: str = NORMATIVE_CLAIM_PROMPT_VERSION,
@@ -213,17 +204,9 @@ async def distill_repo_docs(
 ) -> dict[str, Any]:
     """End-to-end: compute hash, check cache, run LLM on miss, store result.
 
-    ``store_request`` is an async callable ``(operation, args) -> envelope``
-    that routes a single store skill call. Three operations are issued:
-
-    * ``artifact_metadata`` (always, to probe the cache key)
-    * ``artifact_get`` (on cache hit, to fetch the body)
-    * ``artifact_create`` (on cache miss, after the LLM run)
-
-    The agent-side handler wires this to
-    ``agent.request(agent_type='store', operation=op, args=args)``; tests
-    pass a fake to exercise the hit / miss / error / truncated branches
-    without bringing up the bus.
+    The legacy backend uses the ``store_request(operation, args)`` callable.
+    The Store backend discovers live cache entries by producer, kind and
+    fingerprint, including imported artifacts with legacy IDs.
 
     Returns the cache shape on success:
         {
@@ -235,10 +218,8 @@ async def distill_repo_docs(
             "cache_hit": bool,
             "repo_name": str,
         }
-    Or an ``{"error": ...}`` envelope from store, surfaced verbatim. The
-    ``artifact_metadata`` "not found" error is treated as a cache miss
-    rather than surfaced; any other metadata error is a real failure and
-    aborts the call.
+    Store failures surface as explicit error envelopes. An absent cache
+    entry is a miss, not an error.
     """
     if prompt_version not in SUPPORTED_PROMPT_VERSIONS:
         return {
@@ -247,108 +228,42 @@ async def distill_repo_docs(
                 f"supported: {sorted(SUPPORTED_PROMPT_VERSIONS)}"
             ),
         }
-    source_sha256 = compute_corpus_hash(content)
+    corpus = normalize_corpus(content)
+    source_sha256 = hashlib.sha256(corpus.encode("utf-8")).hexdigest()
     # Resolve the client exactly once: the effective model determines the
     # cache key, and the same client must run the LLM on miss so the stored
     # artifact's model matches the key it's filed under.
     client = pool.get_client(model_role)
     effective_model = getattr(client, "model", model_role)
-    artifact_id = cache_artifact_id(source_sha256, effective_model, prompt_version)
-
-    cached = await store_request(
-        "artifact_metadata", {"id": artifact_id},
+    fingerprint = cache_fingerprint(
+        source_sha256=source_sha256, model=effective_model, prompt_version=prompt_version,
     )
-    cached_meta = _unwrap(cached)
-    # Fail fast on an unparseable response — a non-dict here means the
-    # store contract is broken; better to abort than mistake it for a
-    # cache miss and silently run the LLM.
-    if not isinstance(cached_meta, dict):
-        return {"error": "store returned unexpected response shape on metadata lookup"}
-    if "error" in cached_meta:
-        # "not found" is the documented cache-miss sentinel; everything
-        # else (permission, network, integrity) is a real failure and
-        # must surface — don't silently fall through to an LLM run.
-        if not _is_not_found_error(cached_meta["error"]):
-            return cached_meta
+    if store_client is None:
+        artifact_id = cache_artifact_id(source_sha256, effective_model, prompt_version)
+        cached = await _read_legacy_cache(store_request, artifact_id, fingerprint)
     else:
-        # ``artifact_id`` is a 24-hex (96-bit) truncation of the key hash, and
-        # the ``art_repodocs_`` namespace could in principle hold an artifact
-        # written for another reason or by a hash collision. Verify the stored
-        # metadata actually carries the requested (source_sha256, model,
-        # prompt_version) fingerprint before trusting its digest — a mismatch
-        # is an integrity error, not a silent wrong-content cache hit.
-        hit_meta = cached_meta.get("artifact") if isinstance(cached_meta.get("artifact"), dict) else cached_meta
-        if not fingerprint_matches(
-            hit_meta.get("metadata"),
-            cache_fingerprint(
-                source_sha256=source_sha256,
-                model=effective_model,
-                prompt_version=prompt_version,
-            ),
-        ):
-            return {
-                "error": (
-                    f"cached artifact {artifact_id} metadata does not match the "
-                    "requested (source_sha256, model, prompt_version) fingerprint; "
-                    "refusing to return a possibly-mismatched digest"
-                ),
-            }
-        body_envelope = await store_request(
-            "artifact_get",
-            {"id": artifact_id, "offset": 0, "max_chars": _CACHE_GET_MAX_CHARS},
-        )
-        body_payload = _unwrap(body_envelope)
-        # Cache hit means metadata exists. Body retrieval failures should be
-        # surfaced, not papered over with an empty-string digest — mirrors
-        # ``ingest_from_artifact``'s handling so a store regression doesn't
-        # silently leak partial content as ``cache_hit=True``.
-        if not isinstance(body_payload, dict):
-            return {"error": "store returned unexpected response shape on cache hit"}
-        if "error" in body_payload:
-            return body_payload
-        if body_payload.get("truncated") is True:
-            return {
-                "error": (
-                    f"cached distillation {artifact_id} exceeds "
-                    f"{_CACHE_GET_MAX_CHARS}-char read cap; refusing to return "
-                    "a partial digest"
-                ),
-            }
-        # Resolve the body field. The store may name it text/content/body, so
-        # tolerate all three. An entirely-absent set means the store contract
-        # changed — refuse rather than mask it with an empty-string digest. A
-        # field that is present but empty is a legitimately empty distillation
-        # and must still be returned.
-        body_field = next(
-            (body_payload[k] for k in ("text", "content", "body") if k in body_payload),
-            _MISSING,
-        )
-        if body_field is _MISSING or not isinstance(body_field, str):
-            return {
-                "error": (
-                    f"cached distillation {artifact_id} body lacks a string "
-                    "text/content/body field; refusing to return a partial digest"
-                ),
-            }
-        digest = body_field.strip()
-        meta = cached_meta.get("artifact") if isinstance(cached_meta.get("artifact"), dict) else cached_meta
+        from khonliang_bus.store_client import StoreError
+
+        from researcher.store_artifacts import _store_error
+
+        try:
+            artifact_id, cached = await _read_store_cache(store_client, producer, fingerprint)
+        except StoreError as exc:
+            return _store_error(exc)
+    if isinstance(cached, dict):
+        return cached
+    if cached is not None:
         return {
             "artifact_id": artifact_id,
-            "digest": digest,
-            "model": meta.get("metadata", {}).get("model", effective_model),
-            "prompt_version": meta.get("metadata", {}).get("prompt_version", prompt_version),
+            "digest": cached,
+            "model": effective_model,
+            "prompt_version": prompt_version,
             "source_sha256": source_sha256,
             "cache_hit": True,
-            # Reflect the *current* caller's repo_name, not the first caller's.
-            # repo_name is provenance only — it's not in the cache key (the
-            # cache is content-addressed), so identical docs ingested under a
-            # different repo legitimately hit this artifact. Echoing the stored
-            # repo_name would hand the second caller misleading provenance.
             "repo_name": repo_name,
         }
 
-    # Cache miss: run the LLM against the SAME client we keyed by.
-    corpus = normalize_corpus(content)
+    # Cache miss: run the LLM against the same client that defined the key.
     if len(corpus) > max_corpus_chars:
         raise ValueError(
             f"docs corpus is {len(corpus)} chars, exceeds max_corpus_chars="
@@ -365,49 +280,38 @@ async def distill_repo_docs(
         max_tokens=max_tokens,
     )
     digest = (raw or "").strip()
-    metadata = {
-        **cache_fingerprint(
-            source_sha256=source_sha256,
-            model=effective_model,
-            prompt_version=prompt_version,
-        ),
-        "repo_name": repo_name,
-        "file_count": len(content),
+    create_args = {
+        "kind": "researcher_distillation",
+        "title": f"docs distillation: {repo_name}" if repo_name else "docs distillation",
+        "content": digest,
+        "content_type": "text/markdown",
+        "producer": producer,
+        "metadata": {**fingerprint, "repo_name": repo_name, "file_count": len(content)},
     }
-    create_envelope = await store_request(
-        "artifact_create",
-        {
-            "id": artifact_id,
-            "kind": "researcher_distillation",
-            "title": (
-                f"docs distillation: {repo_name}"
-                if repo_name else "docs distillation"
-            ),
-            "content": digest,
-            "content_type": "text/markdown",
-            "producer": producer,
-            "metadata": metadata,
-            "source_artifacts": [],
-        },
-    )
-    create_payload = _unwrap(create_envelope)
-    # Mirror stage_payload / ingest_from_artifact: require a dict payload.
-    # A non-dict here would silently get treated as "success" without an
-    # id, masking real store-shape regressions.
-    if not isinstance(create_payload, dict):
-        return {"error": "store returned unexpected response shape on artifact_create"}
-    if "error" in create_payload:
-        return create_payload
-    # Mirror stage_payload: a create response with neither a top-level ``id``
-    # nor a nested ``artifact.id`` (and no error) is a contract break — don't
-    # fabricate success by echoing the requested id back, since the create may
-    # not have landed.
-    stored_id = (
-        create_payload.get("id")
-        or (create_payload.get("artifact") or {}).get("id")
-    )
-    if not stored_id:
-        return {"error": "store created artifact without id"}
+    if store_client is not None:
+        # This key identifies one publication attempt, not the cache row.
+        # Store can retain a replay key after eviction, so each cache miss
+        # gets a fresh suffix and can be issued a new artifact ID.
+        key = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode("utf-8")).hexdigest()
+        try:
+            created = await store_client.artifact_create(
+                **create_args, idempotency_key=f"repodocs:{key}:{uuid4().hex}",
+            )
+        except StoreError as exc:
+            return _store_error(exc)
+        stored_id = created["id"]
+    else:
+        create_envelope = await store_request(
+            "artifact_create", {**create_args, "id": artifact_id, "source_artifacts": []},
+        )
+        create_payload = _unwrap(create_envelope)
+        if not isinstance(create_payload, dict):
+            return {"error": "store returned unexpected response shape on artifact_create"}
+        if "error" in create_payload:
+            return create_payload
+        stored_id = create_payload.get("id") or (create_payload.get("artifact") or {}).get("id")
+        if not stored_id:
+            return {"error": "store created artifact without id"}
     return {
         "artifact_id": stored_id,
         "digest": digest,
@@ -417,6 +321,79 @@ async def distill_repo_docs(
         "cache_hit": False,
         "repo_name": repo_name,
     }
+
+
+async def _read_store_cache(
+    store: StoreClient, producer: str, fingerprint: dict[str, str],
+) -> tuple[str, str | None]:
+    from khonliang_bus.store_client import StoreUnavailable
+
+    from researcher.store_artifacts import _read_artifact_body
+
+    # Metadata serves as the persistent mapping. Imported legacy rows
+    # already carry this fingerprint, so they need no producer-side rewrite.
+    matches = (await store.artifact_list(
+        kind="researcher_distillation", producer=producer, metadata=dict(fingerprint), limit=1,
+    ))["artifacts"]
+    if not isinstance(matches, list):
+        raise StoreUnavailable("Store returned an invalid repo-docs cache listing")
+    if not matches:
+        return "", None
+    artifact_id = matches[0].get("id") if isinstance(matches[0], dict) else None
+    if not isinstance(artifact_id, str) or not artifact_id:
+        raise StoreUnavailable("Store cache entry has no artifact ID")
+    text, metadata = await _read_artifact_body(store, artifact_id)
+    if (
+        metadata.get("kind") != "researcher_distillation"
+        or (producer and metadata.get("producer") != producer)
+        or not fingerprint_matches(metadata.get("metadata"), fingerprint)
+    ):
+        raise StoreUnavailable(f"cached artifact {artifact_id} does not match the requested cache key")
+    return artifact_id, text.strip()
+
+
+async def _read_legacy_cache(
+    store_request: Any, artifact_id: str, fingerprint: dict[str, str],
+) -> str | dict | None:
+    cached_meta = _unwrap(await store_request("artifact_metadata", {"id": artifact_id}))
+    if not isinstance(cached_meta, dict):
+        return {"error": "store returned unexpected response shape on metadata lookup"}
+    if "error" in cached_meta:
+        return None if _is_not_found_error(cached_meta["error"]) else cached_meta
+    hit_meta = cached_meta.get("artifact")
+    if not isinstance(hit_meta, dict):
+        hit_meta = cached_meta
+    if not fingerprint_matches(hit_meta.get("metadata"), fingerprint):
+        return {
+            "error": (
+                f"cached artifact {artifact_id} metadata does not match the "
+                "requested (source_sha256, model, prompt_version) fingerprint; "
+                "refusing to return a possibly-mismatched digest"
+            ),
+        }
+    body_payload = _unwrap(await store_request(
+        "artifact_get", {"id": artifact_id, "offset": 0, "max_chars": _CACHE_GET_MAX_CHARS},
+    ))
+    if not isinstance(body_payload, dict):
+        return {"error": "store returned unexpected response shape on cache hit"}
+    if "error" in body_payload:
+        return body_payload
+    if body_payload.get("truncated") is True:
+        return {
+            "error": (
+                f"cached distillation {artifact_id} exceeds "
+                f"{_CACHE_GET_MAX_CHARS}-char read cap; refusing to return a partial digest"
+            ),
+        }
+    body = next((body_payload[k] for k in ("text", "content", "body") if k in body_payload), _MISSING)
+    if not isinstance(body, str):
+        return {
+            "error": (
+                f"cached distillation {artifact_id} body lacks a string "
+                "text/content/body field; refusing to return a partial digest"
+            ),
+        }
+    return body.strip()
 
 
 def _unwrap(envelope: Any) -> Any:
