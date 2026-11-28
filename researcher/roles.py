@@ -1,21 +1,21 @@
 """LLM distillation roles for research papers.
 
 Three BaseRole subclasses:
-  - SummarizerRole: structured paper summary (model selected by paper size)
+  - SummarizerRole: structured paper summary
   - ExtractorRole: relationship triple extraction
   - AssessorRole: project applicability scoring
 
-Model selection for summarization:
-  tiny/small  (<15k chars): llama3.2:3b  — fast, fits in context, no truncation
-  medium      (15k-50k):    qwen2.5:7b   — more capacity, truncated to 12k
-  large/huge  (50k+):       qwen2.5:7b   — same, same truncation
-  retry:                    deepseek-r1:14b — fallback for papers that fail on 7B
+Summarization uses the configured ``models.summarizer`` for every paper,
+truncating long inputs to 12,000 characters. It retries once on the same
+model with constrained JSON. Only if both attempts fail and
+``models.reviewer`` was explicitly configured does it try that model,
+with a 16,000-character budget. Paper length never selects a model.
 """
 
 import json
 import logging
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, Optional
 
 from khonliang.roles.base import BaseRole
 
@@ -23,87 +23,71 @@ logger = logging.getLogger(__name__)
 
 PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 
-# Size thresholds and model tiers for summarization
-MODEL_TIERS: List[Tuple[int, str, int]] = [
-    # (max_chars, model, context_limit)
-    # Tested: 7B reliable up to ~12k, 32B reliable up to ~16k for JSON output
-    (8_000, "qwen2.5:7b", 8_000),         # small: 7B, fast
-    (50_000, "qwen2.5:7b", 12_000),       # medium: 7B, truncated
-    (999_999_999, "qwen2.5:32b", 16_000), # large: 32B for big papers
-]
-
-# Fallback model for retries after failure
-FALLBACK_MODEL = "qwen2.5:32b"
-FALLBACK_CONTEXT_LIMIT = 16_000
-
-
-def _select_model(content_length: int) -> Tuple[str, int]:
-    """Select model and context limit based on paper size."""
-    for max_chars, model, ctx_limit in MODEL_TIERS:
-        if content_length <= max_chars:
-            return model, ctx_limit
-    return MODEL_TIERS[-1][1], MODEL_TIERS[-1][2]
+_SUMMARY_CONTEXT_LIMIT = 12_000
+_ESCALATION_CONTEXT_LIMIT = 16_000
 
 
 class SummarizerRole(BaseRole):
-    """Produce a structured JSON summary of a research paper.
+    """Produce a structured JSON summary with optional configured escalation."""
 
-    Model is selected based on paper size. Falls back to larger model on failure.
-    """
-
-    def __init__(self, model_pool, domain_rules: Optional[str] = None, **kwargs):
+    def __init__(
+        self,
+        model_pool,
+        domain_rules: Optional[str] = None,
+        *,
+        escalation_role: Optional[str] = None,
+        **kwargs,
+    ):
         super().__init__(
             role="summarizer",
             model_pool=model_pool,
             system_prompt=_build_system_prompt("summarizer.md", domain_rules),
             **kwargs,
         )
+        self._escalation_role = escalation_role
 
     async def handle(
         self, message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
-        content_length = len(message)
-        model, ctx_limit = _select_model(content_length)
-        is_retry = context.get("retry", False) if context else False
+        is_retry = bool(context and context.get("retry"))
+        attempts = [(self.role, is_retry)]
+        if not is_retry:
+            attempts.append((self.role, True))
+        if self._escalation_role is not None:
+            attempts.append((self._escalation_role, True))
 
-        if is_retry:
-            model = FALLBACK_MODEL
-            ctx_limit = FALLBACK_CONTEXT_LIMIT
-            logger.info("Retry with fallback model %s", model)
-
-        text = message[:ctx_limit] if content_length > ctx_limit else message
-        text = _clean_for_json(text)
+        client = self.client
+        text = _clean_for_json(message[:_SUMMARY_CONTEXT_LIMIT])
         prompt = f"Summarize this research paper:\n\n{text}"
-
-        logger.debug(
-            "Summarizing %d chars with %s (truncated to %d)",
-            content_length, model, min(content_length, ctx_limit),
-        )
-
-        try:
-            result = await self.client.generate_json(
-                prompt=prompt,
-                system=self.system_prompt,
-                temperature=0.2,
-                max_tokens=4000,
-                model=model,
-                constrained=is_retry,  # Use Ollama native JSON mode on retry
-            )
-            if not result or (isinstance(result, dict) and len(result) == 0):
-                raise ValueError(f"Empty summary from {model}")
-            return {"summary": result, "success": True, "model_used": model}
-        except Exception as e:
-            logger.error("Summarization failed with %s: %s", model, e)
-
-            # Auto-retry with fallback model + constrained JSON if not already retrying
-            if not is_retry and model != FALLBACK_MODEL:
-                logger.info("Auto-retrying with %s", FALLBACK_MODEL)
-                return await self.handle(
-                    message, session_id,
-                    context={**(context or {}), "retry": True},
+        for role, constrained in attempts:
+            if role != self.role:
+                escalation_client = self._model_pool.get_client(role)
+                if escalation_client is client:
+                    break  # Same configured model already had a constrained attempt.
+                client = escalation_client
+                logger.info("Escalating summarization to %s", client.model)
+                if len(message) > _SUMMARY_CONTEXT_LIMIT:
+                    text = _clean_for_json(message[:_ESCALATION_CONTEXT_LIMIT])
+                    prompt = f"Summarize this research paper:\n\n{text}"
+            model = client.model
+            try:
+                result = await client.generate_json(
+                    prompt=prompt,
+                    system=self.system_prompt,
+                    temperature=0.2,
+                    max_tokens=4000,
+                    constrained=constrained,
                 )
+                if not result:
+                    raise ValueError(f"Empty summary from {model}")
+                return {"summary": result, "success": True, "model_used": model}
+            except Exception as exc:
+                logger.error("Summarization failed with %s: %s", model, exc)
+                failure = {
+                    "summary": None, "success": False, "error": str(exc), "model_used": model,
+                }
 
-            return {"summary": None, "success": False, "error": str(e), "model_used": model}
+        return failure
 
 
 class ExtractorRole(BaseRole):

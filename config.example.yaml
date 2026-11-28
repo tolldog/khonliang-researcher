@@ -6,11 +6,15 @@
 # projects that should not be checked in.
 
 models:
+  # First attempt and constrained-JSON retry, regardless of paper length.
   summarizer: qwen2.5:7b
   extractor: llama3.2:3b
   assessor: qwen2.5:7b
   idea_parser: llama3.2:3b
   embedder: nomic-embed-text
+  # Optional summarization escalation, after both summarizer attempts fail.
+  # Set this only to a model that fits this host. Omit the key to disable
+  # summarization escalation (structure() retains its own reviewer default).
   reviewer: qwen2.5:32b
   # structure()'s hot tier (fr_researcher_d813ad52, schema-constrained
   # extraction). Falls back to `summarizer`'s model when omitted.
@@ -24,6 +28,7 @@ model_timeouts:
   gemma4:31b: 600
   deepseek-r1:32b: 600
 
+# Default for relevance scoring and assigning papers to a primary project.
 relevance_threshold: 0.6
 
 # Certainty scaling for triples extracted from ideas / blogs vs papers.
