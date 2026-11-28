@@ -1,4 +1,4 @@
-"""Researcher-side helpers for the opt-in Store artifact backend."""
+"""Researcher-side helpers for reading Store artifacts."""
 
 from __future__ import annotations
 

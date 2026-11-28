@@ -111,8 +111,6 @@ def fetch_list(ctx, url, auto_fetch, max_papers):
 def backfill_paper_documents(ctx):
     """Import stored paper bodies into Store without fetching their URLs."""
     pipeline = _get_pipeline(ctx)
-    if pipeline.paper_documents is None:
-        raise click.ClickException("backfill-paper-documents requires artifacts.backend=store")
     try:
         imported = _run(pipeline.paper_documents.backfill())
     except RuntimeError as exc:
@@ -155,6 +153,7 @@ def ingest_file(ctx, path):
                 **result.metadata,
             },
         )
+        await pipeline.paper_documents.publish_entry(entry, result.format)
         pipeline.knowledge.add(entry)
         click.echo(f"Ingested: {result.title} ({result.format.value})")
         click.echo(f"Entry ID: {entry_id}")

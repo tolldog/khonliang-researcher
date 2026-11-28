@@ -6,11 +6,8 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 from click.testing import CliRunner
 
-store = pytest.importorskip("khonliang_bus.store_client")
-if not hasattr(store, "DocumentHandle"):
-    pytest.skip("requires the document-capable Store client", allow_module_level=True)
-
 from khonliang.knowledge.store import EntryStatus, KnowledgeEntry, Tier
+from khonliang_bus import store_client as store
 from khonliang_bus.docindex import HeadingSegment
 from researcher.cli import cli
 from researcher.fetcher import ContentFormat, FetchResult
@@ -29,7 +26,7 @@ BODY = "# Methods\r\n\r\nCafé and 🦉, with \"quotes\".\r\n"
 @pytest.fixture
 def pipeline_store(tmp_path):
     config = tmp_path / "researcher.yaml"
-    config.write_text("artifacts:\n  backend: store\n  paper_project: papers\n")
+    config.write_text("artifacts:\n  paper_project: papers\n")
     pipe = create_pipeline(str(config))
     fake = AsyncMock(spec=store.StoreClient)
     fake.artifact_create.return_value = {"id": "art_raw", **REFS}
@@ -80,6 +77,37 @@ async def test_unconfirmed_store_write_does_not_mark_paper_ingested(pipeline_sto
     with pytest.raises(store.StoreUnavailable):
         await pipe.ingest_paper(URL)
     assert pipe.knowledge.get_by_tier(Tier.IMPORTED) == []
+
+
+@pytest.mark.asyncio
+async def test_mcp_file_ingest_indexes_markdown(pipeline_store, tmp_path):
+    pipe, fake = pipeline_store
+    path = tmp_path / "paper.md"
+    path.write_text("# Methods\n\nExtracted text.")
+    tool = _get_registered_tool_fn(create_research_server(pipe), "ingest_file")
+
+    result = await tool(path=str(path))
+    entry_id = result.split("Entry ID: ")[1]
+    fake.artifact_create.assert_awaited_once()
+    args = fake.artifact_create.await_args.kwargs
+    assert args["document"]["legacy_id"] == entry_id
+    assert args["document"]["media_type"] == "text/markdown"
+    assert pipe.knowledge.get(entry_id).metadata["version_id"] == VER
+
+
+def test_cli_file_ingest_indexes_plain_text(pipeline_store, tmp_path):
+    pipe, fake = pipeline_store
+    path = tmp_path / "paper.txt"
+    path.write_text("Extracted text.")
+
+    result = CliRunner().invoke(cli, ["ingest-file", str(path)], obj={"pipeline": pipe})
+    assert result.exit_code == 0, result.output
+    entry_id = result.output.split("Entry ID: ")[1].strip()
+    fake.artifact_create.assert_awaited_once()
+    args = fake.artifact_create.await_args.kwargs
+    assert args["document"]["legacy_id"] == entry_id
+    assert args["document"]["media_type"] == "text/plain"
+    assert pipe.knowledge.get(entry_id).metadata["version_id"] == VER
 
 
 def _add_legacy_paper(pipe, entry_id="legacy-paper", *, tags=None, metadata=None):

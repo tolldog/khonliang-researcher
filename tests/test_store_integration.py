@@ -1,37 +1,21 @@
-"""Tests for the researcher's store-artifact integration skills.
-
-Phase 5 of the khonliang-store roadmap (`fr_researcher_546c1308`).
-Exercises ``stage_payload`` and ``ingest_from_artifact`` as
-module-level coroutines so they can be tested without standing up
-the full ``BaseAgent.from_mcp`` pipeline. The handlers wired into
-the bus agent are thin shims over these.
-"""
+"""Staged payload validation, provenance and ingest result contracts."""
 
 from __future__ import annotations
 
-from typing import Any, Optional
+import hashlib
+from unittest.mock import AsyncMock
 
 import pytest
+from khonliang_bus.store_client import StoreClient
 
 from researcher.agent import ingest_from_artifact, stage_payload
 
 
 class _MockAgent:
-    """Minimal agent stub: records ``request()`` calls + returns a canned response.
+    agent_id = "researcher-test"
 
-    Exposes ``agent_id`` because :func:`stage_payload` reads it for
-    the artifact's ``producer`` field. Async ``request`` matches
-    ``BaseAgent.request`` shape (kwargs only).
-    """
-
-    def __init__(self, agent_id: str = "researcher-test", response: Any = None) -> None:
-        self.agent_id = agent_id
-        self.response = response
-        self.calls: list[dict[str, Any]] = []
-
-    async def request(self, **kwargs) -> Any:
-        self.calls.append(kwargs)
-        return self.response
+    def __init__(self):
+        self.request = AsyncMock()
 
 
 class _MockPipeline:
@@ -41,7 +25,7 @@ class _MockPipeline:
     tests can assert the right bytes were threaded through.
     """
 
-    def __init__(self, idea_id: str = "idea_test", *, raise_runtime: Optional[str] = None) -> None:
+    def __init__(self, idea_id: str = "idea_test", *, raise_runtime: str | None = None) -> None:
         self.idea_id = idea_id
         self.raise_runtime = raise_runtime
         self.calls: list[tuple[str, str]] = []
@@ -53,446 +37,141 @@ class _MockPipeline:
         return self.idea_id
 
 
-# -- stage_payload ------------------------------------------------------------
+@pytest.fixture
+def store():
+    client = AsyncMock(spec=StoreClient)
+    client.artifact_create.return_value = {"id": "art_store_issued"}
+    return client
 
 
 @pytest.mark.asyncio
-async def test_stage_payload_routes_to_store_artifact_create():
-    """Happy path: serializes the request envelope correctly,
-    returns the artifact_id from the store response.
-    """
-    agent = _MockAgent(
-        response={"result": {"id": "art_xyz", "kind": "staged_payload"}},
+async def test_stage_payload_preserves_provenance(store):
+    out = await stage_payload(
+        _MockAgent(),
+        {
+            "content": "hello world",
+            "kind_hint": " github-url ",
+            "source": {"url": "http://example.com", "fetcher": "test"},
+        },
+        store_client=store,
     )
-    result = await stage_payload(agent, {
-        "content": "hello world",
-        "kind_hint": "github-url",
-        "source": {"url": "http://example.com", "fetcher": "test"},
-    })
-    assert result == {"artifact_id": "art_xyz"}
-    assert len(agent.calls) == 1
-    call = agent.calls[0]
-    assert call["agent_type"] == "store"
-    assert call["operation"] == "artifact_create"
-    inner = call["args"]
-    assert inner["kind"] == "staged_payload"
-    assert inner["content"] == "hello world"
-    assert inner["producer"] == "researcher-test"
-    # Provenance + kind_hint flow through metadata so a future
-    # dispatcher can read them without us defining new fields.
-    assert inner["metadata"] == {
-        "source": {"url": "http://example.com", "fetcher": "test"},
-        "kind_hint": "github-url",
+    assert out == {"artifact_id": "art_store_issued"}
+    store.artifact_create.assert_awaited_once_with(
+        kind="staged_payload",
+        title="hello world",
+        content="hello world",
+        content_type="text/plain",
+        producer="researcher-test",
+        metadata={
+            "source": {"url": "http://example.com", "fetcher": "test"},
+            "kind_hint": "github-url",
+        },
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("content", "title", "content_type", "expected_title", "expected_type"), [
+    ("x" * 200 + "\nsecond line", "", "", "x" * 79 + "…", "text/plain"),
+    ("\n\n# Real Title\n\nbody text", "", "  text/markdown  ", "# Real Title", "text/markdown"),
+    ("anything", "  My Important Doc  ", "   ", "My Important Doc", "text/plain"),
+])
+async def test_stage_payload_normalizes_title_and_content_type(
+    store, content, title, content_type, expected_title, expected_type,
+):
+    await stage_payload(
+        _MockAgent(), {"content": content, "title": title, "content_type": content_type},
+        store_client=store,
+    )
+    assert store.artifact_create.await_args.kwargs["title"] == expected_title
+    assert store.artifact_create.await_args.kwargs["content_type"] == expected_type
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("args", "error"), [
+    ({}, "content is required"),
+    ({"content": ""}, "content is required"),
+    ({"content": "\n\n   \t  \n"}, "content is required"),
+    ({"content": 42}, "content must be a string"),
+    ({"content": "x", "kind_hint": 42}, "kind_hint must be a string"),
+    ({"content": "x", "title": ["a", "b"]}, "title must be a string"),
+    ({"content": "x", "content_type": {"mime": "text/plain"}}, "content_type must be a string"),
+    ({"content": "x", "source": []}, "source must be an object"),
+])
+async def test_invalid_stage_args_do_not_reach_store(store, args, error):
+    assert await stage_payload(_MockAgent(), args, store_client=store) == {"error": error}
+    store.artifact_create.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_stage_payload_requires_confirmed_id():
+    agent = _MockAgent()
+    agent.request.return_value = {"result": {"sha256": "digest", "size_bytes": 1}}
+    assert await stage_payload(agent, {"content": "x"}, store_client=StoreClient(agent)) == {
+        "error": "artifact_create: incomplete Store result", "error_code": "unavailable",
+    }
+
+
+def _view(content):
+    data = content.encode("utf-8")
+    return {
+        "artifact": {
+            "id": "art_x", "producer": "fetcher-a",
+            "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data),
+        },
+        "text": content, "truncated": False,
     }
 
 
 @pytest.mark.asyncio
-async def test_stage_payload_generates_default_title_from_content():
-    """Empty title field → preview-of-first-line capped at 80
-    *total* chars (79 raw + ellipsis). The previous ``[:80] +
-    "…"`` overshot the documented limit by one.
-    """
-    agent = _MockAgent(response={"result": {"id": "art_a"}})
-    long_first_line = "x" * 200
-    body = long_first_line + "\nsecond line"
-    await stage_payload(agent, {"content": body})
-    title = agent.calls[0]["args"]["title"]
-    assert title == ("x" * 79) + "…"
-    assert len(title) == 80
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_skips_leading_blank_lines_for_default_title():
-    """Markdown content often opens with a blank line before
-    the heading. ``partition("\\n")`` would have taken the
-    empty first line and produced ``"staged payload"`` as the
-    fallback title, hiding the real first content. The current
-    loop walks until it finds a non-empty stripped line.
-    """
-    agent = _MockAgent(response={"result": {"id": "art_a"}})
-    body = "\n\n# Real Title\n\nbody text"
-    await stage_payload(agent, {"content": body})
-    assert agent.calls[0]["args"]["title"] == "# Real Title"
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_uses_explicit_title_when_provided():
-    agent = _MockAgent(response={"result": {"id": "art_a"}})
-    await stage_payload(agent, {
-        "content": "anything",
-        "title": "  My Important Doc  ",
-    })
-    assert agent.calls[0]["args"]["title"] == "My Important Doc"
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_missing_content():
-    """Missing key vs. wrong type are distinct errors so callers
-    don't get "content must be a string" when they simply forgot
-    to pass the field. Matches ``artifact_id is required`` in
-    ``ingest_from_artifact`` for cross-skill consistency.
-    """
-    agent = _MockAgent()
-    result = await stage_payload(agent, {})
-    assert result == {"error": "content is required"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_non_string_content():
-    agent = _MockAgent()
-    result = await stage_payload(agent, {"content": 42})
-    assert result == {"error": "content must be a string"}
-    # Bad input must NOT round-trip to store.
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_empty_content():
-    agent = _MockAgent()
-    result = await stage_payload(agent, {"content": ""})
-    assert result == {"error": "content is required"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_whitespace_only_content():
-    """``"\\n\\n"`` / ``"   "`` shouldn't slip past the
-    "content is required" check just because the bytes are
-    technically non-empty — store would persist a useless
-    artifact and the dispatcher would later choke on it.
-    """
-    agent = _MockAgent()
-    result = await stage_payload(agent, {"content": "\n\n   \t  \n"})
-    assert result == {"error": "content is required"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_non_string_kind_hint():
-    """``kind_hint`` is metadata that the future dispatcher
-    reads as a string. Silently coercing a number/object via
-    ``str()`` would persist the repr() into the artifact and
-    hide the caller bug behind a confusing dispatch later.
-    """
-    agent = _MockAgent()
-    result = await stage_payload(agent, {"content": "x", "kind_hint": 42})
-    assert result == {"error": "kind_hint must be a string"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_non_string_title():
-    agent = _MockAgent()
-    result = await stage_payload(agent, {"content": "x", "title": ["a", "b"]})
-    assert result == {"error": "title must be a string"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_normalizes_whitespace_content_type():
-    """``'  text/markdown  '`` is the same MIME type as
-    ``'text/markdown'`` once you strip it; ``'   '`` (or
-    ``''``) is no MIME type at all and should fall back to
-    text/plain rather than reach store as invalid metadata.
-    """
-    agent = _MockAgent(response={"result": {"id": "art_a"}})
-    await stage_payload(agent, {
-        "content": "x",
-        "content_type": "  text/markdown  ",
-    })
-    assert agent.calls[0]["args"]["content_type"] == "text/markdown"
-
-    agent2 = _MockAgent(response={"result": {"id": "art_b"}})
-    await stage_payload(agent2, {"content": "x", "content_type": "   "})
-    assert agent2.calls[0]["args"]["content_type"] == "text/plain"
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_non_string_content_type():
-    agent = _MockAgent()
-    result = await stage_payload(
-        agent, {"content": "x", "content_type": {"mime": "text/plain"}},
-    )
-    assert result == {"error": "content_type must be a string"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_rejects_non_dict_source():
-    """``source`` is documented as a provenance dict; falsey
-    invalids (e.g. ``[]`` or ``"string"``) used to coerce
-    silently when ``args.get("source") or {}`` ate the type
-    check. ``"source" in args`` keeps the isinstance check
-    honest.
-    """
-    agent = _MockAgent()
-    result = await stage_payload(agent, {
-        "content": "x", "source": "not-a-dict",
-    })
-    assert result == {"error": "source must be an object"}
-    assert agent.calls == []
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_passes_through_store_error_envelope():
-    """A store-side error envelope (size cap, duplicate id,
-    sqlite failure) flows back to the caller verbatim — same
-    shape they'd see calling artifact_create directly.
-    """
-    agent = _MockAgent(
-        response={"result": {"error": "content exceeds maximum size"}},
-    )
-    result = await stage_payload(agent, {"content": "x"})
-    assert result == {"error": "content exceeds maximum size"}
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_accepts_nested_artifact_id_shape():
-    """Some artifact-create surfaces emit
-    ``{"artifact": {"id": ...}}`` instead of the flat
-    ``{"id": ...}`` shape (see khonliang-librarian's
-    LibrarianAgent._artifact_id for the same precedent, now in
-    its own repo post fr_librarian_bc0a06d7). Tolerate both so a
-    future store surface tweak doesn't break the integration.
-    """
-    agent = _MockAgent(
-        response={"result": {"artifact": {"id": "art_nested", "kind": "staged_payload"}}},
-    )
-    result = await stage_payload(agent, {"content": "x"})
-    assert result == {"artifact_id": "art_nested"}
-
-
-@pytest.mark.asyncio
-async def test_stage_payload_handles_missing_id_in_response():
-    """Defensive: a store that returns ``{}`` (without an
-    ``id`` and without an ``error``) shouldn't claim success.
-    """
-    agent = _MockAgent(response={"result": {"kind": "staged_payload"}})
-    result = await stage_payload(agent, {"content": "x"})
-    assert result == {"error": "store created artifact without id"}
-
-
-# -- ingest_from_artifact -----------------------------------------------------
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_pulls_body_then_dispatches_to_pipeline():
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_x", "producer": "fetcher-a"},
-        "text": "raw payload bytes",
-    }})
+@pytest.mark.parametrize(("override", "source_label"), [("", "fetcher-a"), (" override ", "override")])
+async def test_ingest_from_artifact_preserves_lineage_and_hints(store, override, source_label):
+    store.artifact_get.return_value = _view("raw payload bytes")
     pipeline = _MockPipeline(idea_id="idea_42")
-    result = await ingest_from_artifact(agent, pipeline, {
-        "artifact_id": "art_x",
-        "hints": {"force_type": "github-url"},
-    })
-    assert result == {
-        "idea_id": "idea_42",
-        "artifact_id": "art_x",
-        "source_label": "fetcher-a",
-        "hints": {"force_type": "github-url"},
+    hints = {"force_type": "github-url"}
+    out = await ingest_from_artifact(
+        _MockAgent(), pipeline, {"artifact_id": "art_x", "hints": hints, "source_label": override},
+        store_client=store,
+    )
+    assert out == {
+        "idea_id": "idea_42", "artifact_id": "art_x", "source_label": source_label, "hints": hints,
     }
-    # Pipeline was invoked with the artifact's bytes; the
-    # source_label fell back to the artifact's ``producer``.
-    assert pipeline.calls == [("raw payload bytes", "fetcher-a")]
-    # Store fetch went through agent_type=store, operation=artifact_get.
-    fetch = agent.calls[0]
-    assert fetch["agent_type"] == "store"
-    assert fetch["operation"] == "artifact_get"
-    assert fetch["args"]["id"] == "art_x"
-    # ``offset=0`` + ``max_chars=_INGEST_FETCH_CAP_CHARS`` (20000)
-    # are load-bearing for the truncated-response guard: a
-    # different ceiling here means a partial body could slip
-    # through without ``truncated=True`` ever being set.
-    assert fetch["args"]["offset"] == 0
-    assert fetch["args"]["max_chars"] == 20_000
+    assert pipeline.calls == [("raw payload bytes", source_label)]
+    store.artifact_get.assert_awaited_once_with("art_x", offset=0, max_chars=20_000)
 
 
 @pytest.mark.asyncio
-async def test_ingest_from_artifact_accepts_content_field():
-    """Bus's ``/v1/artifacts/{id}/content`` route returns the
-    body under ``content``, not ``text``. Accept that shape so
-    surface variation doesn't turn a successful fetch into
-    "store returned empty content".
-    """
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_x", "producer": "fetcher-a"},
-        "content": "raw bytes via content field",
-    }})
-    pipeline = _MockPipeline(idea_id="idea_99")
-    result = await ingest_from_artifact(agent, pipeline, {"artifact_id": "art_x"})
-    assert result["idea_id"] == "idea_99"
-    assert pipeline.calls == [("raw bytes via content field", "fetcher-a")]
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_accepts_body_field():
-    """Historical alias — kept for backwards compat with any
-    callers that hand back ``{"body": ...}``.
-    """
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_x"},
-        "body": "raw bytes via body field",
-    }})
-    pipeline = _MockPipeline(idea_id="idea_legacy")
-    result = await ingest_from_artifact(agent, pipeline, {"artifact_id": "art_x"})
-    assert result["idea_id"] == "idea_legacy"
-    assert pipeline.calls == [("raw bytes via body field", "")]
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_explicit_source_label_wins():
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_x", "producer": "fetcher-default"},
-        "text": "x",
-    }})
+@pytest.mark.parametrize(("args", "error"), [
+    ({}, "artifact_id is required"),
+    ({"artifact_id": 12345}, "artifact_id must be a string"),
+    ({"artifact_id": "art_x", "source_label": {"name": "x"}}, "source_label must be a string"),
+    ({"artifact_id": "art_x", "hints": "not-a-dict"}, "hints must be an object"),
+])
+async def test_invalid_ingest_args_do_not_reach_store(store, args, error):
     pipeline = _MockPipeline()
-    await ingest_from_artifact(agent, pipeline, {
-        "artifact_id": "art_x",
-        "source_label": "operator-override",
-    })
-    # Override beats the artifact's producer field.
-    assert pipeline.calls[0][1] == "operator-override"
+    assert await ingest_from_artifact(_MockAgent(), pipeline, args, store_client=store) == {
+        "error": error,
+    }
+    store.artifact_hold.assert_not_awaited()
+    assert not pipeline.calls
 
 
 @pytest.mark.asyncio
-async def test_ingest_from_artifact_requires_artifact_id():
-    agent = _MockAgent()
+@pytest.mark.parametrize("body", ["", "   \n\n\t  \n   "])
+async def test_ingest_from_artifact_handles_empty_content(store, body):
+    store.artifact_get.return_value = _view(body)
     pipeline = _MockPipeline()
-    result = await ingest_from_artifact(agent, pipeline, {})
-    assert result == {"error": "artifact_id is required"}
-    # Bad input doesn't reach the store or the pipeline.
-    assert agent.calls == []
-    assert pipeline.calls == []
+    assert await ingest_from_artifact(
+        _MockAgent(), pipeline, {"artifact_id": "art_x"}, store_client=store,
+    ) == {"error": "store returned empty content"}
+    assert not pipeline.calls
+    store.artifact_release.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_ingest_from_artifact_rejects_non_string_artifact_id():
-    """A non-string ``artifact_id`` (int, None, dict) used to
-    coerce via ``str()`` and produce a different lookup id —
-    failing in store with a confusing not-found rather than
-    fast at the boundary.
-    """
-    agent = _MockAgent()
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": 12345},
-    )
-    assert result == {"error": "artifact_id must be a string"}
-    assert agent.calls == []
-    assert pipeline.calls == []
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_rejects_non_string_source_label():
-    agent = _MockAgent()
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline,
-        {"artifact_id": "art_x", "source_label": {"name": "x"}},
-    )
-    assert result == {"error": "source_label must be a string"}
-    assert agent.calls == []
-    assert pipeline.calls == []
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_rejects_non_dict_hints():
-    agent = _MockAgent()
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_x", "hints": "not-a-dict"},
-    )
-    assert result == {"error": "hints must be an object"}
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_passes_through_store_not_found():
-    """A missing artifact's error envelope flows back without
-    being re-wrapped — caller sees the same ``"artifact not
-    found"`` they'd get from a direct artifact_get.
-    """
-    agent = _MockAgent(response={"result": {"error": "artifact not found"}})
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_missing"},
-    )
-    assert result == {"error": "artifact not found"}
-    # Pipeline never reached.
-    assert pipeline.calls == []
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_rejects_truncated_response():
-    """Store's REST surface caps reads at HARD_MAX_CHARS=20000;
-    larger artifacts come back with ``truncated=True`` and a
-    partial body. Ingesting that would produce an idea whose
-    claims/queries don't reflect the full source — surface a
-    clear error so the caller can wait on streaming support
-    rather than silently partially-ingesting.
-    """
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_huge"},
-        "text": "first 20K of a much larger artifact",
-        "truncated": True,
-    }})
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_huge"},
-    )
-    assert "error" in result
-    assert "truncated" in result["error"]
-    # Pipeline never reached — better to fail loudly than
-    # ingest a partial artifact and lie about completeness.
-    assert pipeline.calls == []
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_handles_empty_content():
-    """A successful fetch with zero text is still useless to the
-    pipeline — surface a clean error rather than threading
-    empty bytes through ingest_idea.
-    """
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_empty"},
-        "text": "",
-    }})
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_empty"},
-    )
-    assert result == {"error": "store returned empty content"}
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_handles_whitespace_only_content():
-    """An artifact whose body is just whitespace (page-break
-    newlines from a poorly-extracted PDF, etc.) should surface
-    as empty here — not slip into ``ingest_idea`` with garbage
-    that fails further downstream with a less actionable error.
-    """
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_blank"},
-        "text": "   \n\n\t  \n   ",
-    }})
-    pipeline = _MockPipeline()
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_blank"},
-    )
-    assert result == {"error": "store returned empty content"}
-    # Pipeline never reached.
-    assert pipeline.calls == []
-
-
-@pytest.mark.asyncio
-async def test_ingest_from_artifact_surfaces_pipeline_failure():
-    agent = _MockAgent(response={"result": {
-        "artifact": {"id": "art_x"},
-        "text": "ok content",
-    }})
+async def test_ingest_from_artifact_surfaces_pipeline_failure(store):
+    store.artifact_get.return_value = _view("ok content")
     pipeline = _MockPipeline(raise_runtime="LLM down")
-    result = await ingest_from_artifact(
-        agent, pipeline, {"artifact_id": "art_x"},
-    )
-    assert result == {"error": "ingest failed: LLM down"}
+    assert await ingest_from_artifact(
+        _MockAgent(), pipeline, {"artifact_id": "art_x"}, store_client=store,
+    ) == {"error": "ingest failed: LLM down"}
+    store.artifact_release.assert_awaited_once()

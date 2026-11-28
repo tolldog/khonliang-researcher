@@ -43,14 +43,11 @@ cp config.example.yaml config.yaml
 
 `config.yaml` is local-only. It may contain machine paths, local database locations, and private project mappings. Prefer GitHub repository URLs in project config when the agent should be portable across sessions.
 
-### Artifact backend
+### Artifacts and paper documents
 
-`artifacts.backend` defaults to `bus`, which keeps the existing skill routing
-and read limits. Set it to `store` after the Store authority cutover and legacy
-artifact import. This requires a `khonliang-bus-lib` with `StoreClient`.
-`stage_payload`, `ingest_from_artifact`, and `distill_repo_docs` then use
-`store-primary` without falling back to the legacy backend. Store failures
-include an `error_code`, such as `unavailable`, `capacity`, or `not_found`.
+`stage_payload`, `ingest_from_artifact`, and `distill_repo_docs` use
+`store-primary` via the typed Store client from `khonliang-bus-lib`. Store
+failures include an `error_code`, such as `unavailable`, `capacity`, or `not_found`.
 
 Store issues the staged payload ID. Ingest accepts imported IDs unchanged,
 holds the source until the idea pipeline finishes, and verifies the size and
@@ -60,7 +57,7 @@ requires explicit release: an interrupted request can leave an ingest hold
 for operator reconciliation. A release failure after successful ingest reports
 both the idea ID and the Store error.
 
-In Store mode the repo-docs cache maps
+The repo-docs cache maps
 `(producer, source_sha256, model, prompt_version)` to a live
 `researcher_distillation` artifact using a metadata lookup. `repo_name` is
 provenance, not a cache key. Imported `art_repodocs_<hex>` entries already
@@ -69,10 +66,10 @@ get Store-issued IDs; the create idempotency key identifies a publication
 attempt, not the cache entry. After eviction a new attempt therefore gets a
 fresh ID. Repo-docs cache entries are evictable and are not held.
 
-Store mode also indexes fetched paper bodies (Markdown, or already-extracted
-plain text) and records the document and version IDs on the knowledge entry.
-Local paper bodies, distillation, and the existing `paper_context` details
-(`compact`, `brief`, `full`) remain unchanged.
+Paper ingestion indexes Markdown or extracted plain text in Store and records
+the document and version IDs on the knowledge entry. Local paper bodies,
+distillation, and the existing `paper_context` details (`compact`, `brief`,
+`full`) remain unchanged.
 
 After deploying the document-capable Store and bus-lib, import pre-existing
 papers without refetching their URLs:

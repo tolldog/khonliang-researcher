@@ -2,10 +2,8 @@
 
 Exercises ``researcher.librarian_client.call_librarian`` (and the 7
 convenience wrappers) plus ``researcher.agent.ask_librarian`` as
-module-level coroutines, mirroring ``test_store_integration.py``'s
-pattern for ``stage_payload``/``ingest_from_artifact`` — a mock agent
-stands in for ``BaseAgent`` so no live bus / librarian-primary is
-required.
+module-level coroutines. A mock agent stands in for ``BaseAgent`` so
+no live bus / librarian-primary is required.
 """
 
 from __future__ import annotations

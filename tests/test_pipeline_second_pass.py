@@ -9,6 +9,7 @@ Covers:
 from __future__ import annotations
 
 from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -271,6 +272,7 @@ def _body_pipe():
     captured = {}
     pipe._url_index = {}
     pipe.knowledge = SimpleNamespace(add=lambda e: captured.__setitem__("entry", e))
+    pipe.paper_documents = SimpleNamespace(publish_entry=AsyncMock())
     pipe.digest = SimpleNamespace(
         record=lambda **k: captured.__setitem__("digest", k)
     )
