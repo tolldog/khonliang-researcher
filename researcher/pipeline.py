@@ -30,8 +30,9 @@ from khonliang.pool import ModelPool
 from khonliang.research.pool import ResearchPool
 from khonliang.research.models import ResearchTask
 
-from researcher.fetcher import extract_arxiv_id, fetch_arxiv, fetch_url
+from researcher.fetcher import ContentFormat, extract_arxiv_id, fetch_arxiv, fetch_url
 from researcher.parser import parse_paper_list, PaperReference
+from researcher.paper_documents import PaperDocuments
 from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
 from khonliang_researcher import RelevanceScorer
@@ -381,6 +382,10 @@ class ResearchPipeline:
         self.digest = digest
         self.pool = pool
         self.config = config or {}
+        artifacts = self.config.get("artifacts", {})
+        if not isinstance(artifacts, dict) or artifacts.get("backend", "bus") not in ("bus", "store"):
+            raise ValueError("artifacts.backend must be 'bus' or 'store'")
+        self.paper_documents = PaperDocuments(knowledge, artifacts) if artifacts.get("backend") == "store" else None
         # Per-paper distill ownership locks, in the shared knowledge DB so all
         # drainers (embedded worker + on-demand start_distillation + standalone
         # worker) coordinate cross-process (bug abfe679b).
@@ -554,6 +559,9 @@ class ResearchPipeline:
                 **result.metadata,
             },
         )
+        if documents := getattr(self, "paper_documents", None):
+            media_type = "text/markdown" if result.format == ContentFormat.MARKDOWN else "text/plain"
+            await documents.publish_entry(entry, media_type)
         self.knowledge.add(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
@@ -591,7 +599,6 @@ class ResearchPipeline:
         import time
 
         from researcher.fetcher import (
-            ContentFormat,
             _convert,
             _detect_format,
             is_http_url,
@@ -664,6 +671,9 @@ class ResearchPipeline:
                 "content_type": content_type,
             },
         )
+        if documents := getattr(self, "paper_documents", None):
+            media_type = "text/markdown" if fmt == ContentFormat.MARKDOWN else "text/plain"
+            await documents.publish_entry(entry, media_type)
         self.knowledge.add(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:

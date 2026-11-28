@@ -7,6 +7,7 @@ dependencies = [
     "ollama-khonliang @ git+https://github.com/tolldog/ollama-khonliang.git@main",
     "khonliang-researcher-lib @ git+https://github.com/tolldog/khonliang-researcher-lib.git@f861055624467b534ded1b086a5ec1e5561f3d83",
     "aiohttp>=3.9",
+    "httpx>=0.27",  # standalone CLI / MCP requests to Store via the Bus
     "Brotli>=1.1.0",  # aiohttp decodes `br` content-encoding only when this is
                       # importable; undeclared-transitive in dev, absent in prod
                       # → brotli blogs failed (bug_khonliang-researcher_e5ad3234)

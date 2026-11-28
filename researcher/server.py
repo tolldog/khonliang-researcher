@@ -19,6 +19,7 @@ from typing import Any, Optional
 from khonliang.knowledge.store import Tier, EntryStatus
 from khonliang.mcp import KhonliangMCPServer, compact_list, compact_entry, truncate, brief_or_full, format_response
 
+from researcher.paper_documents import MIN_SECTION_BUDGET, render_section_response
 from researcher.pipeline import create_pipeline, ResearchPipeline
 
 logger = logging.getLogger(__name__)
@@ -993,8 +994,28 @@ Most tools accept detail="compact|brief|full":
         return brief_or_full(brief, full, detail=detail)
 
     @mcp.tool()
-    def paper_context(query: str, detail: str = "brief") -> str:
-        """Paper context for prompt injection. detail: compact|brief|full."""
+    async def paper_context(
+        query: str, detail: str = "brief", entry_id: str = "", document_id: str = "",
+        version_id: str = "", path: list[dict[str, Any]] | None = None, body_hash: str = "",
+        cursor: str = "", limit: int = 10, budget_chars: int = 4000,
+    ) -> str:
+        """Paper context. detail: compact|brief|full, or sections in Store mode.
+
+        Search sections with a query and entry_id or document_id. To read one
+        section, pass its version_id and path (or unique body_hash); use an
+        empty query and pass the returned cursor to continue. budget_chars
+        bounds the serialized sections reply in UTF-8 bytes.
+        """
+        if detail == "sections":
+            if budget_chars < MIN_SECTION_BUDGET:
+                raise ValueError(f"budget_chars must be at least {MIN_SECTION_BUDGET}")
+            documents = getattr(pipeline, "paper_documents", None)
+            if documents is None:
+                return render_section_response({"error": "unavailable"}, budget_chars)
+            return await documents.context(
+                query, entry_id=entry_id, document_id=document_id, version_id=version_id,
+                path=path, body_hash=body_hash, cursor=cursor, limit=limit, budget_chars=budget_chars,
+            )
         raw = pipeline.get_paper_context(query)
 
         def compact():

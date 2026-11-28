@@ -79,11 +79,13 @@ distill_worker:
 ingest_async_concurrency: 4
 ingest_max_inflight: 128
 
-# Artifact cutover for stage_payload, ingest_from_artifact and distill_repo_docs.
+# Artifact cutover for staging, repo-docs caching and paper documents.
 # Keep bus (legacy routing) until store-primary is authoritative and legacy
 # artifacts have been imported. Store mode does not fall back to the bus.
 artifacts:
   backend: bus  # bus | store
+  # paper_project: research          # Store project for both ingest and backfill
+  # bus_url: http://localhost:8787   # Standalone CLI / MCP-stdio Store requests
 
 db_path: data/researcher.db
 

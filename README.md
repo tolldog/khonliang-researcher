@@ -69,6 +69,29 @@ get Store-issued IDs; the create idempotency key identifies a publication
 attempt, not the cache entry. After eviction a new attempt therefore gets a
 fresh ID. Repo-docs cache entries are evictable and are not held.
 
+Store mode also indexes fetched paper bodies (Markdown, or already-extracted
+plain text) and records the document and version IDs on the knowledge entry.
+Local paper bodies, distillation, and the existing `paper_context` details
+(`compact`, `brief`, `full`) remain unchanged.
+
+After deploying the document-capable Store and bus-lib, import pre-existing
+papers without refetching their URLs:
+
+```sh
+khonliang-researcher --config config.yaml backfill-paper-documents
+```
+
+The command can be rerun; it skips linked entries and reuses the same paper
+legacy IDs after an interruption. Keep `artifacts.paper_project` consistent
+for ingestion and backfill (default `research`). CLI and standalone MCP use
+`artifacts.bus_url` (default `http://localhost:8787`) to contact Store.
+
+Use `paper_context(query="methods", detail="sections", entry_id="…")` for
+ranked handles and snippets. Pass a hit's `version_id` and `heading_path` as
+`path` with `query=""` and `detail="sections"` to read that section only.
+Set `budget_chars` to bound the serialized reply; pass the returned cursor
+with the same version and path to read the next page.
+
 ## Running
 
 Start the researcher server directly for local debugging:
