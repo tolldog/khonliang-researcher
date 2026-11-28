@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -86,6 +87,7 @@ def _make_pipeline(stub_ingest_github_repo=None, stub_ingest_idea=None) -> Any:
 
     return SimpleNamespace(
         config={},  # ingest_async_concurrency falls back to default 4
+        paper_documents=SimpleNamespace(publish_entry=AsyncMock()),
         ingest_github_repo=stub_ingest_github_repo or default_ingest_github_repo,
         ingest_idea=stub_ingest_idea or default_ingest_idea,
         distill=default_distill,
@@ -511,11 +513,7 @@ async def test_file_async_empty_content_becomes_phase_error(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
-    """Happy-path coverage for ``ingest_file_async``: fetch returns
-    real text, the worker hands the content to ``pipeline.knowledge``,
-    and the job reaches ``phase=done`` with a populated result. Was
-    missing — the file-async surface only had failure-path coverage,
-    so a regression in the actual storage path could go green."""
+    """Fetch text, publish the Store document and return the stored entry ID."""
     pipeline = _make_pipeline()
 
     # Track what the pipeline's knowledge store was asked to add.
@@ -556,6 +554,7 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     # Pipeline knowledge store actually received an entry.
     assert len(added) == 1
     assert added[0].title == "test.md"
+    pipeline.paper_documents.publish_entry.assert_awaited_once_with(added[0], _FakeResult.format)
 
 
 # ---------------------------------------------------------------------------

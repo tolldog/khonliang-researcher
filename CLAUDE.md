@@ -42,6 +42,8 @@ FR lifecycle updates.
 - `researcher/fetcher.py` — paper/URL fetching with browser headers
 - `researcher/worker.py` — batch distillation worker
 - `researcher/librarian_client.py` — bus client for calling librarian-primary's skills (see Librarian below)
+- `researcher/paper_documents.py` — publish paper bodies as Store documents and retrieve sections
+- `researcher/store_artifacts.py` — verify complete artifact reads through the typed Store client
 - `config.yaml` — models, projects, thresholds
 
 ## Librarian (bus service, not co-resident)
@@ -54,9 +56,8 @@ suggest_missing_nodes, promote_investigation, identify_gaps, library_health)
 over the bus (fr_researcher_11e9524a):
 
 - `researcher/librarian_client.py` — thin wrapper over
-  `agent.request(agent_type="librarian", operation=..., args=...)` (same
-  pattern as `agent.py`'s `stage_payload`/`ingest_from_artifact` calling
-  `agent_type="store"`). Unreachability (timeout, connection error,
+  `agent.request(agent_type="librarian", operation=..., args=...)`.
+  Unreachability (timeout, connection error,
   librarian not registered) returns `{"available": False, "reason": ...}`
   rather than raising — librarian absence degrades quality, not function
   (optional-coordinator principle). A domain-level rejection from librarian

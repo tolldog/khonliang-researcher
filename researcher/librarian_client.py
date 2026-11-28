@@ -6,10 +6,7 @@ its own standalone bus agent (``librarian-primary``, repo
 This module is the reroute: researcher calls librarian's 7 skills
 (classify_paper, taxonomy_report, rebuild_neighborhoods,
 suggest_missing_nodes, promote_investigation, identify_gaps, library_health)
-over the bus, the same way ``researcher/agent.py``'s ``stage_payload`` /
-``ingest_from_artifact`` already call ``agent_type="store"`` — reusing
-``BaseAgent.request(agent_type=..., operation=..., args=...)`` rather than
-inventing a new transport.
+over the bus using ``BaseAgent.request(agent_type=..., operation=..., args=...)``.
 
 Graceful degradation (optional-coordinator principle —
 project_knowledge_estate_synthesis_2026_07_02: "every capability reachable

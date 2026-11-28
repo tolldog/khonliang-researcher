@@ -1,4 +1,6 @@
 import asyncio
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 from researcher import pipeline
 from researcher.fetcher import ContentFormat, FetchResult
@@ -26,6 +28,7 @@ def _pipeline_with_index(index=None):
     pipe._url_index = dict(index or {})
     pipe.knowledge = FakeKnowledge()
     pipe.digest = FakeDigest()
+    pipe.paper_documents = SimpleNamespace(publish_entry=AsyncMock())
     return pipe
 
 

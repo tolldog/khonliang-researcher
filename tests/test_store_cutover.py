@@ -1,4 +1,4 @@
-"""Tests for the opt-in artifact backend (requires the typed Store client)."""
+"""Store staging and repo-docs cache contract tests."""
 
 from __future__ import annotations
 
@@ -8,12 +8,10 @@ from unittest.mock import AsyncMock
 
 import pytest
 
-store_client = pytest.importorskip("khonliang_bus.store_client")
 from khonliang_bus.store_client import StoreCapacity, StoreClient, StoreNotFound, StoreUnavailable
 
 from researcher.agent import _extend_with_native_handlers, ingest_from_artifact, stage_payload
 from researcher.repo_docs import (
-    cache_artifact_id,
     cache_fingerprint,
     compute_corpus_hash,
     distill_repo_docs,
@@ -35,29 +33,26 @@ def _store_window(artifact_id: str, body: str, text: str, *, truncated: bool) ->
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("backend", [None, "bus", "store"])
-async def test_artifact_backend_config_routes_registered_stage_skill(backend, monkeypatch):
-    fake = AsyncMock(spec=StoreClient)
-    fake.artifact_create.return_value = {"id": "art_store_issued"}
-    monkeypatch.setattr(store_client, "StoreClient", lambda _: fake)
-    request = AsyncMock(return_value={"result": {"id": "art_legacy"}})
+async def test_registered_stage_skill_routes_to_store_without_config():
+    request = AsyncMock(return_value={"result": {
+        "id": "art_store_issued", "sha256": "digest", "size_bytes": 7,
+    }})
     agent = SimpleNamespace(
         agent_id="researcher-test", _handlers={}, register_skills=lambda: [], request=request,
     )
-    config = {"artifacts": {"backend": backend}} if backend else {}
-    _extend_with_native_handlers(agent, SimpleNamespace(config=config))
+    documents = SimpleNamespace()
+    _extend_with_native_handlers(agent, SimpleNamespace(paper_documents=documents))
     out = await agent._handlers["stage_payload"]({"content": "payload"})
-    if backend == "store":
-        assert out == {"artifact_id": "art_store_issued"}
-        fake.artifact_create.assert_awaited_once_with(
-            kind="staged_payload", title="payload", content="payload",
-            content_type="text/plain", producer="researcher-test", metadata={"source": {}},
-        )
-        request.assert_not_awaited()
-    else:
-        assert out == {"artifact_id": "art_legacy"}
-        assert request.await_args.kwargs["agent_type"] == "store"
-        fake.artifact_create.assert_not_awaited()
+    assert out == {"artifact_id": "art_store_issued"}
+    assert isinstance(documents.client, StoreClient)
+    request.assert_awaited_once()
+    call = request.await_args.kwargs
+    assert call["agent_id"] == "store-primary" and call["operation"] == "artifact_create"
+    assert call["response_mode"] == "raw"
+    args = call["args"]
+    assert args["kind"] == "staged_payload" and args["title"] == args["content"] == "payload"
+    assert args["producer"] == "researcher-test" and args["metadata"] == {"source": {}}
+    assert "id" not in args
 
 
 @pytest.mark.asyncio
@@ -67,7 +62,7 @@ async def test_stage_store_capacity_error_surfaces_without_fallback():
     agent = _MockAgent()
     out = await stage_payload(agent, {"content": "payload"}, store_client=fake)
     assert out == {"error": "quota exhausted", "error_code": "capacity"}
-    assert not agent.calls
+    agent.request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -92,7 +87,7 @@ async def test_ingest_store_pages_and_verifies_full_unicode_body_under_hold():
     holder = fake.artifact_hold.await_args.kwargs["holder"]
     assert holder.startswith("researcher-test:ingest-")
     fake.artifact_release.assert_awaited_once_with(artifact_id, holder=holder)
-    assert not agent.calls
+    agent.request.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -150,7 +145,7 @@ async def test_repo_docs_store_metadata_mapping_reuses_import_and_rotates_id_aft
         source_sha256=compute_corpus_hash(content), model=pool.client.model,
         prompt_version="v1",
     )
-    imported_id = cache_artifact_id(fingerprint["source_sha256"], pool.client.model, "v1")
+    imported_id = "art_repodocs_0123456789abcdef01234567"
     artifact = {
         "id": imported_id, "kind": "researcher_distillation", "producer": producer,
         "metadata": fingerprint, "size_bytes": len(digest.encode("utf-8")),

@@ -19,7 +19,7 @@ from typing import Any, Optional
 from khonliang.knowledge.store import Tier, EntryStatus
 from khonliang.mcp import KhonliangMCPServer, compact_list, compact_entry, truncate, brief_or_full, format_response
 
-from researcher.paper_documents import MIN_SECTION_BUDGET, render_section_response
+from researcher.paper_documents import MIN_SECTION_BUDGET
 from researcher.pipeline import create_pipeline, ResearchPipeline
 
 logger = logging.getLogger(__name__)
@@ -400,6 +400,7 @@ Most tools accept detail="compact|brief|full":
                     **result.metadata,
                 },
             )
+            await pipeline.paper_documents.publish_entry(entry, result.format)
             pipeline.knowledge.add(entry)
             return f"Ingested: {result.title} ({result.format.value})\nEntry ID: {entry_id}"
         except FileNotFoundError:
@@ -999,7 +1000,7 @@ Most tools accept detail="compact|brief|full":
         version_id: str = "", path: list[dict[str, Any]] | None = None, body_hash: str = "",
         cursor: str = "", limit: int = 10, budget_chars: int = 4000,
     ) -> str:
-        """Paper context. detail: compact|brief|full, or sections in Store mode.
+        """Paper context. detail: compact|brief|full|sections.
 
         Search sections with a query and entry_id or document_id. To read one
         section, pass its version_id and path (or unique body_hash); use an
@@ -1009,10 +1010,7 @@ Most tools accept detail="compact|brief|full":
         if detail == "sections":
             if budget_chars < MIN_SECTION_BUDGET:
                 raise ValueError(f"budget_chars must be at least {MIN_SECTION_BUDGET}")
-            documents = getattr(pipeline, "paper_documents", None)
-            if documents is None:
-                return render_section_response({"error": "unavailable"}, budget_chars)
-            return await documents.context(
+            return await pipeline.paper_documents.context(
                 query, entry_id=entry_id, document_id=document_id, version_id=version_id,
                 path=path, body_hash=body_hash, cursor=cursor, limit=limit, budget_chars=budget_chars,
             )

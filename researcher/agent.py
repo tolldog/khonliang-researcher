@@ -28,11 +28,11 @@ import logging
 import os
 import sys
 from types import MethodType
-from typing import TYPE_CHECKING
 from uuid import uuid4
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
+from khonliang_bus.store_client import StoreClient, StoreError
 
 from researcher.ingest_jobs import (
     IngestJobStore,
@@ -41,19 +41,13 @@ from researcher.ingest_jobs import (
     run_ingest_job,
 )
 from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
+from researcher.store_artifacts import _read_artifact_body, _store_error
 
 logger = logging.getLogger(__name__)
 
-if TYPE_CHECKING:
-    from khonliang_bus.store_client import StoreClient
-
-
-# The legacy backend rejects bodies larger than its one-window read cap.
-_INGEST_FETCH_CAP_CHARS = 20_000
-
 
 async def stage_payload(
-    agent: BaseAgent, args: dict, *, store_client: StoreClient | None = None,
+    agent: BaseAgent, args: dict, *, store_client: StoreClient,
 ) -> dict:
     """Persist a payload as a store artifact with provenance.
 
@@ -77,7 +71,6 @@ async def stage_payload(
       (url, fetched_at, fetcher) attached to metadata.
 
     Returns ``{"artifact_id": ...}`` on success, or an error envelope.
-    The configured artifact backend determines the Store skill contract.
 
     Module-level so tests can call it with a mock ``agent``
     without wiring through ``BaseAgent.from_mcp``. Direct
@@ -146,55 +139,18 @@ async def stage_payload(
     metadata: dict = {"source": source}
     if kind_hint:
         metadata["kind_hint"] = kind_hint
-    if store_client is not None:
-        from khonliang_bus.store_client import StoreError
-
-        from researcher.store_artifacts import _store_error
-
-        try:
-            artifact = await store_client.artifact_create(
-                kind="staged_payload", title=title, content=content,
-                content_type=content_type, producer=agent.agent_id, metadata=metadata,
-            )
-        except StoreError as exc:
-            return _store_error(exc)
-        return {"artifact_id": artifact["id"]}
-
-    result = await agent.request(
-        agent_type="store",
-        operation="artifact_create",
-        args={
-            "kind": "staged_payload",
-            "title": title,
-            "content": content,
-            "content_type": content_type,
-            "producer": agent.agent_id,
-            "metadata": metadata,
-        },
-    )
-    payload = _unwrap_request_envelope(result)
-    if isinstance(payload, dict) and "error" in payload:
-        return payload
-    if not isinstance(payload, dict):
-        return {"error": "store returned unexpected response shape"}
-    # Tolerate both response shapes: a flat metadata dict
-    # (``LocalArtifactStore.create`` returns this today, with
-    # ``id`` at the top level) AND a nested
-    # ``{"artifact": {"id": ...}}`` envelope (the bus's REST
-    # ``view_response`` shape; khonliang-librarian's
-    # ``LibrarianAgent._artifact_id`` treats both as valid too).
-    artifact_id = payload.get("id")
-    if not artifact_id:
-        nested = payload.get("artifact")
-        if isinstance(nested, dict):
-            artifact_id = nested.get("id")
-    if not artifact_id:
-        return {"error": "store created artifact without id"}
-    return {"artifact_id": artifact_id}
+    try:
+        artifact = await store_client.artifact_create(
+            kind="staged_payload", title=title, content=content,
+            content_type=content_type, producer=agent.agent_id, metadata=metadata,
+        )
+    except StoreError as exc:
+        return _store_error(exc)
+    return {"artifact_id": artifact["id"]}
 
 
 async def ingest_from_artifact(
-    agent: BaseAgent, pipeline, args: dict, *, store_client: StoreClient | None = None,
+    agent: BaseAgent, pipeline, args: dict, *, store_client: StoreClient,
 ) -> dict:
     """Pull bytes from store, route through ``pipeline.ingest_idea``.
 
@@ -234,72 +190,14 @@ async def ingest_from_artifact(
         return {"error": "source_label must be a string"}
     source_label_override = source_label_raw.strip()
 
-    if store_client is not None:
-        return await _ingest_from_store(
-            store_client, agent.agent_id, pipeline, artifact_id, source_label_override, hints,
-        )
-
-    result = await agent.request(
-        agent_type="store",
-        operation="artifact_get",
-        args={
-            "id": artifact_id,
-            "offset": 0,
-            "max_chars": _INGEST_FETCH_CAP_CHARS,
-        },
+    return await _ingest_from_store(
+        store_client, agent.agent_id, pipeline, artifact_id, source_label_override, hints,
     )
-    payload = _unwrap_request_envelope(result)
-    if isinstance(payload, dict) and "error" in payload:
-        return payload
-    if not isinstance(payload, dict):
-        return {"error": "store returned unexpected response shape"}
-    if payload.get("truncated") is True:
-        # Store / bus had to clamp the read at HARD_MAX_CHARS.
-        # Ingesting partial content would produce an idea
-        # whose claims and search queries don't reflect the
-        # full source — surface the truncation as a clean
-        # error so the caller can wait on streaming support
-        # (out of scope FR) or split the source upstream.
-        return {
-            "error": (
-                "store returned truncated content; "
-                "ingest_from_artifact requires the full body"
-            ),
-        }
-    # Accept any of ``text``, ``body``, ``content`` for the
-    # artifact body. Bus's ``view_response`` uses ``text``;
-    # ``/v1/artifacts/{id}/content`` puts the same payload
-    # under ``content``; ``body`` is a historical alias kept
-    # for backwards compatibility. Tolerating all three means
-    # a future store surface tweak doesn't quietly turn a
-    # successful fetch into "empty content" here.
-    text = (
-        payload.get("text")
-        or payload.get("body")
-        or payload.get("content")
-        or ""
-    )
-
-    artifact_meta = (
-        payload.get("artifact")
-        if isinstance(payload.get("artifact"), dict)
-        else {}
-    )
-    # Default the ingest source_label to the staged artifact's
-    # producer so the resulting idea points back at where the
-    # payload originated. Caller can override via
-    # ``source_label``.
-    source_label = source_label_override or str(artifact_meta.get("producer") or "")
-    return await _ingest_artifact_text(pipeline, text, artifact_id, source_label, hints)
 
 
 async def _ingest_from_store(
     store: StoreClient, agent_id: str, pipeline, artifact_id: str, source_label: str, hints: dict,
 ) -> dict:
-    from khonliang_bus.store_client import StoreError
-
-    from researcher.store_artifacts import _read_artifact_body, _store_error
-
     # Each concurrent ingest gets an independent hold so one release cannot
     # unpin the source while another ingest is still using it.
     holder = f"{agent_id}:ingest-{uuid4().hex}"
@@ -350,15 +248,11 @@ async def _ingest_artifact_text(
 
 
 async def distill_repo_docs_handler(
-    agent: BaseAgent, pipeline, args: dict, *, store_client: StoreClient | None = None,
+    agent: BaseAgent, pipeline, args: dict, *, store_client: StoreClient,
 ) -> dict:
     """Bus-skill handler for ``distill_repo_docs``.
 
-    Validates ``args``, builds the store-routing closure, and delegates to
-    :func:`researcher.repo_docs.distill_repo_docs`. Module-level so tests
-    can drive it without wiring through ``BaseAgent.from_mcp`` — pass a
-    fake agent (with ``request`` + ``agent_id``) and a fake pipeline (with
-    ``pool``).
+    Validates ``args`` and delegates to :func:`researcher.repo_docs.distill_repo_docs`.
     """
     from researcher.repo_docs import distill_repo_docs
 
@@ -379,18 +273,10 @@ async def distill_repo_docs_handler(
     if not isinstance(prompt_version_raw, str) or not prompt_version_raw.strip():
         return {"error": "prompt_version must be a non-empty string"}
 
-    async def store_request(operation: str, op_args: dict) -> dict:
-        return await agent.request(
-            agent_type="store",
-            operation=operation,
-            args=op_args,
-        )
-
     try:
         return await distill_repo_docs(
             content=content_raw,
             pool=pipeline.pool,
-            store_request=store_request if store_client is None else None,
             store_client=store_client,
             repo_name=repo_name_raw.strip(),
             model_role=model_role_raw.strip(),
@@ -436,19 +322,6 @@ async def ask_librarian(agent: BaseAgent, args: dict) -> dict:
     if not isinstance(librarian_args, dict):
         return {"error": "librarian_args must be an object"}
     return await call_librarian(agent, operation, librarian_args)
-
-
-def _unwrap_request_envelope(result):
-    """Pull ``result["result"]`` out of the bus request envelope.
-
-    ``BaseAgent.request`` returns the raw bus response — the
-    handler's return value lives nested under ``result``. Tests
-    can fake either shape (full envelope or raw result) by
-    routing through this helper.
-    """
-    if isinstance(result, dict):
-        return result.get("result", result)
-    return result
 
 
 def create_researcher_agent(
@@ -568,17 +441,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     """Attach native bus handlers on top of the MCP bridge."""
     original_register_skills = agent.register_skills
 
-    config = getattr(pipeline, "config", None)
-    artifact_cfg = config.get("artifacts", {}) if isinstance(config, dict) else {}
-    if not isinstance(artifact_cfg, dict) or artifact_cfg.get("backend", "bus") not in ("bus", "store"):
-        raise ValueError("artifacts.backend must be 'bus' or 'store'")
-    store_client = None
-    if artifact_cfg.get("backend") == "store":
-        from khonliang_bus.store_client import StoreClient
-
-        store_client = StoreClient(agent)
-        if documents := getattr(pipeline, "paper_documents", None):
-            documents.client = store_client
+    store_client = StoreClient(agent)
+    pipeline.paper_documents.client = store_client
 
     # Built once (not None only when pipeline.catalog is initialized) and
     # reused by every catalog_* handler below — CatalogSkills is a thin
@@ -616,7 +480,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "is attached so the artifact is self-describing. Pair with "
                 "ingest_from_artifact to ingest without re-transmitting the "
                 "payload (re-route after misclassification, retry after a "
-                "wedged worker, etc.). Uses the configured artifact backend.",
+                "wedged worker, etc.).",
                 {
                     "content": {"type": "string", "required": True},
                     "kind_hint": {"type": "string", "default": ""},
@@ -631,8 +495,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             Skill(
                 "ingest_from_artifact",
                 "Ingest a previously-staged store artifact through the "
-                "researcher idea pipeline. Reads the body via the configured "
-                "artifact backend and routes it through pipeline.ingest_idea "
+                "researcher idea pipeline. Verifies the full body from Store "
+                "and routes it through pipeline.ingest_idea "
                 "(the canonical informal-text entry today). Returns {idea_id, "
                 "artifact_id} so downstream consumers can trace the "
                 "lineage. Auto-detected dispatch is a separate FR; the "
@@ -966,8 +830,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
 
         if not is_http_url(url):
             return {"error": "url must be an absolute http(s) URL"}
-        # Distinguish missing (required-field error) from wrong type, like
-        # stage_payload does for `content`.
+        # Distinguish a missing field from the wrong type.
         if "body" not in args:
             return {"error": "body is required"}
         body = args.get("body")
@@ -1227,9 +1090,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     async def handle_ingest_github_async(self, args):
         # ``isinstance(str)``-validate at the API boundary rather
         # than ``str()``-coerce. ``str(None)`` / ``str(123)`` would
-        # otherwise enqueue a job for the literal stringified value;
-        # other handlers in this module (``stage_payload``,
-        # ``ingest_from_artifact``) already do the strict check.
+        # otherwise enqueue a job for the literal stringified value.
         repo_url = args.get("repo_url", "")
         if not isinstance(repo_url, str):
             return {"error": f"repo_url must be a string, got {type(repo_url).__name__}"}
@@ -1327,6 +1188,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     **result.metadata,
                 },
             )
+            await pipeline.paper_documents.publish_entry(entry, result.format)
             pipeline.knowledge.add(entry)
             return {"entry_id": entry_id, "title": entry.title, "format": result.format.value}
 
@@ -1335,9 +1197,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     async def handle_ingest_idea_async(self, args):
         # Validate type explicitly rather than ``str()``-coercing.
         # ``str(123)`` / ``str(None)`` would otherwise silently
-        # enqueue a job with a bogus body — the other handlers in
-        # this module (``stage_payload``, ``ingest_from_artifact``)
-        # already do isinstance checks; align with them.
+        # enqueue a job with a bogus body.
         text = args.get("text", "")
         if not isinstance(text, str):
             return {"error": f"text must be a string, got {type(text).__name__}"}

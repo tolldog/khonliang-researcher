@@ -7,15 +7,13 @@ import json
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
 import httpx
 
 from khonliang.knowledge.store import KnowledgeEntry, KnowledgeStore, Tier
+from khonliang_bus.store_client import StoreClient, StoreError, StoreUnavailable
 from researcher.fetcher import ContentFormat, _detect_format
-
-if TYPE_CHECKING:
-    from khonliang_bus.store_client import StoreClient
 
 
 OWNER = "researcher-primary"
@@ -64,14 +62,10 @@ class PaperDocuments:
 
     def _store(self) -> StoreClient:
         if self.client is None:
-            from khonliang_bus.store_client import StoreClient
-
             self.client = StoreClient(_StandaloneRequester(self.bus_url))
         return self.client
 
     async def _publish(self, entry_id: str, title: str, body: str, url: str, media_type: str) -> dict:
-        from khonliang_bus.store_client import StoreUnavailable
-
         document = {
             "project": self.project, "owner": OWNER, "title": title,
             "media_type": media_type, "source_locator": url, "legacy_id": entry_id,
@@ -89,15 +83,14 @@ class PaperDocuments:
             raise StoreUnavailable("Store did not confirm the paper's document and version IDs")
         return refs
 
-    async def publish_entry(self, entry: KnowledgeEntry, media_type: str) -> None:
+    async def publish_entry(self, entry: KnowledgeEntry, content_format: ContentFormat) -> None:
+        media_type = "text/markdown" if content_format == ContentFormat.MARKDOWN else "text/plain"
         entry.metadata.update(await self._publish(
             entry.id, entry.title, entry.content, entry.metadata["url"], media_type,
         ))
 
     async def backfill(self) -> int:
         """Import existing paper bodies, preserving all non-document columns and metadata."""
-        from khonliang_bus.store_client import StoreError
-
         imported = 0
         after = ""
         while True:
@@ -145,8 +138,6 @@ class PaperDocuments:
         path: list[dict[str, Any]] | None, body_hash: str, cursor: str,
         limit: int, budget_chars: int,
     ) -> str:
-        from khonliang_bus.store_client import StoreError
-
         section_read = path is not None or bool(body_hash)
         if (entry_id and (document_id or version_id)) or (document_id and version_id):
             return render_section_response({"error": "invalid"}, budget_chars)
