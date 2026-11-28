@@ -78,3 +78,23 @@ def test_ingest_paper_stores_resolved_source_and_provenance(monkeypatch):
     assert entry.metadata["url"] == "https://example.com/paper.txt"
     assert entry.metadata["original_url"] == "https://lnkd.in/example"
     assert entry.metadata["resolved_from"] == "https://lnkd.in/example"
+
+
+def test_ingest_paper_keeps_doi_on_generic_url_path(monkeypatch):
+    doi = "https://doi.org/10.1080/14778238.2026.2689386"
+    pipe = _pipeline_with_index()
+
+    async def fake_fetch_url(url, readability_fallback=None):
+        assert url == doi
+        return FetchResult(url=url, title="Example Paper", content="Paper body")
+
+    async def unexpected_fetch_arxiv(url):
+        raise AssertionError(f"DOI routed to arXiv fetcher: {url}")
+
+    monkeypatch.setattr(pipeline, "fetch_url", fake_fetch_url)
+    monkeypatch.setattr(pipeline, "fetch_arxiv", unexpected_fetch_arxiv)
+
+    entry_id = asyncio.run(pipe.ingest_paper(doi))
+
+    assert pipe._url_index == {doi: entry_id}
+    assert pipe.knowledge.entries[0].source == doi

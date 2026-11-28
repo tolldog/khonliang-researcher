@@ -17,7 +17,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlsplit
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -52,7 +52,8 @@ class SearchResult:
     url: str
 
 
-_ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5})(v\d+)?")
+_ARXIV_ID_RE = re.compile(r"[0-9]{4}\.[0-9]{4,5}(?:v[0-9]+)?")
+_ARXIV_HOSTS = frozenset({"arxiv.org", "www.arxiv.org", "export.arxiv.org"})
 
 
 def _brotli_supported() -> bool:
@@ -145,9 +146,25 @@ _MAX_SHORTLINK_REDIRECTS = 3
 
 
 def extract_arxiv_id(url_or_id: str) -> Optional[str]:
-    """Pull an arxiv ID from a URL or bare ID string."""
-    m = _ARXIV_ID_RE.search(url_or_id)
-    return m.group(0) if m else None
+    """Return a modern arXiv ID, including its version, from an ID or paper URL."""
+    candidate = url_or_id.strip()
+    if candidate[:6].lower() == "arxiv:":
+        candidate = candidate[6:]
+    elif "/" in candidate:
+        try:
+            parsed = urlsplit(candidate)
+            if parsed.scheme not in ("http", "https") or parsed.hostname not in _ARXIV_HOSTS:
+                return None
+        except ValueError:
+            return None
+
+        route, _, candidate = parsed.path[1:].partition("/")
+        if route not in ("abs", "pdf", "html"):
+            return None
+        if route == "pdf":
+            candidate = candidate.removesuffix(".pdf")
+
+    return candidate if _ARXIV_ID_RE.fullmatch(candidate) else None
 
 
 def is_http_url(url: str) -> bool:
