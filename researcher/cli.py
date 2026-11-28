@@ -3,6 +3,7 @@
 Usage:
     khonliang-researcher fetch URL
     khonliang-researcher fetch-list URL
+    khonliang-researcher backfill-paper-documents
     khonliang-researcher distill ENTRY_ID
     khonliang-researcher distill --all
     khonliang-researcher search QUERY
@@ -103,6 +104,20 @@ def fetch_list(ctx, url, auto_fetch, max_papers):
             click.echo(f"Ingested {len(entry_ids)} papers.")
 
     _run(_parse())
+
+
+@cli.command("backfill-paper-documents")
+@click.pass_context
+def backfill_paper_documents(ctx):
+    """Import stored paper bodies into Store without fetching their URLs."""
+    pipeline = _get_pipeline(ctx)
+    if pipeline.paper_documents is None:
+        raise click.ClickException("backfill-paper-documents requires artifacts.backend=store")
+    try:
+        imported = _run(pipeline.paper_documents.backfill())
+    except RuntimeError as exc:
+        raise click.ClickException(str(exc)) from exc
+    click.echo(f"Imported {imported} paper documents.")
 
 
 @cli.command("ingest-file")

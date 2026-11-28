@@ -577,6 +577,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         from khonliang_bus.store_client import StoreClient
 
         store_client = StoreClient(agent)
+        if documents := getattr(pipeline, "paper_documents", None):
+            documents.client = store_client
 
     # Built once (not None only when pipeline.catalog is initialized) and
     # reused by every catalog_* handler below — CatalogSkills is a thin
