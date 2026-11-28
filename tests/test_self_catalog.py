@@ -324,7 +324,7 @@ def test_catalog_upsert_paper_helper_calls_catalog(tmp_path):
     from researcher.pipeline import ResearchPipeline
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
-    pipe.config = {"relevance_threshold": 0.3}
+    pipe.relevance = SimpleNamespace(threshold=0.3)
     pipe.catalog = _FakeCatalog()
 
     entry = _entry()
@@ -365,7 +365,7 @@ def test_catalog_upsert_paper_helper_swallows_catalog_exceptions():
             raise RuntimeError("boom")
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
-    pipe.config = {}
+    pipe.relevance = SimpleNamespace(threshold=0.6)
     pipe.catalog = _BoomCatalog()
     # Must not propagate — a catalog failure can't flip an already-distilled
     # paper to a failure state.
@@ -444,6 +444,35 @@ def test_backfill_self_catalog_noop_without_catalog():
     assert pipe.backfill_self_catalog() == {"papers": 0, "ideas": 0, "skipped": 0, "errors": 0}
 
 
+@pytest.mark.parametrize("config, project", [("{}", "research"), ("relevance_threshold: 0.5", "khonliang")])
+def test_live_publication_and_backfill_use_configured_project_boundary(tmp_path, config, project):
+    import json
+
+    from khonliang.knowledge.store import EntryStatus, Tier
+    from researcher.pipeline import create_pipeline
+
+    config_path = tmp_path / "config.yaml"
+    config_path.write_text(config)
+    pipe = create_pipeline(str(config_path))
+    paper = _entry(tier=Tier.IMPORTED, tags=["paper"], status=EntryStatus.DISTILLED)
+    result = _result(assessments={"khonliang": {"score": 0.5}})
+    summary = SimpleNamespace(
+        tier=Tier.DERIVED,
+        content=json.dumps(result.summary),
+        metadata={"assessments": result.assessments},
+    )
+    pipe.knowledge = _knowledge_stub({paper.id: paper, f"{paper.id}_summary": summary})
+
+    pipe._catalog_upsert_paper(paper, result)
+    rows = pipe.catalog.query("", scope="all_projects")["rows"]
+    assert [(row["record_id"], row["project"]) for row in rows] == [(paper.id, project)]
+
+    pipe.catalog.delete(project, paper.id)
+    assert pipe.backfill_self_catalog()["papers"] == 1
+    rows = pipe.catalog.query("", scope="all_projects")["rows"]
+    assert [(row["record_id"], row["project"]) for row in rows] == [(paper.id, project)]
+
+
 def test_backfill_self_catalog_publishes_pre_existing_papers_and_ideas(tmp_path):
     import json as _json
 
@@ -466,7 +495,7 @@ def test_backfill_self_catalog_publishes_pre_existing_papers_and_ideas(tmp_path)
     entries = {"p1": paper, "p1_summary": summary, "i1": idea}
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
-    pipe.config = {"relevance_threshold": 0.3}
+    pipe.relevance = SimpleNamespace(threshold=0.3)
     pipe.knowledge = _knowledge_stub(entries)
     pipe.catalog = build_self_catalog({"db_path": str(tmp_path / "researcher.db")})
 
@@ -490,7 +519,7 @@ def test_backfill_self_catalog_skips_undistilled_papers(tmp_path):
         title="Not yet distilled", metadata={},
     )
     pipe = ResearchPipeline.__new__(ResearchPipeline)
-    pipe.config = {}
+    pipe.relevance = SimpleNamespace(threshold=0.6)
     pipe.knowledge = _knowledge_stub({"p2": paper})
     pipe.catalog = build_self_catalog({"db_path": str(tmp_path / "researcher.db")})
 
@@ -564,7 +593,7 @@ def test_catalog_upsert_paper_replaces_stale_row_on_project_change(tmp_path):
     from researcher.pipeline import ResearchPipeline
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
-    pipe.config = {"relevance_threshold": 0.3}
+    pipe.relevance = SimpleNamespace(threshold=0.3)
     pipe.catalog = build_self_catalog({"db_path": str(tmp_path / "researcher.db")})
 
     entry = _entry()

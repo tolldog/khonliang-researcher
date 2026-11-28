@@ -27,12 +27,8 @@ junk:
      terminal failure is a stamped, inspectable result, not a crash or a
      silently-dropped row.
 
-This mirrors the tier-ladder already established in ``researcher.roles``
-(``SummarizerRole``'s ``MODEL_TIERS`` + ``FALLBACK_MODEL`` retry-on-failure
-pattern) rather than ``khonliang.routing.strategies.CascadeStrategy`` —
-Cascade's escalation signal is a text heuristic (response length, hedging
-markers) meant for free-text confidence, which doesn't fit a binary
-schema-valid/invalid gate, and it isn't wired into this repo today.
+The retry signal is schema validity, not the text confidence heuristic
+used by ``khonliang.routing.strategies.CascadeStrategy``.
 
 Constrained-decoding note (load-bearing, read before assuming otherwise):
 Ollama >=0.30 supports true JSON-schema-constrained decoding via
@@ -64,14 +60,8 @@ from pydantic import BaseModel, ValidationError
 
 logger = logging.getLogger(__name__)
 
-#: Conservative char cap applied to ``data`` before prompting, mirroring
-#: SummarizerRole's medium-tier truncation (researcher/roles.py
-#: MODEL_TIERS). Without this, a caller handing structure() a full paper
-#: or long web page deterministically overflows the model's context
-#: window, burning every retry/escalation attempt and returning
-#: needs_curation for input that was never actually malformed (codex P2,
-#: PR #77 round 3). Override via the StructureRole constructor for a
-#: caller with a known larger/smaller budget.
+#: Conservative char cap, matching the default summarizer input budget.
+#: Override in the constructor for callers with known context requirements.
 DEFAULT_MAX_CHARS = 12_000
 
 #: Floor for the per-attempt response token budget (``num_predict``).
@@ -149,9 +139,7 @@ class StructureRole:
     Not a ``khonliang.roles.base.BaseRole`` subclass — ``BaseRole.handle()``
     targets one fixed output shape per role instance, while ``structure()``
     targets a caller-supplied schema per call. It reuses the same
-    ``ModelPool``/``OllamaClient`` primitives ``BaseRole`` subclasses use
-    (no new LLM client/session infrastructure), and follows the same
-    tier-ladder shape as ``researcher.roles.SummarizerRole``.
+    ``ModelPool``/``OllamaClient`` primitives as the distillation roles.
 
     Args:
         model_pool: khonliang ``ModelPool`` — same instance
