@@ -18,7 +18,7 @@ def _write_config(tmp_path, config):
 
 
 @asynccontextmanager
-async def _running_pipeline(tmp_path, models=None, missing_models=()):
+async def _running_pipeline(tmp_path, models=None, missing_models=(), prose_unless_json=False):
     calls = []
 
     async def generate(request):
@@ -26,6 +26,8 @@ async def _running_pipeline(tmp_path, models=None, missing_models=()):
         calls.append((request.headers["X-Khonliang-Role"], body))
         if body["model"] in missing_models:
             return web.json_response({"error": "model not found"}, status=404)
+        if prose_unless_json and body.get("format") != "json":
+            return web.json_response({"response": "### Summary\n\nA markdown answer."})
         return web.json_response({"response": json.dumps({"title": "Test paper"})})
 
     app = web.Application()
@@ -109,6 +111,19 @@ async def test_distill_tool_reports_missing_model_and_status(tmp_path):
     assert pipeline.knowledge.get("p1").status == EntryStatus.FAILED
     # The selected model already matches the default fallback; do not try it again.
     assert [body["model"] for _, body in calls] == ["qwen2.5:32b"]
+
+
+@pytest.mark.asyncio
+async def test_prose_answer_retries_same_model_in_json_mode(tmp_path):
+    """The large tier and the default fallback are the same model; a
+    prose (non-JSON) first answer must still get one JSON-mode retry."""
+    async with _running_pipeline(tmp_path, prose_unless_json=True) as (pipeline, calls):
+        result = await pipeline.summarizer.handle("x" * 50_001)
+    assert result["success"]
+    assert [(body["model"], body.get("format")) for _, body in calls] == [
+        ("qwen2.5:32b", None),
+        ("qwen2.5:32b", "json"),
+    ]
 
 
 _UNBOUNDED = {"max_chars": None, "model": "large-model", "max_input_chars": 16_000}

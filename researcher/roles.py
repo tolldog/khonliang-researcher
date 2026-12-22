@@ -139,8 +139,14 @@ class SummarizerRole(BaseRole):
         except Exception as e:
             logger.error("Summarization failed with %s: %s", model, e)
 
-            # Auto-retry with fallback model + constrained JSON if not already retrying
-            if not is_retry and model != self._fallback_model:
+            # Auto-retry once with the fallback model in constrained JSON
+            # mode -- also when the fallback IS this model: the first
+            # attempt is unconstrained, so a model that answered in prose
+            # gets a JSON-mode retry. A missing model won't appear on retry.
+            same_missing_model = (
+                isinstance(e, LLMModelNotFoundError) and model == self._fallback_model
+            )
+            if not is_retry and not same_missing_model:
                 logger.info("Auto-retrying with %s", self._fallback_model)
                 return await self.handle(
                     message, session_id,
