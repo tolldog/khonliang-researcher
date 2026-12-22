@@ -236,7 +236,9 @@ def distill(ctx, entry_id, distill_all):
                     )
                 sys.exit(1)
             else:
-                click.echo(f"Distillation failed: {result.title}", err=True)
+                error = getattr(result, "error", None)
+                detail = f" — {error}" if error else ""
+                click.echo(f"Distillation failed: {result.title}{detail}", err=True)
                 if getattr(result, "stuck", False):
                     click.echo(
                         "Warning: the distill lock is also stuck — skipped "

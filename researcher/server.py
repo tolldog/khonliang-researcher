@@ -533,7 +533,9 @@ Most tools accept detail="compact|brief|full":
             return (f"Distillation hit a transient DB error for {entry_id} "
                     f"— left pending, retry shortly.")
         if not result.success:
-            return f"Distillation failed for {entry_id}: {result.title}" + stuck_suffix
+            error = getattr(result, "error", None)
+            detail = f" — {error}" if error else ""
+            return f"Distillation failed for {entry_id}: {result.title}{detail}{stuck_suffix}"
 
         parts = [f"# {result.title}\n"]
 

@@ -35,7 +35,7 @@ from researcher.parser import parse_paper_list, PaperReference
 from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
 from researcher.relevance import RelevanceScorer
-from researcher.roles import SummarizerRole, ExtractorRole, AssessorRole
+from researcher.roles import SummarizerRole, ExtractorRole, AssessorRole, parse_summarizer_models
 from researcher.distill_lock import DistillLockStore
 from researcher.search_engines import search_papers
 from researcher.self_catalog import build_self_catalog, idea_index_record, paper_index_record
@@ -126,6 +126,7 @@ class DistillResult:
     # monitor can tell "will retry soon" from "needs a process restart to
     # recover" (codex P2 round 5, 706df96b).
     stuck: bool = False
+    error: Optional[str] = None
 
 
 def is_paper_entry(entry: KnowledgeEntry) -> bool:
@@ -409,7 +410,9 @@ class ResearchPipeline:
             domain_rules_text = None
 
         # LLM roles (with optional domain rule injection)
-        self.summarizer = SummarizerRole(pool, domain_rules=domain_rules_text)
+        self.summarizer = SummarizerRole(
+            pool, domain_rules=domain_rules_text, models=self.config.get("models"),
+        )
         self.extractor = ExtractorRole(pool, domain_rules=domain_rules_text)
         self.assessor = AssessorRole(pool, domain_rules=domain_rules_text)
         self.idea_parser = IdeaParserRole(pool)
@@ -860,7 +863,7 @@ class ResearchPipeline:
     async def distill(self, entry_id: str) -> DistillResult:
         """Run full distillation pipeline on a stored paper.
 
-        Step 1: Summarize (7B model, sequential — needs raw paper)
+        Step 1: Summarize (model selected by paper size — needs raw paper)
         Step 2: Extract + Assess in parallel (3B model — both use summary)
         """
         # Pre-LLM DB window (entry lookup, lock claim, PROCESSING flip): guard
@@ -938,7 +941,15 @@ class ResearchPipeline:
             # Step 1: Summarize (must complete before extraction/assessment)
             summary_resp = await self.summarizer.handle(entry.content)
             if not summary_resp.get("success"):
-                logger.warning("Summarization failed for %s", entry_id)
+                if "http_status" in summary_resp:
+                    result.error = (
+                        f"Summarizer model {summary_resp['model_used']!r} not found "
+                        f"(HTTP {summary_resp['http_status']})"
+                    )
+                logger.warning(
+                    "Summarization failed for %s%s",
+                    entry_id, f": {result.error}" if result.error else "",
+                )
                 self.knowledge.set_status(entry_id, EntryStatus.FAILED)
                 return result
             result.summary = summary_resp["summary"]
@@ -3312,7 +3323,15 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
     if not path.exists():
         return {}
     with open(path) as f:
-        return yaml.safe_load(f) or {}
+        config = yaml.safe_load(f)
+    if config is None:
+        return {}
+    if not isinstance(config, dict):
+        raise ValueError("Researcher config must be a mapping")
+    # An empty `models:` key loads as None; treat it as "all defaults".
+    config["models"] = config.get("models") or {}
+    parse_summarizer_models(config["models"])
+    return config
 
 
 def create_pipeline(

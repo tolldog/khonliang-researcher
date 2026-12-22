@@ -1333,9 +1333,11 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             # between its persist and that emit would mark a false phase=error.
             await progress("distilling", progress_pct=30)
             result = await pipeline.distill(entry_id)
+            error = getattr(result, "error", None)
             return {
                 "entry_id": entry_id,
                 "title": result.title,
+                **({"error": error} if error else {}),
                 "success": result.success,
                 # skipped == another drainer is already distilling this paper; a
                 # distinct, non-error outcome (not a failure) — bug abfe679b.
