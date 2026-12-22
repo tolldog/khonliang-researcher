@@ -251,7 +251,7 @@ def test_create_researcher_agent_rebuilds_catalog_with_runtime_agent_id(monkeypa
     fake_agent.register_skills = lambda: []
     fake_agent.version = "0.0.0"
 
-    monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p: fake_pipeline)
+    monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p, *, caller: fake_pipeline)
     monkeypatch.setattr("researcher.server.create_research_server", lambda _pipe: fake_server)
     monkeypatch.setattr(agent_mod.BaseAgent, "from_mcp", staticmethod(lambda *a, **kw: fake_agent))
     monkeypatch.setattr(agent_mod, "_extend_with_native_handlers", lambda *a, **kw: None)
@@ -279,7 +279,7 @@ def test_create_researcher_agent_skips_rebuild_when_catalog_disabled(monkeypatch
     fake_agent.register_skills = lambda: []
     fake_agent.version = "0.0.0"
 
-    monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p: fake_pipeline)
+    monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p, *, caller: fake_pipeline)
     monkeypatch.setattr("researcher.server.create_research_server", lambda _pipe: object())
     monkeypatch.setattr(agent_mod.BaseAgent, "from_mcp", staticmethod(lambda *a, **kw: fake_agent))
     monkeypatch.setattr(agent_mod, "_extend_with_native_handlers", lambda *a, **kw: None)

@@ -17,7 +17,9 @@ from typing import Any, Dict, List, Optional
 from khonliang.knowledge.store import KnowledgeStore, Tier
 from khonliang.knowledge.triples import TripleStore
 from khonliang.pool import ModelPool
-from khonliang_researcher import select_best_of_n, serialize_candidates
+from khonliang_researcher import cosine_similarity, select_best_of_n, serialize_candidates
+
+from researcher.relevance import RelevanceScorer
 
 logger = logging.getLogger(__name__)
 
@@ -453,10 +455,17 @@ class SynthesisResult:
 class Synthesizer:
     """Generate combined summaries across multiple papers."""
 
-    def __init__(self, knowledge: KnowledgeStore, triples: TripleStore, pool: ModelPool):
+    def __init__(
+        self,
+        knowledge: KnowledgeStore,
+        triples: TripleStore,
+        pool: ModelPool,
+        relevance: RelevanceScorer,
+    ):
         self.knowledge = knowledge
         self.triples = triples
         self.pool = pool
+        self.relevance = relevance
 
     def _get_distilled_summaries(
         self, query: Optional[str] = None, limit: Optional[int] = 50
@@ -684,30 +693,11 @@ class Synthesizer:
         if len(ranked) <= max_per_cluster:
             return ranked
 
-        from khonliang_researcher import cosine_similarity
-
-        # Embed all concept names
-        client = self.pool.get_client("summarizer")
-        ollama_url = client.base_url if hasattr(client, "base_url") else "http://localhost:11434"
-        embed_model = "nomic-embed-text"
-
-        import aiohttp
-        embeddings = {}
-        try:
-            async with aiohttp.ClientSession() as session:
-                for concept, _ in ranked:
-                    async with session.post(
-                        f"{ollama_url}/api/embed",
-                        json={"model": embed_model, "input": concept},
-                    ) as resp:
-                        if resp.status == 200:
-                            data = await resp.json()
-                            emb = data.get("embeddings", [[]])[0]
-                            if emb:
-                                embeddings[concept] = emb
-        except Exception as e:
-            logger.warning("Concept dedup embedding failed: %s — skipping dedup", e)
+        concepts = [concept for concept, _ in ranked]
+        vectors = await self.relevance.embed(concepts)
+        if len(vectors) != len(concepts):
             return ranked
+        embeddings = {concept: vector for concept, vector in zip(concepts, vectors) if vector}
 
         # Greedy clustering: assign each concept to first cluster it's similar to
         clusters: List[List] = []

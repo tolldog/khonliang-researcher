@@ -24,7 +24,7 @@ def test_researcher_welcome_is_populated_after_create_agent(monkeypatch, tmp_pat
     fake_pipeline = object()
     fake_server = object()
 
-    def _fake_create_pipeline(_path):
+    def _fake_create_pipeline(_path, *, caller=None):
         return fake_pipeline
 
     def _fake_create_server(_pipeline):

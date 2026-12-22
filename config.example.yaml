@@ -35,7 +35,11 @@ idea_confidence_factor: 0.6
 
 synergize_samples: 3
 
-ollama_url: http://localhost:11434
+# Dispatcher Ollama-compatible endpoint. For a direct-only setup use :11434.
+ollama_url: http://localhost:11435
+# Optional direct Ollama endpoint, used only if the dispatcher connection fails.
+# Omit to disable fallback; dispatcher HTTP errors do not trigger it.
+ollama_fallback_url: http://localhost:11434
 
 predicate_aliases:
   applicable_to: applies_to

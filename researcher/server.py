@@ -330,7 +330,7 @@ Most tools accept detail="compact|brief|full":
         """how to discover, distill, and use research papers"""
         return _RESEARCH_GUIDE
 
-    synthesizer = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool)
+    synthesizer = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool, pipeline.relevance)
     worker = DistillWorker(pipeline)
 
     # ------------------------------------------------------------------
