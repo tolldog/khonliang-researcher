@@ -18,7 +18,9 @@ def _write_config(tmp_path, config):
 
 
 @asynccontextmanager
-async def _running_pipeline(tmp_path, models=None, missing_models=(), prose_unless_json=False):
+async def _running_pipeline(
+    tmp_path, models=None, missing_models=(), prose_unless_json=False, unavailable=False
+):
     calls = []
 
     async def generate(request):
@@ -26,6 +28,8 @@ async def _running_pipeline(tmp_path, models=None, missing_models=(), prose_unle
         calls.append((request.headers["X-Khonliang-Role"], body))
         if body["model"] in missing_models:
             return web.json_response({"error": "model not found"}, status=404)
+        if unavailable:
+            return web.json_response({"error": "overloaded"}, status=503)
         if prose_unless_json and body.get("format") != "json":
             return web.json_response({"response": "### Summary\n\nA markdown answer."})
         return web.json_response({"response": json.dumps({"title": "Test paper"})})
@@ -124,6 +128,25 @@ async def test_prose_answer_retries_same_model_in_json_mode(tmp_path):
         ("qwen2.5:32b", None),
         ("qwen2.5:32b", "json"),
     ]
+
+
+@pytest.mark.asyncio
+async def test_unavailable_same_model_is_not_retried(tmp_path):
+    """Large tier == fallback: an unavailable engine must not get a second
+    full 32b attempt (it only doubles the time the distill lock is held)."""
+    async with _running_pipeline(tmp_path, unavailable=True) as (pipeline, calls):
+        result = await pipeline.summarizer.handle("x" * 50_001)
+    assert not result["success"]
+    # The client's own transport retries may repeat the first request; the
+    # role-level JSON-mode retry must not happen.
+    assert calls
+    assert {(body["model"], body.get("format")) for _, body in calls} == {("qwen2.5:32b", None)}
+
+
+def test_empty_models_key_loads_defaults(tmp_path):
+    path = tmp_path / "config.yaml"
+    path.write_text("ollama_url: http://localhost:11434\nmodels:\n")
+    assert load_config(str(path))["models"] == {}
 
 
 _UNBOUNDED = {"max_chars": None, "model": "large-model", "max_input_chars": 16_000}

@@ -3328,7 +3328,9 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
         return {}
     if not isinstance(config, dict):
         raise ValueError("Researcher config must be a mapping")
-    parse_summarizer_models(config.get("models", {}))
+    # An empty `models:` key loads as None; treat it as "all defaults".
+    config["models"] = config.get("models") or {}
+    parse_summarizer_models(config["models"])
     return config
 
 

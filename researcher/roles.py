@@ -13,7 +13,7 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from khonliang.errors import LLMModelNotFoundError
+from khonliang.errors import LLMModelNotFoundError, LLMTimeoutError, LLMUnavailableError
 from khonliang.roles.base import BaseRole
 
 logger = logging.getLogger(__name__)
@@ -142,11 +142,13 @@ class SummarizerRole(BaseRole):
             # Auto-retry once with the fallback model in constrained JSON
             # mode -- also when the fallback IS this model: the first
             # attempt is unconstrained, so a model that answered in prose
-            # gets a JSON-mode retry. A missing model won't appear on retry.
-            same_missing_model = (
-                isinstance(e, LLMModelNotFoundError) and model == self._fallback_model
+            # gets a JSON-mode retry. Same-model retries are skipped for a
+            # missing model (won't appear) and for timeouts/unavailability
+            # (a second full attempt would double latency under the lock).
+            same_model_pointless = model == self._fallback_model and isinstance(
+                e, (LLMModelNotFoundError, LLMTimeoutError, LLMUnavailableError)
             )
-            if not is_retry and not same_missing_model:
+            if not is_retry and not same_model_pointless:
                 logger.info("Auto-retrying with %s", self._fallback_model)
                 return await self.handle(
                     message, session_id,
