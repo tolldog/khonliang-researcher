@@ -40,7 +40,7 @@ class RelevanceScorer(BaseRelevanceScorer):
         )
         try:
             return await client.embed(inputs)
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as error:
+        except (aiohttp.ClientError, asyncio.TimeoutError, OSError, ValueError) as error:
             logger.warning("Embedding failed: %s", error)
             return []
         finally:
