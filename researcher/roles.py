@@ -5,11 +5,7 @@ Three BaseRole subclasses:
   - ExtractorRole: relationship triple extraction
   - AssessorRole: project applicability scoring
 
-Model selection for summarization:
-  tiny/small  (<15k chars): llama3.2:3b  — fast, fits in context, no truncation
-  medium      (15k-50k):    qwen2.5:7b   — more capacity, truncated to 12k
-  large/huge  (50k+):       qwen2.5:7b   — same, same truncation
-  retry:                    deepseek-r1:14b — fallback for papers that fail on 7B
+Summarization tiers and the retry model can be configured under ``models``.
 """
 
 import json
@@ -17,41 +13,86 @@ import logging
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from khonliang.errors import LLMModelNotFoundError
 from khonliang.roles.base import BaseRole
 
 logger = logging.getLogger(__name__)
 
 PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
 
-# Size thresholds and model tiers for summarization
-MODEL_TIERS: List[Tuple[int, str, int]] = [
-    # (max_chars, model, context_limit)
-    # Tested: 7B reliable up to ~12k, 32B reliable up to ~16k for JSON output
-    (8_000, "qwen2.5:7b", 8_000),         # small: 7B, fast
-    (50_000, "qwen2.5:7b", 12_000),       # medium: 7B, truncated
-    (999_999_999, "qwen2.5:32b", 16_000), # large: 32B for big papers
-]
-
-# Fallback model for retries after failure
-FALLBACK_MODEL = "qwen2.5:32b"
-FALLBACK_CONTEXT_LIMIT = 16_000
+# (max_chars, model, max_input_chars)
+_DEFAULT_TIERS = (
+    (8_000, "qwen2.5:7b", 8_000),
+    (50_000, "qwen2.5:7b", 12_000),
+    (None, "qwen2.5:32b", 16_000),
+)
+_DEFAULT_FALLBACK_MODEL = "qwen2.5:32b"
+_FALLBACK_INPUT_LIMIT = 16_000
 
 
-def _select_model(content_length: int) -> Tuple[str, int]:
-    """Select model and context limit based on paper size."""
-    for max_chars, model, ctx_limit in MODEL_TIERS:
-        if content_length <= max_chars:
-            return model, ctx_limit
-    return MODEL_TIERS[-1][1], MODEL_TIERS[-1][2]
+def parse_summarizer_models(models: Dict[str, Any]) -> Tuple[
+    Tuple[Tuple[Optional[int], str, int], ...], str
+]:
+    """Validate model settings and resolve defaults for the summarizer."""
+    if not isinstance(models, dict):
+        raise ValueError("models must be a mapping")
+
+    fallback = models.get("summarizer_fallback_model", _DEFAULT_FALLBACK_MODEL)
+    if not isinstance(fallback, str) or not fallback.strip():
+        raise ValueError("models.summarizer_fallback_model must be a non-empty model name")
+
+    key = "models.summarizer_tiers"
+    if "summarizer_tiers" not in models:
+        return _DEFAULT_TIERS, fallback.strip()
+
+    raw_tiers = models["summarizer_tiers"]
+    if not isinstance(raw_tiers, list) or not raw_tiers:
+        raise ValueError(f"{key} must be a non-empty list")
+
+    tiers = []
+    previous = 0
+    for i, tier in enumerate(raw_tiers):
+        path = f"{key}[{i}]"
+        if not isinstance(tier, dict):
+            raise ValueError(f"{path} must be a mapping")
+        if "max_chars" not in tier:
+            raise ValueError(f"{path}.max_chars is required")
+        max_chars = tier["max_chars"]
+        if i == len(raw_tiers) - 1:
+            if max_chars is not None:
+                raise ValueError(f"{path}.max_chars must be null for the final, unbounded tier")
+        else:
+            if type(max_chars) is not int or max_chars <= 0:
+                raise ValueError(f"{path}.max_chars must be a positive integer before the final tier")
+            if max_chars <= previous:
+                raise ValueError(f"{path}.max_chars must be strictly ascending")
+            previous = max_chars
+
+        model = tier.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise ValueError(f"{path}.model must be a non-empty model name")
+        max_input_chars = tier.get("max_input_chars")
+        if type(max_input_chars) is not int or max_input_chars <= 0:
+            raise ValueError(f"{path}.max_input_chars must be a positive integer")
+        tiers.append((max_chars, model.strip(), max_input_chars))
+
+    return tuple(tiers), fallback.strip()
 
 
 class SummarizerRole(BaseRole):
     """Produce a structured JSON summary of a research paper.
 
-    Model is selected based on paper size. Falls back to larger model on failure.
+    Model is selected based on paper size, with a configured fallback on failure.
     """
 
-    def __init__(self, model_pool, domain_rules: Optional[str] = None, **kwargs):
+    def __init__(
+        self, model_pool, domain_rules: Optional[str] = None, *,
+        models: Optional[Dict[str, Any]] = None, **kwargs,
+    ):
+        self._tiers, self._fallback_model = (
+            parse_summarizer_models(models) if models is not None
+            else (_DEFAULT_TIERS, _DEFAULT_FALLBACK_MODEL)
+        )
         super().__init__(
             role="summarizer",
             model_pool=model_pool,
@@ -63,13 +104,16 @@ class SummarizerRole(BaseRole):
         self, message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         content_length = len(message)
-        model, ctx_limit = _select_model(content_length)
         is_retry = context.get("retry", False) if context else False
 
         if is_retry:
-            model = FALLBACK_MODEL
-            ctx_limit = FALLBACK_CONTEXT_LIMIT
+            model = self._fallback_model
+            ctx_limit = _FALLBACK_INPUT_LIMIT
             logger.info("Retry with fallback model %s", model)
+        else:
+            for max_chars, model, ctx_limit in self._tiers:
+                if max_chars is None or content_length <= max_chars:
+                    break
 
         text = message[:ctx_limit] if content_length > ctx_limit else message
         text = _clean_for_json(text)
@@ -96,14 +140,17 @@ class SummarizerRole(BaseRole):
             logger.error("Summarization failed with %s: %s", model, e)
 
             # Auto-retry with fallback model + constrained JSON if not already retrying
-            if not is_retry and model != FALLBACK_MODEL:
-                logger.info("Auto-retrying with %s", FALLBACK_MODEL)
+            if not is_retry and model != self._fallback_model:
+                logger.info("Auto-retrying with %s", self._fallback_model)
                 return await self.handle(
                     message, session_id,
                     context={**(context or {}), "retry": True},
                 )
 
-            return {"summary": None, "success": False, "error": str(e), "model_used": model}
+            failure = {"summary": None, "success": False, "error": str(e), "model_used": model}
+            if isinstance(e, LLMModelNotFoundError):
+                failure["http_status"] = e.status_code
+            return failure
 
 
 class ExtractorRole(BaseRole):

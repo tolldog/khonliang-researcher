@@ -28,8 +28,8 @@ junk:
      silently-dropped row.
 
 This mirrors the tier-ladder already established in ``researcher.roles``
-(``SummarizerRole``'s ``MODEL_TIERS`` + ``FALLBACK_MODEL`` retry-on-failure
-pattern) rather than ``khonliang.routing.strategies.CascadeStrategy`` —
+(``SummarizerRole``'s size tiers and fallback model) rather than
+``khonliang.routing.strategies.CascadeStrategy`` —
 Cascade's escalation signal is a text heuristic (response length, hedging
 markers) meant for free-text confidence, which doesn't fit a binary
 schema-valid/invalid gate, and it isn't wired into this repo today.
@@ -65,8 +65,8 @@ from pydantic import BaseModel, ValidationError
 logger = logging.getLogger(__name__)
 
 #: Conservative char cap applied to ``data`` before prompting, mirroring
-#: SummarizerRole's medium-tier truncation (researcher/roles.py
-#: MODEL_TIERS). Without this, a caller handing structure() a full paper
+#: SummarizerRole's default medium-tier truncation. Without this, a caller
+#: handing structure() a full paper
 #: or long web page deterministically overflows the model's context
 #: window, burning every retry/escalation attempt and returning
 #: needs_curation for input that was never actually malformed (codex P2,
