@@ -510,7 +510,7 @@ def synth_topic(ctx, topic):
     from researcher.synthesizer import Synthesizer
 
     pipeline = _get_pipeline(ctx)
-    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool)
+    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool, pipeline.relevance)
 
     async def _synth():
         result = await s.topic_summary(topic)
@@ -537,7 +537,7 @@ def synth_project(ctx, project):
         click.echo(f"Project '{project}' not in config. Available: {', '.join(projects.keys())}", err=True)
         return
 
-    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool)
+    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool, pipeline.relevance)
     cfg = projects[project]
 
     async def _synth():
@@ -558,7 +558,7 @@ def synth_landscape(ctx):
     from researcher.synthesizer import Synthesizer
 
     pipeline = _get_pipeline(ctx)
-    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool)
+    s = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool, pipeline.relevance)
 
     async def _synth():
         result = await s.landscape()

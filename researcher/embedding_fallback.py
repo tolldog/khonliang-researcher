@@ -34,7 +34,7 @@ from typing import Any, Iterable, List, Optional, Sequence
 
 from khonliang.knowledge.store import KnowledgeEntry, Tier
 
-from researcher.relevance import cosine_similarity
+from khonliang_researcher import cosine_similarity
 
 
 logger = logging.getLogger(__name__)

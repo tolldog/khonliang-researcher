@@ -417,7 +417,7 @@ def create_researcher_agent(
     from researcher.pipeline import create_pipeline
     from researcher.server import create_research_server
 
-    pipeline = create_pipeline(config_path)
+    pipeline = create_pipeline(config_path, caller=agent_id)
 
     # Re-derive the SelfCatalog's ownership from the REAL running bus
     # agent_id, not whatever config["bus_agent_id"] happened to say (or its

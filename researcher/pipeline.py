@@ -34,7 +34,7 @@ from researcher.fetcher import extract_arxiv_id, fetch_arxiv, fetch_url
 from researcher.parser import parse_paper_list, PaperReference
 from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
-from khonliang_researcher import RelevanceScorer
+from researcher.relevance import RelevanceScorer
 from researcher.roles import SummarizerRole, ExtractorRole, AssessorRole
 from researcher.distill_lock import DistillLockStore
 from researcher.search_engines import search_papers
@@ -375,6 +375,8 @@ class ResearchPipeline:
         digest: DigestStore,
         pool: ModelPool,
         config: Optional[Dict[str, Any]] = None,
+        *,
+        caller: Optional[str] = None,
     ):
         self.knowledge = knowledge
         self.triples = triples
@@ -430,6 +432,8 @@ class ResearchPipeline:
             model=self.config.get("models", {}).get("embedder", "nomic-embed-text"),
             threshold=self.config.get("relevance_threshold", 0.3),
             blackboard=self.blackboard,
+            fallback_base_url=self.config.get("ollama_fallback_url"),
+            caller=caller or self.config.get("bus_agent_id") or "researcher-primary",
         )
 
         # SelfCatalog sidecar (fr_researcher_bbe95f12): corpus entries publish
@@ -1649,7 +1653,7 @@ class ResearchPipeline:
         if not summaries:
             return f"No distilled papers linked to idea {idea_id}. Run research_idea first."
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         result = await synth.idea_brief(entry.content, claims, summaries)
 
         if result.success:
@@ -1754,7 +1758,7 @@ class ResearchPipeline:
         """
         from researcher.synthesizer import Synthesizer
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         n_samples = self.config.get("synergize_samples", 1)
 
         result = await synth.synergize_concepts(
@@ -1814,7 +1818,7 @@ class ResearchPipeline:
         )
         from researcher.synthesizer import Synthesizer
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         projects = self.config.get("projects", {})
         n_samples = self.config.get("synergize_samples", 1)
 
@@ -1877,7 +1881,7 @@ class ResearchPipeline:
         """
         from researcher.synthesizer import Synthesizer
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         projects = self.config.get("projects", {})
         n_samples = self.config.get("synergize_samples", 3)
 
@@ -2443,7 +2447,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
                 if depth in ("readme+code", "full"):
                     await _emit("ast_scanning", 35)
                     # AST scan — same as scan_codebase but on temp dir
-                    synth = Synthesizer(self.knowledge, self.triples, self.pool)
+                    synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
                     result = await synth.scan_codebase(
                         project_name=repo_key,
                         repo_path=str(repo_path),
@@ -2625,7 +2629,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
         if not repo_path:
             return {"error": f"No repo path for {project}. Use register_repo() first."}
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         result = await synth.scan_codebase(
             project_name=project,
             repo_path=repo_path,
@@ -2729,7 +2733,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
         if not caps_by_project:
             return {"error": f"No capabilities found{f' for {project}' if project else ''}. Run scan_codebase first."}
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         projects_cfg = self.config.get("projects", {})
         all_results = []
 
@@ -2779,7 +2783,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
         """
         from researcher.synthesizer import Synthesizer
 
-        synth = Synthesizer(self.knowledge, self.triples, self.pool)
+        synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         result = await synth.evaluate_capability(capability_description)
 
         if not result.success:
@@ -3311,7 +3315,9 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
         return yaml.safe_load(f) or {}
 
 
-def create_pipeline(config_path: str = "config.yaml") -> ResearchPipeline:
+def create_pipeline(
+    config_path: str = "config.yaml", *, caller: Optional[str] = None
+) -> ResearchPipeline:
     """Factory: create a fully wired pipeline from config."""
     config = load_config(config_path)
 
@@ -3411,10 +3417,13 @@ def create_pipeline(config_path: str = "config.yaml") -> ResearchPipeline:
     }
     ollama_url = config.get("ollama_url", "http://localhost:11434")
     model_timeouts = config.get("model_timeouts", {})
+    caller = caller or config.get("bus_agent_id") or "researcher-primary"
     pool = ModelPool(
         role_model_map,
         base_url=ollama_url,
         model_timeouts=model_timeouts or None,
+        fallback_base_url=config.get("ollama_fallback_url"),
+        caller=caller,
     )
 
     return ResearchPipeline(
@@ -3423,4 +3432,5 @@ def create_pipeline(config_path: str = "config.yaml") -> ResearchPipeline:
         digest=digest,
         pool=pool,
         config=config,
+        caller=caller,
     )
