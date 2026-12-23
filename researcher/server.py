@@ -520,6 +520,35 @@ Most tools accept detail="compact|brief|full":
         return "\n".join(lines)
 
     @mcp.tool()
+    async def strike_paper(entry_id: str) -> str:
+        """Delete a stored paper: the entry, its summary, its triple provenance,
+        its catalog card and every URL alias, so the URL can be re-imported.
+
+        Irreversible. Refuses while the paper is being distilled. Use for bad
+        entries (empty fetches, wrong documents); ``digest`` history is kept.
+        """
+        if not isinstance(entry_id, str) or not entry_id.strip():
+            return "Error: entry_id is required"
+        entry_id = entry_id.strip()
+        if pipeline.knowledge.get(entry_id) is None:
+            return f"Entry {entry_id} not found"
+        # Hold the distill lock so a concurrent distill can't re-create the
+        # summary/triples we are deleting.
+        if not pipeline.locks.claim(entry_id):
+            return f"Entry {entry_id} is being distilled; try again when it finishes"
+        try:
+            removed = pipeline.strike(entry_id)
+        finally:
+            pipeline.locks.release(entry_id)
+        if "error" in removed:
+            return removed["error"]
+        return (
+            f"Struck {entry_id}: paper removed, "
+            f"summary {'removed' if removed['summary'] else 'none'}, "
+            f"{removed['triples']} triple(s) removed"
+        )
+
+    @mcp.tool()
     async def distill_paper(entry_id: str) -> str:
         """Run LLM distillation on a stored paper.
 
@@ -2405,7 +2434,17 @@ Most tools accept detail="compact|brief|full":
         try:
             result = subprocess.run(["ollama", "list"], capture_output=True, text=True, timeout=10)
             installed = {line.split()[0].split(":")[0] for line in result.stdout.strip().split("\n")[1:] if line.strip()}
-            for role, model in models_config.items():
+            checks = []
+            for role, value in models_config.items():
+                if isinstance(value, str):
+                    checks.append((role, value))
+                elif isinstance(value, list):  # summarizer_tiers: [{model: ...}, ...]
+                    checks.extend(
+                        (f"{role}[{i}]", tier["model"])
+                        for i, tier in enumerate(value)
+                        if isinstance(tier, dict) and isinstance(tier.get("model"), str)
+                    )
+            for role, model in checks:
                 model_base = model.split(":")[0]
                 status = "ok" if model_base in installed else "MISSING"
                 lines.append(f"  {role}: {model} [{status}]")
