@@ -67,6 +67,14 @@ Distill queued sources:
 .venv/bin/python -m researcher.cli --config config.yaml distill --all
 ```
 
+Where paper URLs are fetched from (configured under `fetcher:` in `config.example.yaml`):
+
+- A URL or bare `doi:10.x/...` with a DOI is looked up in OpenAlex, then Semantic Scholar, and the arXiv copy (else an open-access PDF) is fetched instead of the publisher page.
+- Site adapters handle arXiv, Hugging Face papers (as the arXiv paper) and model/dataset/Space pages (as the repo README). Abstract-only landing pages that declare a same-host `citation_pdf_url` (USENIX, ACL Anthology, PMLR) are swapped for the PDF.
+- A page that returns no paper text (empty, bot challenge, JavaScript-only shell) is rejected rather than stored.
+
+Sites behind bot detection or a human-verification check, such as IEEE Xplore `/document/N` pages and OpenReview, can't be fetched automatically, and the researcher doesn't try to get past those checks. Pass the paper's DOI or arXiv ID instead, or open the page in your own browser and pass its text to `ingest_url_with_body`.
+
 Ask the running agent for compact evidence:
 
 ```text
