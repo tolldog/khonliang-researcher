@@ -38,6 +38,7 @@ from researcher.fetcher import (
     is_http_url,
     safe_url_ref,
 )
+from researcher.ingest_watcher import IngestWatcherStore
 from researcher.open_access import (
     OpenCopy,
     extract_doi,
@@ -152,6 +153,7 @@ class DistillResult:
     # recover" (codex P2 round 5, 706df96b).
     stuck: bool = False
     error: Optional[str] = None
+    not_found: bool = False
 
 
 def is_paper_entry(entry: KnowledgeEntry) -> bool:
@@ -468,6 +470,7 @@ class ResearchPipeline:
         self.digest = digest
         self.pool = pool
         self.config = config or {}
+        self.event_publisher: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
         # Per-paper distill ownership locks, in the shared knowledge DB so all
         # drainers (embedded worker + on-demand start_distillation + standalone
         # worker) coordinate cross-process (bug abfe679b).
@@ -1384,7 +1387,7 @@ class ResearchPipeline:
             # generic placeholder.
             return DistillResult(entry_id=entry_id, title=entry_id, errored=True)
         if not entry:
-            return DistillResult(entry_id=entry_id, title="NOT FOUND")
+            return DistillResult(entry_id=entry_id, title="NOT FOUND", not_found=True)
 
         result = DistillResult(entry_id=entry_id, title=entry.title)
 
@@ -1424,6 +1427,7 @@ class ResearchPipeline:
             # Struck (possibly by another process) between our read and claim.
             released = await self._safe_release_lock(entry_id)
             result.title = "NOT FOUND"
+            result.not_found = True
             result.stuck = not released
             return result
 
@@ -1832,14 +1836,15 @@ class ResearchPipeline:
             results.append(result)
         return results
 
-    def strike(self, entry_id: str) -> Dict[str, Any]:
+    def strike(self, entry_id: str, requested_by: str = "") -> Dict[str, Any]:
         """Remove a paper, its summary, and its triples. Allows fresh re-import.
 
         Args:
-            entry_id: The paper's entry ID
+            entry_id: The paper's entry ID.
+            requested_by: Self-reported requester for the digest, if supplied.
 
         Returns:
-            Dict with counts of what was removed.
+            Dict with removal counts, the title and the stored URL.
         """
         removed = {"paper": False, "summary": False, "triples": 0}
 
@@ -1848,6 +1853,7 @@ class ResearchPipeline:
             return {"error": f"Entry {entry_id} not found", **removed}
 
         title = entry.title
+        url = entry.metadata.get("url") or ""
 
         # Remove summary (Tier 3)
         summary_id = f"{entry_id}_summary"
@@ -1894,8 +1900,17 @@ class ResearchPipeline:
         for key in [k for k, v in self._url_index.items() if v == entry_id]:
             del self._url_index[key]
 
+        # A re-import of the same canonical URL reuses the entry ID.
+        try:
+            IngestWatcherStore.clear_entry_dedupe(self.knowledge.db_path, entry_id)
+        except sqlite3.Error:
+            logger.warning("Could not clear ingest watcher dedupe for %s", entry_id, exc_info=True)
+
+        summary = f"Struck paper: {title} ({removed['triples']} triples removed)"
+        if requested_by:
+            summary += f" by {requested_by}"
         self.digest.record(
-            summary=f"Struck paper: {title} ({removed['triples']} triples removed)",
+            summary=summary,
             source="pipeline",
             audience="research",
             tags=["strike"],
@@ -1905,7 +1920,7 @@ class ResearchPipeline:
             "Struck %s: paper=%s, summary=%s, triples=%d",
             entry_id, removed["paper"], removed["summary"], removed["triples"],
         )
-        return {"title": title, **removed}
+        return {"title": title, "url": url, **removed}
 
     # ------------------------------------------------------------------
     # Idea ingestor

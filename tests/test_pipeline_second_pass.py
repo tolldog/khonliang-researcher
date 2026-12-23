@@ -67,6 +67,8 @@ def test_strike_removes_all_url_index_aliases(tmp_path):
     entry = SimpleNamespace(title="Paper", metadata={"url": "https://canon"})
 
     class _Knowledge:
+        db_path = str(tmp_path / "knowledge.db")
+
         def get(self, _id):
             # summary lookup ("<id>_summary") returns None; entry lookup returns entry
             return None if str(_id).endswith("_summary") else entry
@@ -116,6 +118,7 @@ def test_strike_retracts_only_its_source_keeping_co_supported_triples(tmp_path):
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = SimpleNamespace(
+        db_path=triples.db_path,
         get=lambda _id: None if str(_id).endswith("_summary")
         else SimpleNamespace(title="P1", metadata={"url": ""}),
         remove=lambda *a, **k: None,
@@ -169,6 +172,7 @@ def test_strike_is_read_only_and_clears_beyond_10k_page(tmp_path):
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = SimpleNamespace(
+        db_path=triples.db_path,
         get=lambda _id: None if str(_id).endswith("_summary")
         else SimpleNamespace(title="P1", metadata={"url": ""}),
         remove=lambda *a, **k: None,
@@ -203,6 +207,7 @@ def test_strike_clears_provenance_past_10k_rows(tmp_path):
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = SimpleNamespace(
+        db_path=triples.db_path,
         get=lambda _id: None if str(_id).endswith("_summary")
         else SimpleNamespace(title="P1", metadata={"url": ""}),
         remove=lambda *a, **k: None,

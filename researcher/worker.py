@@ -124,6 +124,9 @@ class DistillWorker(BaseQueueWorker):
                 "  STUCK (lock leaked despite result.success=%s, needs "
                 "process restart): %s", result.success, entry.title[:60]
             )
+        if getattr(result, "not_found", False):
+            logger.info("  SKIPPED (paper no longer exists): %s", entry.title[:60])
+            return SKIP
         return result.success
 
 

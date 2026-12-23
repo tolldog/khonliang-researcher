@@ -13,6 +13,7 @@ import asyncio
 import json
 import logging
 import sys
+import time
 from pathlib import Path
 from typing import Any, Optional
 
@@ -520,13 +521,21 @@ Most tools accept detail="compact|brief|full":
         return "\n".join(lines)
 
     @mcp.tool()
-    async def strike_paper(entry_id: str) -> str:
+    async def strike_paper(entry_id: str, confirm: bool = False, requested_by: str = "") -> str:
         """Delete a stored paper: the entry, its summary, its triple provenance,
         its catalog card and every URL alias, so the URL can be re-imported.
 
         Irreversible. Refuses while the paper is being distilled. Use for bad
         entries (empty fetches, wrong documents); ``digest`` history is kept.
+        On success, the bus agent attempts to publish ``research.paper.struck``.
+
+        Args:
+            entry_id: The stored paper's entry ID.
+            confirm: Set to true to authorize the irreversible deletion.
+            requested_by: Optional self-reported requester for the digest and event.
         """
+        if not confirm:
+            return "Error: set confirm=true to permanently delete the paper"
         if not isinstance(entry_id, str) or not entry_id.strip():
             return "Error: entry_id is required"
         entry_id = entry_id.strip()
@@ -542,15 +551,32 @@ Most tools accept detail="compact|brief|full":
         if not pipeline.locks.claim(entry_id):
             return f"Entry {entry_id} is being distilled; try again when it finishes"
         try:
-            removed = pipeline.strike(entry_id)
+            removed = pipeline.strike(entry_id, requested_by=requested_by)
         finally:
             pipeline.locks.release(entry_id)
         if "error" in removed:
             return removed["error"]
+
+        topic = "research.paper.struck"
+        event_status = f"{topic} not published (no bus publisher)"
+        if pipeline.event_publisher is not None:
+            try:
+                await pipeline.event_publisher(topic, {
+                    "entry_id": entry_id,
+                    "title": removed["title"],
+                    "url": removed["url"],
+                    "requested_by": requested_by,
+                    "at": time.time(),
+                })
+            except Exception:
+                logger.warning("Could not publish %s for %s", topic, entry_id, exc_info=True)
+                event_status = f"{topic} not published (publish failed)"
+            else:
+                event_status = f"{topic} published"
         return (
-            f"Struck {entry_id} ({entry.title}): paper removed, "
+            f"Struck {entry_id} ({removed['title']}): paper removed, "
             f"summary {'removed' if removed['summary'] else 'none'}, "
-            f"{removed['triples']} triple(s) removed"
+            f"{removed['triples']} triple(s) removed; {event_status}"
         )
 
     @mcp.tool()

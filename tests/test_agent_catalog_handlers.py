@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from types import MethodType, SimpleNamespace
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -250,6 +251,7 @@ def test_create_researcher_agent_rebuilds_catalog_with_runtime_agent_id(monkeypa
     fake_agent = type("FakeAgent", (), {})()
     fake_agent.register_skills = lambda: []
     fake_agent.version = "0.0.0"
+    fake_agent.publish = AsyncMock()
 
     monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p, *, caller: fake_pipeline)
     monkeypatch.setattr("researcher.server.create_research_server", lambda _pipe: fake_server)
@@ -278,6 +280,7 @@ def test_create_researcher_agent_skips_rebuild_when_catalog_disabled(monkeypatch
     fake_agent = type("FakeAgent", (), {})()
     fake_agent.register_skills = lambda: []
     fake_agent.version = "0.0.0"
+    fake_agent.publish = AsyncMock()
 
     monkeypatch.setattr("researcher.pipeline.create_pipeline", lambda _p, *, caller: fake_pipeline)
     monkeypatch.setattr("researcher.server.create_research_server", lambda _pipe: object())

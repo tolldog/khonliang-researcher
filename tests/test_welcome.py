@@ -10,6 +10,9 @@ repo no longer imports or tests it (fr_researcher_11e9524a).
 
 from __future__ import annotations
 
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
 
 def test_researcher_welcome_is_populated_after_create_agent(monkeypatch, tmp_path):
     """``create_researcher_agent`` attaches WELCOME as instance attr.
@@ -21,7 +24,7 @@ def test_researcher_welcome_is_populated_after_create_agent(monkeypatch, tmp_pat
     from khonliang_bus import Welcome
     from researcher import agent as agent_mod
 
-    fake_pipeline = object()
+    fake_pipeline = SimpleNamespace()
     fake_server = object()
 
     def _fake_create_pipeline(_path, *, caller=None):
@@ -33,6 +36,7 @@ def test_researcher_welcome_is_populated_after_create_agent(monkeypatch, tmp_pat
     fake_agent = type("FakeAgent", (), {})()
     fake_agent.register_skills = lambda: []
     fake_agent.version = "0.0.0"
+    fake_agent.publish = AsyncMock()
 
     def _fake_from_mcp(*_a, **_kw):
         return fake_agent

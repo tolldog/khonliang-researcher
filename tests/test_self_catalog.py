@@ -535,6 +535,7 @@ def test_strike_removes_catalog_card(tmp_path):
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = _Knowledge()
+    pipe.knowledge.db_path = str(tmp_path / "researcher.db")
     pipe.triples = _Triples()
     pipe.digest = SimpleNamespace(record=lambda **k: None)
     pipe._url_index = {}

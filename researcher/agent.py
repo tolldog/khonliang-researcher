@@ -446,6 +446,8 @@ def create_researcher_agent(
         config_path=config_path,
     )
 
+    pipeline.event_publisher = agent.publish
+
     # Derive version from installed package metadata
     try:
         from importlib.metadata import version
@@ -843,7 +845,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     async def _get_ingest_registry(self) -> IngestWatcherRegistry:
         registry = getattr(self, "_ingest_watcher_registry", None)
         if registry is None:
-            store = IngestWatcherStore(str(pipeline.config.get("db_path", "data/researcher.db")))
+            # Same resolved file as the knowledge store, so strike's dedupe
+            # cleanup and the watcher always agree on the DB.
+            store = IngestWatcherStore(pipeline.knowledge.db_path)
             registry = IngestWatcherRegistry(
                 store=store,
                 publish=self.publish,
