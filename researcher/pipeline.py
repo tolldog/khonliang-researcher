@@ -614,6 +614,8 @@ class ResearchPipeline:
                         entry_id = await self.ingest_paper(target, _recovered=True)
                         if entry_id:
                             self._url_index[url] = entry_id
+                            if doi_url:
+                                self._url_index[doi_url] = entry_id
                         return entry_id
                     if doi:
                         raise type(blocked)(

@@ -32,6 +32,10 @@ from researcher.pipeline import ResearchPipeline
         ("https://example.com/search?ref=10.1145/3600006.3613139", None),
         ("https://example.com/item?doi=10.1145%2F3600006.3613139", "10.1145/3600006.3613139"),
         ("https://ieeexplore.ieee.org/document/10609634", None),
+        ("https://www.biorxiv.org/content/10.1101/2020.01.01.123456v1.full.pdf", "10.1101/2020.01.01.123456"),
+        ("https://www.medrxiv.org/content/10.1101/2021.03.04.21252528v2", "10.1101/2021.03.04.21252528"),
+        ("https://www.biorxiv.org/content/10.1101/2020.01.01.123456v3.full", "10.1101/2020.01.01.123456"),
+        ("https://github.com/org/repo-10.5281/zenodo.123", None),
         ("not a doi", None),
     ],
 )
@@ -58,6 +62,11 @@ def test_page_identifiers_from_meta_and_embedded_json():
     spa = '<script>xplGlobal.document.metadata={"title":"T","doi":"10.1109/ISCA59077.2024.00078"};</script>'
     assert extract_page_identifiers(spa) == ("10.1109/isca59077.2024.00078", None)
     assert extract_page_identifiers("<html><body>nothing</body></html>") == (None, None)
+    # A page whose JSON also lists references names several DOIs: don't guess.
+    refs = '{"doi":"10.1109/ISCA59077.2024.00078","references":[{"doi":"10.1145/3600006.3613139"}]}'
+    assert extract_page_identifiers(refs) == (None, None)
+    # The same DOI repeated is still one DOI.
+    assert extract_page_identifiers(spa + spa)[0] == "10.1109/isca59077.2024.00078"
 
 
 def _stub_lookups(monkeypatch, responses):

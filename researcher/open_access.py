@@ -42,6 +42,15 @@ _DOI_URL_SUFFIX_RE = re.compile(
     re.IGNORECASE,
 )
 _ARXIV_DOI_RE = re.compile(r"^10\.48550/arxiv\.(.+)$", re.IGNORECASE)
+# bioRxiv/medRxiv (prefix 10.1101) URLs glue the version and file onto the
+# DOI: .../10.1101/2020.01.01.123456v1.full.pdf -> 10.1101/2020.01.01.123456.
+_RXIV_SUFFIX_RE = re.compile(
+    r"(?:v\d+)?(?:\.(?:full|abstract|supplementary-material))?(?:\.pdf|\+html)?$",
+    re.IGNORECASE,
+)
+# A DOI in a URL path must start a path segment, so a "10.x/" fragment in the
+# middle of some other identifier doesn't trigger a lookup.
+_PATH_DOI_START_RE = re.compile(r"(?:^|/)(10\.\d{4,9}/)")
 
 _META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
 _META_ATTR_RE = re.compile(r"""(\w[\w.:-]*)\s*=\s*("[^"]*"|'[^']*')""")
@@ -84,6 +93,8 @@ def normalize_doi(raw: str) -> Optional[str]:
     doi = match.group(1)
     doi = _DOI_URL_SUFFIX_RE.sub("", doi)
     doi = doi.rstrip(_DOI_TRAILING)
+    if doi.startswith("10.1101/"):
+        doi = _RXIV_SUFFIX_RE.sub("", doi)
     # Unbalanced closing parens are punctuation, balanced ones belong to
     # the DOI (e.g. 10.1016/S0140-6736(20)30183-5).
     while doi.endswith(")") and doi.count(")") > doi.count("("):
@@ -102,9 +113,12 @@ def extract_doi(url_or_text: str) -> Optional[str]:
     candidate = url_or_text.strip()
     parsed = urlparse(candidate)
     if parsed.scheme in ("http", "https") and parsed.hostname:
-        query_doi = re.search(r"(?:^|&)doi=([^&]+)", parsed.query or "")
         path = unquote(parsed.path or "")
-        return normalize_doi(path) or (normalize_doi(query_doi.group(1)) if query_doi else None)
+        start = _PATH_DOI_START_RE.search(path)
+        if start:
+            return normalize_doi(path[start.start(1):])
+        query_doi = re.search(r"(?:^|&)doi=([^&]+)", parsed.query or "")
+        return normalize_doi(query_doi.group(1)) if query_doi else None
     if candidate.lower().startswith("doi:"):
         candidate = candidate[4:]
     return normalize_doi(candidate) if candidate.strip().startswith("10.") else None
@@ -121,6 +135,9 @@ def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
 
     Reads Highwire/Dublin Core/PRISM ``<meta>`` tags first, then a ``"doi"``
     key in embedded JSON (many publisher SPAs ship their metadata that way).
+    The JSON fallback is used only when the page names exactly one DOI: a page
+    that also lists references or related articles would otherwise hand back
+    a cited paper's DOI.
     """
     doi: Optional[str] = None
     arxiv_id: Optional[str] = None
@@ -133,9 +150,10 @@ def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
         elif not arxiv_id and name in _ARXIV_META_NAMES:
             arxiv_id = extract_arxiv_id(content)
     if not doi:
-        match = _JSON_DOI_RE.search(html or "")
-        if match:
-            doi = normalize_doi(match.group(1))
+        found = {normalize_doi(m) for m in _JSON_DOI_RE.findall(html or "")}
+        found.discard(None)
+        if len(found) == 1:
+            doi = found.pop()
     return doi, arxiv_id
 
 
