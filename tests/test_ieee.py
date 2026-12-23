@@ -167,3 +167,15 @@ def test_ieee_link_without_key_explains_what_to_do(calls):
         asyncio.run(pipe.ingest_paper(IEEE_URL))
     assert "doi:10.1109/" in str(err.value) and "fetcher.ieee.api_key" in str(err.value)
     assert pipe.knowledge.entries == []
+
+
+def test_ieee_link_whose_lookup_finds_nothing_says_so(calls, monkeypatch):
+    async def no_doi(number, cfg=None):
+        return None
+
+    monkeypatch.setattr(pipeline, "ieee_doi", no_doi)
+    pipe = _pipe({"fetcher": {"ieee": {"api_key": KEY}}})
+    with pytest.raises(FetchBlockedError) as err:
+        asyncio.run(pipe.ingest_paper(IEEE_URL))
+    assert "found no DOI" in str(err.value) and "fetcher.ieee.api_key" not in str(err.value)
+    assert KEY not in str(err.value)
