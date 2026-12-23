@@ -761,7 +761,9 @@ class ResearchPipeline:
         if not entry:
             return {}
         scores = await self.relevance.score(entry.title, entry.content)
-        if scores:
+        # The entry may have been struck during the await; add() is an upsert
+        # and would resurrect it.
+        if scores and self.knowledge.get(entry_id) is not None:
             entry.metadata["relevance_scores"] = scores
             self.knowledge.add(entry)
         return scores
@@ -776,6 +778,10 @@ class ResearchPipeline:
             return False
 
         relevant, scores = await self.relevance.is_relevant(entry.title, entry.content)
+        # Struck during the await (strike_paper): add() is an upsert and would
+        # resurrect the paper, and distill() would then rebuild its artifacts.
+        if self.knowledge.get(entry_id) is None:
+            return True
         if scores:
             entry.metadata["relevance_scores"] = scores
             self.knowledge.add(entry)
@@ -1057,7 +1063,7 @@ class ResearchPipeline:
             return result
 
         try:
-            self.knowledge.set_status(entry_id, EntryStatus.PROCESSING)
+            still_exists = self.knowledge.set_status(entry_id, EntryStatus.PROCESSING)
         except sqlite3.OperationalError as exc:
             if not _is_transient_sqlite_error(exc):
                 await self._safe_release_lock(entry_id)
@@ -1065,6 +1071,12 @@ class ResearchPipeline:
             logger.warning("distill: PROCESSING flip failed for %s", entry_id, exc_info=True)
             released = await self._safe_release_lock(entry_id)
             result.errored = True
+            result.stuck = not released
+            return result
+        if not still_exists:
+            # Struck (possibly by another process) between our read and claim.
+            released = await self._safe_release_lock(entry_id)
+            result.title = "NOT FOUND"
             result.stuck = not released
             return result
 

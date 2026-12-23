@@ -83,6 +83,84 @@ async def test_strike_paper_refuses_while_being_distilled(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_strike_during_relevance_filter_does_not_resurrect(tmp_path, monkeypatch):
+    """The worker's relevance filter awaits embeddings without the distill
+    lock; a strike landing in that await must stay struck."""
+    import asyncio
+
+    from researcher.worker import DistillWorker
+
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    pipeline.knowledge.set_status("e1", EntryStatus.INGESTED)
+    mcp = create_research_server(pipeline)
+    in_filter = asyncio.Event()
+    struck = asyncio.Event()
+
+    async def slow_is_relevant(title, content):
+        in_filter.set()
+        await struck.wait()
+        return True, {"p": 0.9}
+
+    monkeypatch.setattr(pipeline.relevance, "is_relevant", slow_is_relevant)
+    distilled = []
+
+    async def fake_distill(entry_id):
+        distilled.append(entry_id)
+        raise AssertionError("distill must not run for a struck paper")
+
+    monkeypatch.setattr(pipeline, "distill", fake_distill)
+    worker = DistillWorker(pipeline)
+    entry = pipeline.knowledge.get("e1")
+
+    task = asyncio.create_task(worker.process_item(entry))
+    await in_filter.wait()
+    assert (await _call(mcp, "strike_paper", {"entry_id": "e1"})).startswith("Struck e1")
+    struck.set()
+    await task
+
+    assert pipeline.knowledge.get("e1") is None
+    assert distilled == []
+
+
+@pytest.mark.asyncio
+async def test_distill_of_entry_struck_after_read_stores_nothing(tmp_path, monkeypatch):
+    """Cross-process case: distill read the entry, then it was struck before
+    the PROCESSING flip. distill must stop, release the lock, store nothing."""
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    pipeline.knowledge.remove("e1_summary")
+    real_claim = pipeline.locks.claim
+
+    def claim_after_strike(entry_id):
+        pipeline.knowledge.remove(entry_id)  # another process struck it
+        return real_claim(entry_id)
+
+    monkeypatch.setattr(pipeline.locks, "claim", claim_after_strike)
+
+    async def no_summarize(*a, **k):
+        raise AssertionError("must not summarize a struck paper")
+
+    monkeypatch.setattr(pipeline.summarizer, "handle", no_summarize)
+    result = await pipeline.distill("e1")
+
+    assert result.title == "NOT FOUND"
+    assert not result.success
+    assert pipeline.knowledge.get("e1") is None
+    assert pipeline.knowledge.get("e1_summary") is None
+    assert not pipeline.locks.is_locked_live("e1")
+
+
+@pytest.mark.asyncio
+async def test_strike_paper_rejects_summary_ids(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    text = await _call(create_research_server(pipeline), "strike_paper", {"entry_id": "e1_summary"})
+    assert "not a stored paper" in text
+    assert pipeline.knowledge.get("e1_summary") is not None
+
+
+@pytest.mark.asyncio
 async def test_strike_paper_unknown_and_blank_ids(tmp_path):
     mcp = create_research_server(_pipeline(tmp_path))
     assert "not found" in await _call(mcp, "strike_paper", {"entry_id": "nope"})

@@ -530,8 +530,13 @@ Most tools accept detail="compact|brief|full":
         if not isinstance(entry_id, str) or not entry_id.strip():
             return "Error: entry_id is required"
         entry_id = entry_id.strip()
-        if pipeline.knowledge.get(entry_id) is None:
+        entry = pipeline.knowledge.get(entry_id)
+        if entry is None:
             return f"Entry {entry_id} not found"
+        if entry.tier != Tier.IMPORTED:
+            # Summaries/derived entries are removed with their paper; striking
+            # one alone would leave the paper DISTILLED without a summary.
+            return f"Entry {entry_id} is not a stored paper (tier {entry.tier.name}); strike its paper instead"
         # Hold the distill lock so a concurrent distill can't re-create the
         # summary/triples we are deleting.
         if not pipeline.locks.claim(entry_id):
@@ -543,7 +548,7 @@ Most tools accept detail="compact|brief|full":
         if "error" in removed:
             return removed["error"]
         return (
-            f"Struck {entry_id}: paper removed, "
+            f"Struck {entry_id} ({entry.title}): paper removed, "
             f"summary {'removed' if removed['summary'] else 'none'}, "
             f"{removed['triples']} triple(s) removed"
         )
