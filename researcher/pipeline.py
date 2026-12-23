@@ -30,7 +30,20 @@ from khonliang.pool import ModelPool
 from khonliang.research.pool import ResearchPool
 from khonliang.research.models import ResearchTask
 
-from researcher.fetcher import extract_arxiv_id, fetch_arxiv, fetch_url
+from researcher.fetcher import (
+    FetchBlockedError,
+    extract_arxiv_id,
+    fetch_arxiv,
+    fetch_url,
+    is_http_url,
+    safe_url_ref,
+)
+from researcher.open_access import (
+    OpenCopy,
+    extract_doi,
+    extract_page_identifiers,
+    resolve_open_copy,
+)
 from researcher.parser import parse_paper_list, PaperReference
 from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
@@ -213,6 +226,16 @@ def _readability_fallback_cfg(config) -> "Dict[str, Any] | None":
     if not isinstance(fetcher_cfg, dict):
         return None
     return fetcher_cfg.get("readability_fallback")
+
+
+def _open_access_cfg(config) -> "Dict[str, Any] | None":
+    """``fetcher.open_access`` from a possibly-absent/malformed config."""
+    if not isinstance(config, dict):
+        return None
+    fetcher_cfg = config.get("fetcher")
+    if not isinstance(fetcher_cfg, dict):
+        return None
+    return fetcher_cfg.get("open_access")
 
 
 _IDEA_TITLE_MAX_CHARS = 120
@@ -477,6 +500,9 @@ class ResearchPipeline:
             original = entry.metadata.get("original_url", "")
             if original:
                 self._url_index[original] = entry.id
+            doi = entry.metadata.get("doi", "")
+            if isinstance(doi, str) and doi:
+                self._url_index[f"https://doi.org/{doi}"] = entry.id
 
     def _migrate_status(self):
         """One-time migration: backfill EntryStatus from tags for existing entries."""
@@ -504,47 +530,135 @@ class ResearchPipeline:
     # Ingestion
     # ------------------------------------------------------------------
 
-    async def ingest_paper(self, url: str) -> Optional[str]:
+    def _known_entry(self, key: str, *aliases: "str | None") -> Optional[str]:
+        """Entry id already indexed under ``key``; also indexes ``aliases``."""
+        entry_id = self._url_index.get(key)
+        if entry_id:
+            logger.info("Paper already ingested (%s)", safe_url_ref(key))
+            for alias in aliases:
+                if alias:
+                    self._url_index[alias] = entry_id
+        return entry_id
+
+    async def ingest_paper(self, url: str, *, _recovered: bool = False) -> Optional[str]:
         """Fetch a paper and store as Tier 2. Returns the entry_id (the existing
         one for a duplicate). Raises FetchBlockedError when the site refuses the
-        fetch, or its subclass FetchNoContentError when the page has no paper text."""
+        fetch, or its subclass FetchNoContentError when the page has no paper text.
+
+        ``url`` may also be a bare DOI (``10.x/...`` or ``doi:10.x/...``). When
+        the URL carries a DOI, or a blocked/empty page declares one, an open copy
+        (arXiv first, else an open-access PDF) is fetched instead of the
+        publisher page (fr_khonliang-researcher_2853db35).
+        """
         # Check for existing
         if url in self._url_index:
             logger.info("Paper already ingested: %s", url)
             return self._url_index[url]
 
-        # Normalize arxiv URLs to canonical form for dedup
-        arxiv_id = extract_arxiv_id(url)
-        canonical_url = url
+        # DOI first: extract_arxiv_id matches any NNNN.NNNNN run, so it would
+        # misread a DOI such as 10.1109/ISCA59077.2024.00078 as arXiv 9077.2024.
+        doi = extract_doi(url)
+        arxiv_id = None if doi else extract_arxiv_id(url)
+        doi_url = f"https://doi.org/{doi}" if doi else None
+        open_copy: "OpenCopy | None" = None
+        if doi_url:
+            known = self._known_entry(doi_url, url)
+            if known:
+                return known
+            open_copy = await resolve_open_copy(
+                doi, _open_access_cfg(getattr(self, "config", None)),
+            )
+            if open_copy and open_copy.arxiv_id:
+                arxiv_id = open_copy.arxiv_id
+
+        result = None
         if arxiv_id:
+            # Normalize arxiv URLs to canonical form for dedup
             canonical_url = f"https://arxiv.org/abs/{arxiv_id}"
-            if canonical_url in self._url_index:
-                logger.info("Paper already ingested (arxiv %s): %s", arxiv_id, url)
-                return self._url_index[canonical_url]
-            result = await fetch_arxiv(url)
-        else:
+            known = self._known_entry(canonical_url, url, doi_url)
+            if known:
+                return known
+            try:
+                result = await fetch_arxiv(arxiv_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - DOI input: try the publisher page
+                if not doi:
+                    raise
+                logger.warning(
+                    "arXiv copy %s for DOI %s failed (%s); fetching the DOI directly",
+                    arxiv_id, doi, type(exc).__name__,
+                )
+        if result is None:
             # config / fetcher block may be absent (__new__ test pipes) or
             # malformed (`fetcher: null`, a bare string); the helper fail-closes.
             readability = _readability_fallback_cfg(getattr(self, "config", None))
-            result = await fetch_url(url, readability_fallback=readability)
-            resolved_url = result.url
-            resolved_arxiv_id = extract_arxiv_id(resolved_url)
-            if resolved_arxiv_id:
-                canonical_url = f"https://arxiv.org/abs/{resolved_arxiv_id}"
+            # A bare DOI is not fetchable; its doi.org link redirects to the publisher.
+            direct_url = doi_url if doi_url and not is_http_url(url) else url
+            if open_copy and open_copy.url:
+                try:
+                    result = await fetch_url(open_copy.url, readability_fallback=readability)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:  # noqa: BLE001 - fall back to the publisher page
+                    logger.warning(
+                        "Open copy for DOI %s failed (%s); fetching %s directly",
+                        doi, type(exc).__name__, safe_url_ref(direct_url),
+                    )
+            if result is None:
+                try:
+                    result = await fetch_url(direct_url, readability_fallback=readability)
+                except FetchBlockedError as blocked:
+                    page_doi, page_arxiv = extract_page_identifiers(blocked.page_html)
+                    if not _recovered and (page_arxiv or (page_doi and page_doi != doi)):
+                        # The blocked page declared its own identifiers: ingest
+                        # through those (once) and alias this URL to the result.
+                        target = (
+                            f"https://arxiv.org/abs/{page_arxiv}" if page_arxiv
+                            else f"doi:{page_doi}"
+                        )
+                        logger.info(
+                            "%s blocked; retrying via declared %s",
+                            safe_url_ref(direct_url), "arXiv ID" if page_arxiv else "DOI",
+                        )
+                        entry_id = await self.ingest_paper(target, _recovered=True)
+                        if entry_id:
+                            self._url_index[url] = entry_id
+                            if doi_url:
+                                self._url_index[doi_url] = entry_id
+                        return entry_id
+                    if doi:
+                        raise type(blocked)(
+                            f"{blocked} No usable open-access copy found for DOI {doi}.",
+                            url=blocked.url,
+                        ) from None
+                    raise
+            if doi_url:
+                canonical_url = doi_url
             else:
-                canonical_url = resolved_url
+                resolved_arxiv_id = extract_arxiv_id(result.url)
+                if resolved_arxiv_id:
+                    canonical_url = f"https://arxiv.org/abs/{resolved_arxiv_id}"
+                else:
+                    canonical_url = result.url
 
-            if canonical_url in self._url_index:
-                logger.info("Paper already ingested after resolving %s: %s", url, canonical_url)
-                self._url_index[url] = self._url_index[canonical_url]
-                return self._url_index[canonical_url]
+            known = self._known_entry(canonical_url, url, doi_url)
+            if known:
+                return known
+
+        if doi:
+            result.metadata = {**result.metadata, "doi": doi}
+            if open_copy:
+                result.metadata["open_copy_via"] = open_copy.source
+                if open_copy.title and not result.title:
+                    result.title = open_copy.title
 
         if not result.content.strip():
             # fetch_url already raises for this; fetch_arxiv does not. Raise
             # so batch callers list the URL as failed (bug 8f9c7842).
             from urllib.parse import urlparse
 
-            from researcher.fetcher import FetchNoContentError, safe_url_ref
+            from researcher.fetcher import FetchNoContentError
 
             parsed = urlparse(url)
             raise FetchNoContentError(
@@ -577,6 +691,8 @@ class ResearchPipeline:
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
+        if doi_url:
+            self._url_index[doi_url] = entry_id
 
         self.digest.record(
             summary=f"Ingested paper: {result.title or url}",

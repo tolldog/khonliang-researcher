@@ -85,6 +85,16 @@ feeds_opml: feeds.opml
 #   readability_fallback:
 #     proxy: "https://r.jina.ai/{url}"
 #     hosts: ["substack.com", "medium.com"]
+#   # DOI open-copy resolution (on by default). A URL carrying a DOI, a bare
+#   # "doi:10.x/..." input, or a blocked page that declares a DOI is looked up
+#   # in OpenAlex, then Semantic Scholar, and the arXiv copy (else an
+#   # open-access PDF) is fetched instead of the publisher page. Keys are
+#   # optional; OpenAlex shares a small free daily budget per IP without one.
+#   open_access:
+#     enabled: true
+#     mailto: "you@example.com"
+#     openalex_api_key: ""
+#     semantic_scholar_api_key: ""
 
 # Embedded distillation worker. The agent runs a background loop that drains
 # the ingest queue (distills INGESTED entries) and idle-polls when empty, so
