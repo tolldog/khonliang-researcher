@@ -41,8 +41,11 @@ from researcher.fetcher import (
 from researcher.open_access import (
     OpenCopy,
     extract_doi,
+    arxiv_id_from_doi,
     extract_page_identifiers,
+    lookup_by_title,
     resolve_open_copy,
+    title_key,
 )
 from researcher.sources import (
     ARXIV as ARXIV_SOURCE,
@@ -243,6 +246,44 @@ def _fetcher_cfg(config) -> Dict[str, Any]:
 def _open_access_cfg(config) -> "Dict[str, Any] | None":
     """``fetcher.open_access`` from a possibly-absent/malformed config."""
     return _fetcher_cfg(config).get("open_access")
+
+
+def _has_paper_ids(metadata: Dict[str, Any], url: str) -> bool:
+    """Whether an entry carries an arXiv ID or DOI of its own. IDs found by
+    looking its title up (``ids_via: title_lookup``) don't count: they came
+    from the title, so they can't tell two same-titled papers apart."""
+    if extract_arxiv_id(url or ""):
+        return True
+    if metadata.get("ids_via") == "title_lookup":
+        return False
+    return bool(metadata.get("arxiv_id") or metadata.get("doi"))
+
+
+def _paper_title_keys(
+    metadata: Dict[str, Any], title: "str | None", has_ids: bool,
+) -> "tuple[Optional[str], List[str]]":
+    """``(own_key, match_keys)``: the URL-index key an entry's title is stored
+    under, and the keys a new entry with this title may match. ``(None, [])``
+    when the title doesn't identify a paper.
+
+    Only titles that identify a paper count: one the page declares in
+    ``citation_title``, or the title of an arXiv or DOI entry. A plain web
+    page's ``<title>`` doesn't, so two blog posts with the same headline are
+    not merged.
+
+    A title only links an entry without an arXiv ID or DOI to another entry
+    (a USENIX landing page to its arXiv copy, or the reverse). Two entries that
+    both have identifiers are distinct papers when those differ, however alike
+    their titles ("Large Language Models: A Survey"), so entries with
+    identifiers are keyed ``title:`` and only match ``title-noid:`` keys.
+    """
+    candidate = metadata.get("citation_title") or (title if has_ids else None)
+    key = title_key(candidate)
+    if not key:
+        return None, []
+    if has_ids:
+        return f"title:{key}", [f"title-noid:{key}"]
+    return f"title-noid:{key}", [f"title:{key}", f"title-noid:{key}"]
 
 
 def _adapter_disabled(config, name: str) -> bool:
@@ -520,6 +561,15 @@ class ResearchPipeline:
             doi = entry.metadata.get("doi", "")
             if isinstance(doi, str) and doi:
                 self._url_index[f"https://doi.org/{doi}"] = entry.id
+            arxiv_id = entry.metadata.get("arxiv_id", "")
+            if isinstance(arxiv_id, str) and arxiv_id:
+                self._url_index.setdefault(f"https://arxiv.org/abs/{arxiv_id}", entry.id)
+            if "paper" in (entry.tags or []):
+                key, _ = _paper_title_keys(
+                    entry.metadata, entry.title, _has_paper_ids(entry.metadata, url),
+                )
+                if key:
+                    self._url_index.setdefault(key, entry.id)
 
     def _migrate_status(self):
         """One-time migration: backfill EntryStatus from tags for existing entries."""
@@ -556,6 +606,76 @@ class ResearchPipeline:
                 if alias:
                     self._url_index[alias] = entry_id
         return entry_id
+
+    def _known_by_title(self, match_keys: "List[str]", *aliases: "str | None") -> Optional[str]:
+        for key in match_keys:
+            known = self._known_entry(key, *aliases)
+            if known:
+                return known
+        return None
+
+    async def _known_by_identity(
+        self, result: FetchResult, config, *aliases: "str | None",
+    ) -> "tuple[Optional[str], Dict[str, str]]":
+        """Recognise a page with no DOI or arXiv URL (a USENIX landing page) as
+        a paper already stored under another URL, usually its arXiv copy.
+
+        Checks, cheapest first: the arXiv ID / DOI the page declares, a stored
+        paper with the same title, then an OpenAlex / Semantic Scholar lookup by
+        title (only for pages that declare ``citation_title``, i.e. look like a
+        paper). Returns ``(entry_id, {})`` on a match, else ``(None, ids)``
+        with the arXiv ID / DOI found, so the new entry is indexed under them
+        and a later ingest of its arXiv copy dedups against it.
+        """
+        meta = result.metadata
+        arxiv_id = meta.get("page_arxiv_id") or ""
+        doi = meta.get("page_doi") or ""
+
+        def known_by_ids(arxiv_id: str, doi: str) -> Optional[str]:
+            keys = []
+            if arxiv_id:
+                keys.append(f"https://arxiv.org/abs/{arxiv_id}")
+            if doi:
+                keys.append(f"https://doi.org/{doi}")
+            for key in keys:
+                known = self._known_entry(key, *aliases)
+                if known:
+                    return known
+            return None
+
+        identity_via = ""
+        _, match_keys = _paper_title_keys(meta, result.title, bool(arxiv_id or doi))
+        known = known_by_ids(arxiv_id, doi) or self._known_by_title(match_keys, *aliases)
+        if known:
+            return known, {}
+        if meta.get("citation_title") and not (arxiv_id and doi):
+            # A work whose identifiers contradict the ones the page declares is
+            # a different paper with the same title.
+            matches = [
+                m for m in await lookup_by_title(meta["citation_title"], _open_access_cfg(config))
+                if not (doi and m.doi and m.doi != doi and not arxiv_id_from_doi(m.doi))
+                and not (arxiv_id and (m.arxiv_id or arxiv_id_from_doi(m.doi) or arxiv_id) != arxiv_id)
+            ]
+            arxiv_ids = {m.arxiv_id or arxiv_id_from_doi(m.doi) or "" for m in matches} - {""}
+            # A preprint and its conference version often come back as two
+            # works sharing one arXiv ID; that still identifies the page. Two
+            # arXiv IDs mean several papers share the title, so none is used,
+            # and a DOI is only adopted from a single, unambiguous match.
+            if len(arxiv_ids) <= 1:
+                found_arxiv = next(iter(arxiv_ids), "")
+                found_doi = matches[0].doi if len(matches) == 1 else ""
+                known = known_by_ids(found_arxiv, found_doi)
+                if known:
+                    return known, {}
+                if (found_arxiv and not arxiv_id) or (found_doi and not doi):
+                    if not (arxiv_id or doi):
+                        identity_via = "title_lookup"
+                    arxiv_id = arxiv_id or found_arxiv
+                    doi = doi or found_doi
+        ids = {k: v for k, v in (("arxiv_id", arxiv_id), ("doi", doi)) if v}
+        if ids and identity_via:
+            ids["ids_via"] = identity_via
+        return None, ids
 
     async def _prefer_declared_pdf(self, result: FetchResult, readability) -> FetchResult:
         """Swap an abstract-only landing page for the PDF it declares in
@@ -626,6 +746,7 @@ class ResearchPipeline:
             source = match_source(url, disabled_adapters(_fetcher_cfg(config).get("adapters")))
 
         result = None
+        identity: Dict[str, str] = {}
         if source:
             canonical_url = source.canonical_url
             known = self._known_entry(canonical_url, url, doi_url)
@@ -695,9 +816,15 @@ class ResearchPipeline:
             known = self._known_entry(canonical_url, url, doi_url)
             if known:
                 return known
+            if not doi_url:
+                known, identity = await self._known_by_identity(result, config, canonical_url, url)
+                if known:
+                    return known
             if not _adapter_disabled(config, "citation_pdf_url"):
                 result = await self._prefer_declared_pdf(result, readability)
 
+        if identity:
+            result.metadata = {**result.metadata, **identity}
         if doi:
             result.metadata = {**result.metadata, "doi": doi}
             if open_copy:
@@ -717,6 +844,25 @@ class ResearchPipeline:
                 f"{safe_url_ref(url)} returned no extractable text.",
                 url=url if not (parsed.username or parsed.password) else None,
             )
+
+        # The same paper reached through another source (its arXiv copy after
+        # a USENIX landing page, or the reverse) is stored once.
+        # Re-checked here because the PDF fetch above yields: another ingest
+        # may have stored the paper meanwhile.
+        identity_keys = [
+            f"https://arxiv.org/abs/{identity['arxiv_id']}" if identity.get("arxiv_id") else "",
+            f"https://doi.org/{identity['doi']}" if identity.get("doi") else "",
+        ]
+        for key in filter(None, identity_keys):
+            known = self._known_entry(key, canonical_url, url, doi_url)
+            if known:
+                return known
+        title_index, match_keys = _paper_title_keys(
+            result.metadata, result.title, _has_paper_ids(result.metadata, canonical_url),
+        )
+        known = self._known_by_title(match_keys, canonical_url, url, doi_url)
+        if known:
+            return known
 
         # Store as Tier 2 — use canonical URL for consistent IDs
         import hashlib
@@ -745,6 +891,12 @@ class ResearchPipeline:
             self._url_index[url] = entry_id
         if doi_url:
             self._url_index[doi_url] = entry_id
+        if identity.get("arxiv_id"):
+            self._url_index.setdefault(f"https://arxiv.org/abs/{identity['arxiv_id']}", entry_id)
+        if identity.get("doi"):
+            self._url_index.setdefault(f"https://doi.org/{identity['doi']}", entry_id)
+        if title_index:
+            self._url_index.setdefault(title_index, entry_id)
 
         self.digest.record(
             summary=f"Ingested paper: {result.title or url}",
@@ -855,6 +1007,13 @@ class ResearchPipeline:
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
+        # Same title key _build_url_index gives it, so a landing page ingested
+        # later matches it before and after a restart alike.
+        title_index, _ = _paper_title_keys(
+            entry.metadata, entry.title, _has_paper_ids(entry.metadata, canonical_url),
+        )
+        if title_index:
+            self._url_index.setdefault(title_index, entry_id)
 
         self.digest.record(
             summary=f"Ingested URL (caller body): {entry.title}",
