@@ -73,7 +73,7 @@ Where paper URLs are fetched from (configured under `fetcher:` in `config.exampl
 - Site adapters handle arXiv, Hugging Face papers (as the arXiv paper) and model/dataset/Space pages (as the repo README). Abstract-only landing pages that declare a same-host `citation_pdf_url` (USENIX, ACL Anthology, PMLR) are swapped for the PDF.
 - A page that returns no paper text (empty, bot challenge, JavaScript-only shell) is rejected rather than stored.
 
-Sites behind bot detection or a human-verification check, such as IEEE Xplore `/document/N` pages and OpenReview, can't be fetched automatically, and the researcher doesn't try to get past those checks. Pass the paper's DOI or arXiv ID instead, or open the page in your own browser and pass its text to `ingest_url_with_body`.
+Sites behind bot detection or a human-verification check, such as IEEE Xplore `/document/N` pages and OpenReview, can't be fetched automatically, and the researcher doesn't try to get past those checks. Pass the paper's DOI or arXiv ID instead, or open the page in your own browser and pass its text to `ingest_url_with_body`. For IEEE links, setting `fetcher.ieee.api_key` (an IEEE Xplore Metadata API key) lets the researcher look up the DOI from the article number itself.
 
 Ask the running agent for compact evidence:
 
