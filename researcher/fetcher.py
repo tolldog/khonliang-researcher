@@ -119,6 +119,11 @@ def _is_known_blocked_host(host: str) -> bool:
     return any(h == known or h.endswith("." + known) for known in _KNOWN_BLOCKED_HOSTS)
 
 
+# How much of a blocked/empty page's HTML to keep on the exception for DOI
+# extraction; metadata lives in <head>, so the start of the page is enough.
+_PAGE_HTML_KEEP_CHARS = 256_000
+
+
 class FetchBlockedError(RuntimeError):
     """The remote rejected the request despite a browser fingerprint.
 
@@ -135,9 +140,14 @@ class FetchBlockedError(RuntimeError):
     on this so a shortlink that lands on a blocked host still triggers it.
     """
 
-    def __init__(self, message: str, *, url: "str | None" = None):
+    def __init__(
+        self, message: str, *, url: "str | None" = None, page_html: str = "",
+    ):
         super().__init__(message)
         self.url = url
+        # The blocked page's HTML (capped), when one was read. ``ingest_paper``
+        # looks for a DOI in its metadata to find an open copy.
+        self.page_html = page_html[:_PAGE_HTML_KEEP_CHARS]
 
 
 class FetchNoContentError(FetchBlockedError):
@@ -535,6 +545,7 @@ async def _fetch_url_direct(
             "open-access copy, or fetch the page in a browser and pass the "
             "body to ingest_url_with_body.",
             url=url if not (parsed.username or parsed.password) else None,
+            page_html=text_content if fmt == ContentFormat.HTML else "",
         )
 
     return FetchResult(
@@ -651,6 +662,7 @@ async def fetch_url(
                 f"{safe_ref} was blocked and the readability-proxy fallback "
                 f"({proxy_host}) also failed.",
                 url=blocked_url,
+                page_html=blocked.page_html,
             ) from None
         # Stamp the result to the actually-blocked url (the resolved target for
         # a shortlink) so dedupe/backlinks key on the real resource, not the
