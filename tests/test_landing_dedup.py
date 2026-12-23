@@ -93,6 +93,7 @@ def test_title_key_ignores_braces_case_and_punctuation():
     assert title_key("{ServerlessLLM}: {Low-Latency} Serverless Inference for Large Language Models") \
         == title_key("serverlessllm  low latency serverless inference for large language models")
     assert title_key("Café Société: A Study of Things") == title_key("Cafe Societe — a study of things")
+    assert title_key("[2401.14351v2] " + TITLE) == title_key(TITLE)
     assert title_key("Introduction") is None
     assert title_key("A B C D") is None  # under 20 characters
     assert title_key(None) is None
@@ -214,6 +215,14 @@ def test_landing_with_lookup_doi_still_matches_later_arxiv_copy(net):
     # Same after a restart.
     restarted = _pipe(pipe.knowledge.entries[:1])
     assert restarted._url_index[f"title-noid:{title_key(TITLE)}"] == landing_id
+
+
+def test_lookup_result_contradicting_the_declared_doi_is_ignored(net):
+    pipe = _pipe([_stored("arx", ARXIV_ABS, "An Earlier Preprint Title For It")])
+    net["pages"][LANDING] = _landing(page_doi="10.5555/declared")
+    net["matches"] = [TitleMatch(source="openalex", doi="10.5555/other", arxiv_id="2401.14351")]
+    new_id = asyncio.run(pipe.ingest_paper(LANDING))
+    assert new_id != "arx" and pipe.knowledge.entries[-1].metadata.get("arxiv_id") is None
 
 
 def test_doi_cited_in_page_json_is_not_the_pages_own():

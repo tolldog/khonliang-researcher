@@ -649,7 +649,13 @@ class ResearchPipeline:
         if known:
             return known, {}
         if meta.get("citation_title") and not (arxiv_id and doi):
-            matches = await lookup_by_title(meta["citation_title"], _open_access_cfg(config))
+            # A work whose identifiers contradict the ones the page declares is
+            # a different paper with the same title.
+            matches = [
+                m for m in await lookup_by_title(meta["citation_title"], _open_access_cfg(config))
+                if not (doi and m.doi and m.doi != doi and not arxiv_id_from_doi(m.doi))
+                and not (arxiv_id and (m.arxiv_id or arxiv_id_from_doi(m.doi) or arxiv_id) != arxiv_id)
+            ]
             arxiv_ids = {m.arxiv_id or arxiv_id_from_doi(m.doi) or "" for m in matches} - {""}
             # A preprint and its conference version often come back as two
             # works sharing one arXiv ID; that still identifies the page. Two
@@ -841,6 +847,16 @@ class ResearchPipeline:
 
         # The same paper reached through another source (its arXiv copy after
         # a USENIX landing page, or the reverse) is stored once.
+        # Re-checked here because the PDF fetch above yields: another ingest
+        # may have stored the paper meanwhile.
+        identity_keys = [
+            f"https://arxiv.org/abs/{identity['arxiv_id']}" if identity.get("arxiv_id") else "",
+            f"https://doi.org/{identity['doi']}" if identity.get("doi") else "",
+        ]
+        for key in filter(None, identity_keys):
+            known = self._known_entry(key, canonical_url, url, doi_url)
+            if known:
+                return known
         title_index, match_keys = _paper_title_keys(
             result.metadata, result.title, _has_paper_ids(result.metadata, canonical_url),
         )
@@ -991,6 +1007,13 @@ class ResearchPipeline:
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
+        # Same title key _build_url_index gives it, so a landing page ingested
+        # later matches it before and after a restart alike.
+        title_index, _ = _paper_title_keys(
+            entry.metadata, entry.title, _has_paper_ids(entry.metadata, canonical_url),
+        )
+        if title_index:
+            self._url_index.setdefault(title_index, entry_id)
 
         self.digest.record(
             summary=f"Ingested URL (caller body): {entry.title}",

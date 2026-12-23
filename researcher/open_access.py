@@ -35,6 +35,7 @@ _S2_TITLE_MATCH = "https://api.semanticscholar.org/graph/v1/paper/search/match"
 # identify a paper on its own.
 _TITLE_KEY_MIN_WORDS = 4
 _TITLE_KEY_MIN_CHARS = 20
+_ARXIV_TITLE_PREFIX_RE = re.compile(r"^\s*\[\d{4}\.\d{4,5}(?:v\d+)?\]\s*")
 _LOOKUP_TIMEOUT_S = 15
 
 # DOI syntax: "10." + registrant code + "/" + suffix. The suffix may contain
@@ -173,6 +174,8 @@ def title_key(title: Any) -> Optional[str]:
     """
     if not isinstance(title, str):
         return None
+    # arXiv's abstract page titles itself "[2401.14351] Title".
+    title = _ARXIV_TITLE_PREFIX_RE.sub("", title)
     folded = unicodedata.normalize("NFKD", html_lib.unescape(title))
     folded = "".join(ch for ch in folded if not unicodedata.combining(ch)).casefold()
     words = re.sub(r"[^\w]+|_", " ", folded).split()
