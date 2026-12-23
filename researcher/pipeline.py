@@ -813,15 +813,16 @@ class ResearchPipeline:
                     if ieee_article_number(url):
                         ieee_cfg = _fetcher_cfg(config).get("ieee")
                         has_key = isinstance(ieee_cfg, dict) and bool(ieee_cfg.get("api_key"))
-                        how = (
-                            "the IEEE Xplore API lookup found no DOI for it" if has_key
-                            else "set fetcher.ieee.api_key to look the DOI up"
+                        hint = (
+                            "IEEE Xplore links only carry IEEE's article number, and the "
+                            "IEEE Xplore API lookup found no DOI for it: pass the paper's "
+                            "DOI (doi:10.1109/...) instead."
+                            if has_key else
+                            "IEEE Xplore links only carry IEEE's article number: pass the "
+                            "paper's DOI (doi:10.1109/...) instead, or set "
+                            "fetcher.ieee.api_key to look it up."
                         )
-                        raise type(blocked)(
-                            f"{blocked} IEEE Xplore links only carry IEEE's article number "
-                            f"and {how}: pass the paper's DOI (doi:10.1109/...) instead.",
-                            url=blocked.url,
-                        ) from None
+                        raise type(blocked)(f"{blocked} {hint}", url=blocked.url) from None
                     raise
             if doi_url:
                 canonical_url = doi_url
