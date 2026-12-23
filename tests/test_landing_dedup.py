@@ -201,6 +201,21 @@ def test_preprint_and_conference_version_share_one_arxiv_id(net):
     assert asyncio.run(pipe.ingest_paper(LANDING)) == "arx"
 
 
+def test_landing_with_lookup_doi_still_matches_later_arxiv_copy(net):
+    # The lookup found only the conference DOI; the arXiv copy arrives later.
+    pipe = _pipe()
+    net["pages"][LANDING] = _landing()
+    net["matches"] = [TitleMatch(source="openalex", doi="10.5555/osdi24-fu")]
+    landing_id = asyncio.run(pipe.ingest_paper(LANDING))
+    assert pipe.knowledge.entries[0].metadata["ids_via"] == "title_lookup"
+
+    net["pages"]["arxiv:2401.14351"] = _arxiv()
+    assert asyncio.run(pipe.ingest_paper(ARXIV_ABS)) == landing_id
+    # Same after a restart.
+    restarted = _pipe(pipe.knowledge.entries[:1])
+    assert restarted._url_index[f"title-noid:{title_key(TITLE)}"] == landing_id
+
+
 def test_doi_cited_in_page_json_is_not_the_pages_own():
     html = (
         "<html><head><title>Why this paper matters</title>"

@@ -249,8 +249,14 @@ def _open_access_cfg(config) -> "Dict[str, Any] | None":
 
 
 def _has_paper_ids(metadata: Dict[str, Any], url: str) -> bool:
-    """Whether an entry carries an arXiv ID or DOI of its own."""
-    return bool(extract_arxiv_id(url or "") or metadata.get("arxiv_id") or metadata.get("doi"))
+    """Whether an entry carries an arXiv ID or DOI of its own. IDs found by
+    looking its title up (``ids_via: title_lookup``) don't count: they came
+    from the title, so they can't tell two same-titled papers apart."""
+    if extract_arxiv_id(url or ""):
+        return True
+    if metadata.get("ids_via") == "title_lookup":
+        return False
+    return bool(metadata.get("arxiv_id") or metadata.get("doi"))
 
 
 def _paper_title_keys(
@@ -637,6 +643,7 @@ class ResearchPipeline:
                     return known
             return None
 
+        identity_via = ""
         _, match_keys = _paper_title_keys(meta, result.title, bool(arxiv_id or doi))
         known = known_by_ids(arxiv_id, doi) or self._known_by_title(match_keys, *aliases)
         if known:
@@ -654,9 +661,15 @@ class ResearchPipeline:
                 known = known_by_ids(found_arxiv, found_doi)
                 if known:
                     return known, {}
-                arxiv_id = arxiv_id or found_arxiv
-                doi = doi or found_doi
-        return None, {k: v for k, v in (("arxiv_id", arxiv_id), ("doi", doi)) if v}
+                if (found_arxiv and not arxiv_id) or (found_doi and not doi):
+                    if not (arxiv_id or doi):
+                        identity_via = "title_lookup"
+                    arxiv_id = arxiv_id or found_arxiv
+                    doi = doi or found_doi
+        ids = {k: v for k, v in (("arxiv_id", arxiv_id), ("doi", doi)) if v}
+        if ids and identity_via:
+            ids["ids_via"] = identity_via
+        return None, ids
 
     async def _prefer_declared_pdf(self, result: FetchResult, readability) -> FetchResult:
         """Swap an abstract-only landing page for the PDF it declares in
