@@ -223,6 +223,9 @@ def iter_meta(html: str):
         for key, value in _META_ATTR_RE.findall(tag):
             if value[:1] in "\"'":
                 value = value[1:-1]
+            elif value.endswith("/") and tag.rstrip(">").rstrip().endswith(value):
+                # Bare value right before a self-closing "/>": the slash is markup.
+                value = value[:-1]
             attrs[key.lower()] = html_lib.unescape(value)
         name = (attrs.get("name") or attrs.get("property") or "").lower()
         if name:
@@ -232,8 +235,8 @@ def iter_meta(html: str):
 def citation_pdf_url(html: str, page_url: str) -> Optional[str]:
     """The ``citation_pdf_url`` a landing page declares (Highwire metadata,
     used by USENIX, ACL Anthology, PMLR and most journal platforms), resolved
-    against ``page_url``. Only a URL on the same site is returned, so a page
-    can't point the fetcher at an unrelated host."""
+    against ``page_url``. Only a URL on the same host (``www.`` aside) is
+    returned, so a page can't point the fetcher at another host."""
     for name, content in iter_meta(html):
         if name != "citation_pdf_url" or not content:
             continue
@@ -246,15 +249,16 @@ def citation_pdf_url(html: str, page_url: str) -> Optional[str]:
 
 
 def _same_site(host_a: str, host_b: str) -> bool:
-    """Same host, or both under the same parent domain (www.usenix.org and
-    usenix.org; proceedings.mlr.press and mlr.press)."""
-    a, b = host_a.lower().split("."), host_b.lower().split(".")
-    # Country second-level domains (ox.ac.uk, foo.co.jp) need three labels.
-    n = 3 if len(a[-1]) == 2 and len(a) >= 3 and a[-2] in _SECOND_LEVEL else 2
-    return len(a) >= n and len(b) >= n and a[-n:] == b[-n:]
+    """Same host, ignoring a leading ``www.`` (www.usenix.org / usenix.org).
 
+    Deliberately not "same parent domain": shared hosting (*.github.io,
+    *.s3.amazonaws.com) and IP literals would make unrelated hosts match.
+    """
+    def bare(host: str) -> str:
+        host = host.lower().rstrip(".")
+        return host[4:] if host.startswith("www.") else host
 
-_SECOND_LEVEL = frozenset({"ac", "co", "com", "edu", "gov", "net", "org", "or", "ne"})
+    return bool(host_a) and bare(host_a) == bare(host_b)
 
 
 def extract_arxiv_id(url_or_id: str) -> Optional[str]:
@@ -537,6 +541,9 @@ async def _fetch_url_direct(
                     )
                 resp.raise_for_status()
                 content_type = resp.headers.get("Content-Type", "")
+                # Where redirects ended (doi.org -> publisher): page-relative
+                # links such as citation_pdf_url resolve against this.
+                final_url = str(getattr(resp, "url", "") or url)
                 fmt = _detect_format(url, content_type)
 
                 if fmt == ContentFormat.PDF:
@@ -601,8 +608,8 @@ async def _fetch_url_direct(
 
     metadata = {"source": "web", "content_type": content_type}
     if fmt == ContentFormat.HTML:
-        pdf_url = citation_pdf_url(text_content, url)
-        if pdf_url and pdf_url != url:
+        pdf_url = citation_pdf_url(text_content, final_url)
+        if pdf_url and pdf_url not in (url, final_url):
             metadata["citation_pdf_url"] = pdf_url
     return FetchResult(
         url=url,

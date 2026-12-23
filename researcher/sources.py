@@ -16,12 +16,16 @@ follows that link when the landing page is only an abstract.
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import re
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
 from researcher.fetcher import FetchResult, extract_arxiv_id, fetch_arxiv, fetch_url
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass
@@ -61,12 +65,16 @@ class ArxivSource(SourceAdapter):
 
 
 _HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
-_HF_REPO_RE = re.compile(r"^/(?:(datasets|spaces)/)?([\w.-]+)/([\w.-]+)(?:/|$)")
+_HF_REPO_RE = re.compile(
+    r"^/(?:(datasets|spaces)/)?([\w.-]+)/([\w.-]+)"
+    r"(?:/(?:blob|tree|resolve|raw)/([^/]+))?(?:/|$)"
+)
 # Top-level huggingface.co paths that are site pages, not "<owner>/<repo>".
 _HF_RESERVED = frozenset({
     "docs", "blog", "learn", "models", "datasets", "spaces", "papers", "api",
     "organizations", "settings", "join", "login", "pricing", "tasks", "collections",
     "posts", "chat", "enterprise", "inference-endpoints", "new", "notifications",
+    "terms-of-service", "privacy", "changelog", "storage", "hub", "about",
 })
 
 
@@ -108,15 +116,23 @@ class HuggingFaceCardSource(SourceAdapter):
         m = _HF_REPO_RE.match(path or "")
         if not m:
             return None
-        kind, owner, repo = m.groups()
+        kind, owner, repo, rev = m.groups()
         if not kind and owner in _HF_RESERVED:
             return None
         prefix = f"/{kind}" if kind else ""
         repo_url = f"https://huggingface.co{prefix}/{owner}/{repo}"
-        return SourceMatch(self, repo_url, f"{repo_url}/raw/main/README.md")
+        return SourceMatch(self, repo_url, f"{repo_url}/raw/{rev or 'main'}/README.md")
 
     async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
-        result = await fetch_url(match.target, readability_fallback=readability_fallback)
+        try:
+            result = await fetch_url(match.target, readability_fallback=readability_fallback)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - no README / gated / other branch
+            logger.info(
+                "No README at %s (%s); fetching the repo page", match.target, type(exc).__name__,
+            )
+            return await fetch_url(match.canonical_url, readability_fallback=readability_fallback)
         result.url = match.canonical_url
         result.metadata = {**result.metadata, "source": "huggingface", "readme_url": match.target}
         if not result.title or result.title == "README":

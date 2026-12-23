@@ -582,7 +582,12 @@ class ResearchPipeline:
             return result
         pdf.url = result.url
         pdf.title = result.title or pdf.title
-        pdf.metadata = {**result.metadata, **pdf.metadata, "pdf_url": pdf_url, "landing_url": result.url}
+        pdf.metadata = {
+            **result.metadata,
+            "content_type": pdf.metadata.get("content_type", ""),
+            "pdf_url": pdf_url,
+            "landing_url": result.url,
+        }
         return pdf
 
     async def ingest_paper(self, url: str, *, _recovered: bool = False) -> Optional[str]:

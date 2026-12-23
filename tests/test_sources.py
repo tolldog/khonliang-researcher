@@ -22,6 +22,8 @@ from researcher.sources import disabled_adapters, match_source
          "https://huggingface.co/Qwen/Qwen3.5-9B", "https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/README.md"),
         ("https://huggingface.co/datasets/allenai/c4", "huggingface_cards",
          "https://huggingface.co/datasets/allenai/c4", "https://huggingface.co/datasets/allenai/c4/raw/main/README.md"),
+        ("https://huggingface.co/org/model/blob/v2.0/config.json", "huggingface_cards",
+         "https://huggingface.co/org/model", "https://huggingface.co/org/model/raw/v2.0/README.md"),
     ],
 )
 def test_adapter_matches(url, adapter, canonical, target):
@@ -34,6 +36,7 @@ def test_adapter_matches(url, adapter, canonical, target):
     "https://huggingface.co/blog/some-post",
     "https://huggingface.co/papers",
     "https://huggingface.co/Qwen",
+    "https://huggingface.co/terms-of-service/2024",
     "https://evil.example.com/huggingface.co/Qwen/Qwen3.5-9B",
     "https://www.usenix.org/conference/osdi24/presentation/fu",
 ])
@@ -55,6 +58,8 @@ def test_meta_parsing_accepts_unquoted_attributes():
         "<meta name='citation_doi' content='10.18653/v1/2023.acl-long.1'>"
     )
     assert dict(iter_meta(html))["citation_doi"] == "10.18653/v1/2023.acl-long.1"
+    assert dict(iter_meta("<meta name=citation_doi content=10.18653/v1/2023.acl-long.1/>"))[
+        "citation_doi"] == "10.18653/v1/2023.acl-long.1"
     assert citation_pdf_url(html, "https://aclanthology.org/2023.acl-long.1/") == \
         "https://aclanthology.org/2023.acl-long.1.pdf"
 
@@ -65,6 +70,9 @@ def test_meta_parsing_accepts_unquoted_attributes():
     ("https://usenix.org/x.pdf", "https://www.usenix.org/p", "https://usenix.org/x.pdf"),
     ("https://evil.example.com/x.pdf", "https://www.usenix.org/p", None),
     ("https://other.ac.uk/x.pdf", "https://www.ox.ac.uk/p", None),
+    ("https://b.github.io/x.pdf", "https://a.github.io/p", None),
+    ("https://internal.usenix.org/x.pdf", "https://www.usenix.org/p", None),
+    ("http://10.0.0.1/x.pdf", "http://192.168.0.1/p", None),
     ("javascript:alert(1)", "https://www.usenix.org/p", None),
     ("https://user:pw@www.usenix.org/x.pdf", "https://www.usenix.org/p", None),
 ])
@@ -186,6 +194,19 @@ def test_huggingface_card_ingests_readme_under_repo_url(monkeypatch):
     assert calls == [readme]
 
 
+def test_huggingface_card_without_readme_falls_back_to_the_page(monkeypatch):
+    readme = "https://huggingface.co/org/gated/raw/main/README.md"
+    page = "https://huggingface.co/org/gated"
+    calls = _serve(monkeypatch, {
+        readme: RuntimeError("401"),
+        page: FetchResult(url=page, title="org/gated", content="page " * 300,
+                          format=ContentFormat.HTML, metadata={"source": "web"}),
+    })
+    pipe = _pipe()
+    asyncio.run(pipe.ingest_paper(page))
+    assert calls == [readme, page] and pipe.knowledge.entries[0].source == page
+
+
 def test_landing_page_metadata_records_declared_pdf(monkeypatch):
     html = (
         '<html><head><title>ServerlessLLM</title>'
@@ -196,6 +217,8 @@ def test_landing_page_metadata_records_declared_pdf(monkeypatch):
     class _Resp:
         status = 200
         headers = {"Content-Type": "text/html"}
+        # Requested via doi.org; redirects landed on the publisher.
+        url = "https://www.usenix.org/conference/osdi24/presentation/fu"
 
         async def text(self):
             return html
@@ -223,5 +246,5 @@ def test_landing_page_metadata_records_declared_pdf(monkeypatch):
             return False
 
     monkeypatch.setattr(fetcher.aiohttp, "ClientSession", _Session)
-    result = asyncio.run(fetcher.fetch_url(LANDING))
+    result = asyncio.run(fetcher.fetch_url("https://doi.org/10.5555/osdi24-fu"))
     assert result.metadata["citation_pdf_url"] == PDF
