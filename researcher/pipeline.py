@@ -571,20 +571,30 @@ class ResearchPipeline:
             if open_copy and open_copy.arxiv_id:
                 arxiv_id = open_copy.arxiv_id
 
+        result = None
         if arxiv_id:
             # Normalize arxiv URLs to canonical form for dedup
             canonical_url = f"https://arxiv.org/abs/{arxiv_id}"
             known = self._known_entry(canonical_url, url, doi_url)
             if known:
                 return known
-            result = await fetch_arxiv(arxiv_id)
-        else:
+            try:
+                result = await fetch_arxiv(arxiv_id)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001 - DOI input: try the publisher page
+                if not doi:
+                    raise
+                logger.warning(
+                    "arXiv copy %s for DOI %s failed (%s); fetching the DOI directly",
+                    arxiv_id, doi, type(exc).__name__,
+                )
+        if result is None:
             # config / fetcher block may be absent (__new__ test pipes) or
             # malformed (`fetcher: null`, a bare string); the helper fail-closes.
             readability = _readability_fallback_cfg(getattr(self, "config", None))
             # A bare DOI is not fetchable; its doi.org link redirects to the publisher.
             direct_url = doi_url if doi_url and not is_http_url(url) else url
-            result = None
             if open_copy and open_copy.url:
                 try:
                     result = await fetch_url(open_copy.url, readability_fallback=readability)

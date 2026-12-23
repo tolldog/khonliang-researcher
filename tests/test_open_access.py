@@ -28,6 +28,8 @@ from researcher.pipeline import ResearchPipeline
         ("https://www.thelancet.com/journals/lancet/article/PIIS0140-6736(20)30183-5/fulltext", None),
         ("https://doi.org/10.1016/S0140-6736(20)30183-5", "10.1016/s0140-6736(20)30183-5"),
         ("doi:10.1145/3600006.3613139", "10.1145/3600006.3613139"),
+        ("doi:10.5555/example(1)", "10.5555/example(1)"),
+        ("(see doi:10.5555/example(1)).", None),
         ("10.1145/3600006.3613139.", "10.1145/3600006.3613139"),
         ("https://example.com/search?ref=10.1145/3600006.3613139", None),
         ("https://example.com/item?doi=10.1145%2F3600006.3613139", "10.1145/3600006.3613139"),
@@ -114,6 +116,13 @@ def test_openalex_oa_pdf_but_not_the_publisher_doi(monkeypatch):
     ]}})
     copy = asyncio.run(resolve_open_copy(DOI))
     assert (copy.arxiv_id, copy.url) == ("", "https://repo.example.edu/7.pdf")
+
+
+def test_publisher_hosted_oa_pdf_is_an_open_copy(monkeypatch):
+    acm = "10.1145/3600006.3613139"
+    pdf = f"https://dl.acm.org/doi/pdf/{acm}"
+    _stub_lookups(monkeypatch, {"openalex": {"ids": {}, "best_oa_location": {"pdf_url": pdf, "is_oa": True}}})
+    assert asyncio.run(resolve_open_copy(acm)).url == pdf
 
 
 def test_semantic_scholar_used_when_openalex_fails_or_has_nothing(monkeypatch):
@@ -246,6 +255,25 @@ def test_failed_open_copy_falls_back_to_the_publisher_page(monkeypatch):
     ))
     asyncio.run(pipe.ingest_paper(f"doi:{DOI}"))
     assert log["fetch_url"] == ["https://repo.example.edu/7.pdf", f"https://doi.org/{DOI}"]
+
+
+def test_failed_arxiv_copy_falls_back_to_the_publisher_page(monkeypatch):
+    pipe = _pipe()
+
+    async def broken_arxiv(arxiv_id):
+        raise RuntimeError("arXiv 503")
+
+    async def fetch(url):
+        return _result(url)
+
+    log = _patch(
+        monkeypatch, fetch_url=fetch, fetch_arxiv=broken_arxiv,
+        copy=OpenCopy(doi=DOI, source="openalex", arxiv_id="2308.12066"),
+    )
+    entry_id = asyncio.run(pipe.ingest_paper(f"https://doi.org/{DOI}"))
+    assert log["fetch_arxiv"] == ["2308.12066"] and log["fetch_url"] == [f"https://doi.org/{DOI}"]
+    assert pipe.knowledge.entries[0].source == f"https://doi.org/{DOI}"
+    assert pipe._url_index[f"https://doi.org/{DOI}"] == entry_id
 
 
 def test_blocked_publisher_with_no_open_copy_names_the_doi(monkeypatch):

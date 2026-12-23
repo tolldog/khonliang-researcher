@@ -34,7 +34,8 @@ _LOOKUP_TIMEOUT_S = 15
 # almost anything; stop at whitespace, quotes, angle brackets and the URL
 # query/fragment delimiters.
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[^\s\"'<>?#]+)")
-_DOI_TRAILING = ".,;:)]}"
+_DOI_TRAILING = ".,;:]}"
+_DOI_RESOLVER_HOSTS = frozenset({"doi.org", "dx.doi.org", "www.doi.org"})
 # Files and sub-pages publishers append after the DOI in their URLs.
 _DOI_URL_SUFFIX_RE = re.compile(
     r"/(?:abstract|full|fulltext|pdf|epdf|html|meta|references|figures|"
@@ -92,13 +93,15 @@ def normalize_doi(raw: str) -> Optional[str]:
         return None
     doi = match.group(1)
     doi = _DOI_URL_SUFFIX_RE.sub("", doi)
-    doi = doi.rstrip(_DOI_TRAILING)
+    # Trailing punctuation is not part of the DOI; a closing paren is only
+    # when unbalanced (10.1016/S0140-6736(20)30183-5, 10.5555/x(1) keep theirs).
+    while doi and (
+        doi[-1] in _DOI_TRAILING
+        or (doi[-1] == ")" and doi.count(")") > doi.count("("))
+    ):
+        doi = doi[:-1]
     if doi.startswith("10.1101/"):
         doi = _RXIV_SUFFIX_RE.sub("", doi)
-    # Unbalanced closing parens are punctuation, balanced ones belong to
-    # the DOI (e.g. 10.1016/S0140-6736(20)30183-5).
-    while doi.endswith(")") and doi.count(")") > doi.count("("):
-        doi = doi[:-1]
     return doi.lower() if "/" in doi[3:] else None
 
 
@@ -179,9 +182,7 @@ def _from_openalex(doi: str, work: dict) -> Optional[OpenCopy]:
     ]
     for loc in candidates:
         url = loc.get("pdf_url") or loc.get("landing_page_url") or ""
-        # A doi.org link back to the publisher DOI is the paywalled page we
-        # were trying to avoid, not an open copy.
-        if url and normalize_doi(url) != doi:
+        if url and not _is_resolver_link(url):
             return OpenCopy(doi=doi, source="openalex", url=url, title=title)
     return None
 
@@ -192,9 +193,15 @@ def _from_semantic_scholar(doi: str, paper: dict) -> Optional[OpenCopy]:
     if arxiv_id:
         return OpenCopy(doi=doi, source="semantic_scholar", arxiv_id=arxiv_id, title=title)
     pdf = (paper.get("openAccessPdf") or {}).get("url") or ""
-    if pdf and normalize_doi(pdf) != doi:
+    if pdf and not _is_resolver_link(pdf):
         return OpenCopy(doi=doi, source="semantic_scholar", url=pdf, title=title)
     return None
+
+
+def _is_resolver_link(url: str) -> bool:
+    """A doi.org link leads back to the publisher page, which is what we are
+    trying to avoid; any other URL (even a publisher's own OA PDF) is a copy."""
+    return (urlparse(url).hostname or "").lower() in _DOI_RESOLVER_HOSTS
 
 
 def _is_arxiv_url(url: Any) -> bool:
