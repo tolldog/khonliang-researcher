@@ -140,6 +140,58 @@ class FetchBlockedError(RuntimeError):
         self.url = url
 
 
+class FetchNoContentError(FetchBlockedError):
+    """The fetch succeeded at the HTTP level but produced no paper text.
+
+    Raised when conversion yields no text at all (image-only PDF, empty body)
+    or when a short HTML page is a bot challenge / JavaScript-required shell
+    (IEEE Xplore, Cloudflare interstitials), which returns HTTP 200
+    (bug_khonliang-researcher_8f9c7842). Subclasses :class:`FetchBlockedError`
+    so ``fetch_url`` tries the readability proxy where configured, and callers
+    that already route blocked fetches to ``ingest_url_with_body`` keep working.
+    """
+
+
+# Phrases that mark a challenge / JS-required shell instead of content. Matched
+# case-insensitively on whitespace-normalized text, in any format (a readability
+# proxy can hand back the shell as markdown or plain text). A short page is a
+# shell when, after dropping the sentences that contain a marker, fewer than
+# _SHELL_MAX_OTHER_WORDS words remain: IEEE leaves 0, a Cloudflare interstitial
+# ~20, while a short article that mentions JavaScript keeps its other sentences.
+_CHALLENGE_MARKERS = (
+    "enable javascript",
+    "javascript is disabled",
+    "javascript is required",
+    "requires javascript",
+    "please turn javascript on",
+    "verify that you're not a robot",
+    "verify you are human",
+    "verify you are a human",
+    "checking your browser",
+    "checking if the site connection is secure",
+)
+_CHALLENGE_MAX_WORDS = 150
+_SHELL_MAX_OTHER_WORDS = 25
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
+
+
+def _no_content_reason(content: str) -> "str | None":
+    """Why ``content`` is not usable paper text, or ``None`` if it is."""
+    words = content.split()
+    if not words:
+        return "no extractable text"
+    if len(words) > _CHALLENGE_MAX_WORDS:
+        return None
+    normalized = " ".join(words).lower().replace("\u2019", "'")
+    sentences = _SENTENCE_SPLIT_RE.split(normalized)
+    other = [s for s in sentences if not any(m in s for m in _CHALLENGE_MARKERS)]
+    if len(other) == len(sentences):
+        return None
+    if sum(len(s.split()) for s in other) < _SHELL_MAX_OTHER_WORDS:
+        return "a bot-challenge / JavaScript-required page"
+    return None
+
+
 _LINKEDIN_REDIRECT_PAGE_KEY = "d_shortlink_frontend_external_link_redirect_interstitial"
 _MAX_SHORTLINK_REDIRECTS = 3
 
@@ -271,7 +323,10 @@ def _html_to_text(html: str) -> tuple[str, str]:
     """Convert HTML to clean text. Returns (title, body_text)."""
     soup = BeautifulSoup(html, "html.parser")
 
-    for tag in soup.find_all(["script", "style", "nav", "footer", "header"]):
+    # <noscript> holds fallback text ("enable JavaScript to view comments"),
+    # never content; keeping it would trip the challenge-page check on short
+    # posts with a comment widget.
+    for tag in soup.find_all(["script", "style", "nav", "footer", "header", "noscript"]):
         tag.decompose()
 
     title = ""
@@ -472,6 +527,16 @@ async def _fetch_url_direct(
 
     title, content = _convert(raw, text_content, fmt)
 
+    reason = _no_content_reason(content)
+    if reason:
+        safe_ref = f"{parsed.scheme}://{host}{parsed.path or ''}"
+        raise FetchNoContentError(
+            f"{safe_ref} returned {reason}, not paper text. Try an arXiv or "
+            "open-access copy, or fetch the page in a browser and pass the "
+            "body to ingest_url_with_body.",
+            url=url if not (parsed.username or parsed.password) else None,
+        )
+
     return FetchResult(
         url=url,
         title=title,
@@ -538,8 +603,9 @@ async def fetch_url(
 ) -> FetchResult:
     """Fetch any URL, auto-detect format, return clean text.
 
-    On a blocked direct fetch (403/429/503, or any 4xx/5xx from a known
-    anti-bot host) this retries through a configured readability proxy when
+    On a blocked direct fetch (403/429/503, any 4xx/5xx from a known anti-bot
+    host, or a 200 with no paper text: empty body or a bot-challenge /
+    JavaScript-required page) this retries through a configured readability proxy when
     ``readability_fallback`` is set and the host is allowlisted; otherwise the
     original :class:`FetchBlockedError` propagates. Fail-closed: no proxy call
     happens unless the fallback is explicitly configured (see

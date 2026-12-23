@@ -505,7 +505,9 @@ class ResearchPipeline:
     # ------------------------------------------------------------------
 
     async def ingest_paper(self, url: str) -> Optional[str]:
-        """Fetch a paper and store as Tier 2. Returns entry_id or None if duplicate."""
+        """Fetch a paper and store as Tier 2. Returns the entry_id (the existing
+        one for a duplicate). Raises FetchBlockedError when the site refuses the
+        fetch, or its subclass FetchNoContentError when the page has no paper text."""
         # Check for existing
         if url in self._url_index:
             logger.info("Paper already ingested: %s", url)
@@ -538,8 +540,17 @@ class ResearchPipeline:
                 return self._url_index[canonical_url]
 
         if not result.content.strip():
-            logger.warning("Empty content from %s", url)
-            return None
+            # fetch_url already raises for this; fetch_arxiv does not. Raise
+            # so batch callers list the URL as failed (bug 8f9c7842).
+            from urllib.parse import urlparse
+
+            from researcher.fetcher import FetchNoContentError, safe_url_ref
+
+            parsed = urlparse(url)
+            raise FetchNoContentError(
+                f"{safe_url_ref(url)} returned no extractable text.",
+                url=url if not (parsed.username or parsed.password) else None,
+            )
 
         # Store as Tier 2 — use canonical URL for consistent IDs
         import hashlib
@@ -708,9 +719,17 @@ class ResearchPipeline:
         return papers
 
     async def ingest_papers_from_list(
-        self, papers: List[PaperReference], max_concurrent: int = 5
+        self,
+        papers: List[PaperReference],
+        max_concurrent: int = 5,
+        failures: Optional[List[tuple]] = None,
     ) -> List[str]:
-        """Fetch and ingest multiple papers concurrently. Returns entry_ids."""
+        """Fetch and ingest multiple papers concurrently. Returns entry_ids.
+
+        When ``failures`` is given, each paper whose ingest raised is appended
+        to it as ``(url, exception)`` so callers can report which URLs failed
+        and why instead of only a count.
+        """
         sem = asyncio.Semaphore(max_concurrent)
         entry_ids = []
 
@@ -720,10 +739,16 @@ class ResearchPipeline:
                 if eid:
                     entry_ids.append(eid)
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             *[_fetch_one(p) for p in papers],
             return_exceptions=True,
         )
+        if failures is not None:
+            failures.extend(
+                (paper.url, res)
+                for paper, res in zip(papers, results)
+                if isinstance(res, BaseException)
+            )
         return entry_ids
 
     # ------------------------------------------------------------------

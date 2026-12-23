@@ -59,7 +59,13 @@ def fetch(ctx, url):
     pipeline = _get_pipeline(ctx)
 
     async def _fetch():
-        entry_id = await pipeline.ingest_paper(url)
+        from researcher.fetcher import FetchBlockedError
+
+        try:
+            entry_id = await pipeline.ingest_paper(url)
+        except FetchBlockedError as e:
+            click.echo(f"Failed to ingest: {e}", err=True)
+            sys.exit(1)
         if entry_id:
             entry = pipeline.knowledge.get(entry_id)
             title = entry.title if entry else url
