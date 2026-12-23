@@ -110,9 +110,8 @@ class DistillResult:
     # PROCESSING flip) — a transient infra failure, NOT a content failure.
     # Distinct from ``skipped`` (another live owner) and from an ordinary
     # ``success=False`` (LLM/content failure, entry marked FAILED): the entry's
-    # status is left untouched (usually still INGESTED) so the embedded worker's
-    # normal INGESTED-status scan retries it on its own, rather than silently
-    # falling out of automatic retry the way a FAILED status would
+    # status is left untouched (usually still INGESTED) so the embedded worker
+    # retries it on its next scan without spending a distill_retry attempt
     # (bug_khonliang-researcher_706df96b).
     errored: bool = False
     # True when the distill lock itself could not be released (release()
@@ -860,6 +859,111 @@ class ResearchPipeline:
         )
         return False
 
+    # ------------------------------------------------------------------
+    # Distill queue: INGESTED entries plus FAILED ones still owed a retry
+    # ------------------------------------------------------------------
+
+    def _distill_retry_policy(self) -> tuple[int, float]:
+        cfg = self.config.get("distill_retry") or {}
+        return (
+            max(1, int(cfg.get("max_attempts", 3))),
+            max(0.0, float(cfg.get("backoff_s", 3600))),
+        )
+
+    def _mark_distill_failed(self, entry_id: str, error: str) -> None:
+        """Set FAILED and record the attempt, so the queue can retry the
+        entry after a backoff until ``distill_retry.max_attempts``."""
+        entry = self.knowledge.get(entry_id)
+        if entry is not None:
+            meta = dict(entry.metadata or {})
+            meta["distill_attempts"] = int(meta.get("distill_attempts") or 0) + 1
+            meta["last_distill_error"] = str(error)[:500]
+            meta["last_distill_failed_at"] = time.time()
+            entry.metadata = meta
+            self.knowledge.add(entry)
+        self.knowledge.set_status(entry_id, EntryStatus.FAILED)
+
+    def _clear_distill_failures(self, entry_id: str) -> None:
+        """Drop the failure record once a distill succeeds, so a later
+        re-distill starts with a fresh retry budget. Best effort: the
+        entry is already durably DISTILLED."""
+        try:
+            entry = self.knowledge.get(entry_id)
+            meta = dict((entry.metadata or {}) if entry else {})
+            if entry is None or "distill_attempts" not in meta:
+                return
+            for key in ("distill_attempts", "last_distill_error", "last_distill_failed_at"):
+                meta.pop(key, None)
+            entry.metadata = meta
+            self.knowledge.add(entry)
+        except sqlite3.OperationalError:
+            logger.warning("could not clear distill failure record for %s", entry_id, exc_info=True)
+
+    def _failed_retry_state(self, entry: KnowledgeEntry, now: float) -> str:
+        """``due``, ``waiting`` (in backoff) or ``exhausted``. An entry
+        failed before attempts were recorded counts as one attempt, due."""
+        max_attempts, backoff_s = self._distill_retry_policy()
+        meta = entry.metadata or {}
+        attempts = int(meta.get("distill_attempts") or 1)
+        if attempts >= max_attempts:
+            return "exhausted"
+        failed_at = meta.get("last_distill_failed_at")
+        if isinstance(failed_at, (int, float)) and now < failed_at + backoff_s * attempts:
+            return "waiting"
+        return "due"
+
+    def distill_queue(self) -> List[KnowledgeEntry]:
+        """Entries a drainer should distill now: every INGESTED entry, then
+        FAILED entries whose retry is due. A FAILED entry used to drop out
+        of the queue for good (and out of every pending count)."""
+        now = time.time()
+        queue = list(self.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED))
+        queue.extend(
+            e for e in self.knowledge.get_by_status(EntryStatus.FAILED, tier=Tier.IMPORTED)
+            if self._failed_retry_state(e, now) == "due"
+        )
+        return queue
+
+    def distill_queue_counts(self) -> Dict[str, int]:
+        """``pending`` (INGESTED), ``retrying`` (FAILED, retry due or in
+        backoff) and ``failed`` (FAILED, attempts exhausted)."""
+        now = time.time()
+        counts = {
+            "pending": len(self.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED)),
+            "retrying": 0,
+            "failed": 0,
+        }
+        for e in self.knowledge.get_by_status(EntryStatus.FAILED, tier=Tier.IMPORTED):
+            key = "failed" if self._failed_retry_state(e, now) == "exhausted" else "retrying"
+            counts[key] += 1
+        return counts
+
+    def _distill_llm_slots(self) -> asyncio.Semaphore:
+        """Pipeline-wide cap on distill extraction/assessment calls, shared
+        by concurrent distills (embedded worker plus MCP distill tools)."""
+        # Keyed by loop: a semaphore binds to the loop it first waits on,
+        # and CLI paths may drive one pipeline from several asyncio.run()s.
+        loop = asyncio.get_running_loop()
+        held = getattr(self, "_llm_slots", None)
+        if held is None or held[0] is not loop:
+            held = (loop, asyncio.Semaphore(max(1, int(self.config.get("distill_llm_concurrency", 2)))))
+            self._llm_slots = held
+        return held[1]
+
+    def _projects_to_assess(self, entry: KnowledgeEntry) -> Dict[str, Any]:
+        """Projects a distill assesses ``entry`` against.
+
+        A project is skipped only when the entry has a relevance score for
+        it below ``relevance_threshold``; a missing score (entry never
+        scored, or the project was added later) still gets assessed."""
+        projects = self.config.get("projects", {}) or {}
+        scores = (entry.metadata or {}).get("relevance_scores") or {}
+        threshold = float(self.config.get("relevance_threshold", 0.3))
+        return {
+            name: cfg for name, cfg in projects.items()
+            if not isinstance(scores.get(name), (int, float)) or scores[name] >= threshold
+        }
+
     async def distill(self, entry_id: str) -> DistillResult:
         """Run full distillation pipeline on a stored paper.
 
@@ -870,8 +974,8 @@ class ResearchPipeline:
         # each step individually. A transient DB-open failure here must not
         # propagate uncaught (that surfaced as an unhandled OperationalError
         # crashing the ingest job at phase=error — bug 706df96b) and must not
-        # burn the entry to FAILED, since FAILED entries fall out of the
-        # embedded worker's INGESTED-status scan and stop being retried. Leave
+        # burn the entry to FAILED, since a FAILED entry waits out a retry
+        # backoff and spends one of its distill_retry attempts. Leave
         # status untouched (normally still INGESTED) so the next drain cycle
         # naturally retries once the transient condition clears.
         #
@@ -950,26 +1054,33 @@ class ResearchPipeline:
                     "Summarization failed for %s%s",
                     entry_id, f": {result.error}" if result.error else "",
                 )
-                self.knowledge.set_status(entry_id, EntryStatus.FAILED)
+                self._mark_distill_failed(
+                    entry_id,
+                    result.error or summary_resp.get("error") or "summarization failed",
+                )
                 return result
             result.summary = summary_resp["summary"]
 
-            # Step 2: Extract triples + assess all projects in parallel
+            # Step 2: Extract triples + assess the relevant projects, at
+            # most ``distill_llm_concurrency`` LLM calls at a time (all of
+            # them at once overloaded a single GPU with model swaps).
             summary_text = json.dumps(result.summary, indent=2)
-            projects = self.config.get("projects", {})
+            projects = self._projects_to_assess(entry)
+            llm_slots = self._distill_llm_slots()
 
             async def _extract():
-                resp = await self.extractor.handle(summary_text)
+                async with llm_slots:
+                    resp = await self.extractor.handle(summary_text)
                 return resp.get("triples", []) if resp.get("success") else []
 
             async def _assess(name, cfg):
-                resp = await self.assessor.handle(
-                    summary_text,
-                    context={"project_description": cfg.get("description", "")},
-                )
+                async with llm_slots:
+                    resp = await self.assessor.handle(
+                        summary_text,
+                        context={"project_description": cfg.get("description", "")},
+                    )
                 return name, resp.get("assessment") if resp.get("success") else None
 
-            # Fan out: 1 extraction + N assessments concurrently
             tasks = [_extract()]
             for proj_name, proj_cfg in projects.items():
                 tasks.append(_assess(proj_name, proj_cfg))
@@ -984,7 +1095,8 @@ class ResearchPipeline:
 
             # Store results — marks the source entry DISTILLED
             self._store_distillation(entry, result)
-        except Exception:
+            self._clear_distill_failures(entry_id)
+        except Exception as exc:
             # An unhandled error (e.g. summarizer timeout) must set a terminal
             # status, not leave the row PROCESSING. CancelledError is
             # BaseException on 3.11+, so a shutdown/kill still propagates and
@@ -994,7 +1106,7 @@ class ResearchPipeline:
             # A mid-_store crash may have persisted partial summary/triples;
             # clear them so a FAILED row leaves no stale artifacts behind.
             self._clear_distillation_artifacts(entry_id)
-            self.knowledge.set_status(entry_id, EntryStatus.FAILED)
+            self._mark_distill_failed(entry_id, repr(exc))
             return result
         finally:
             # Runs before the enclosing return actually hands control back, so
@@ -1329,7 +1441,7 @@ class ResearchPipeline:
         # them too — safe because recovery skips live-locked papers (abfe679b).
         self.recover_stalled_processing()
         results = []
-        for entry in self.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED):
+        for entry in self.distill_queue():
             result = await self.distill(entry.id)
             results.append(result)
         return results

@@ -2408,8 +2408,11 @@ Most tools accept detail="compact|brief|full":
 
         # Paper stats
         distilled = len(pipeline.knowledge.get_by_status(EntryStatus.DISTILLED, tier=Tier.IMPORTED))
-        pending = len(pipeline.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED))
-        lines.append(f"papers: {distilled} distilled, {pending} pending")
+        q = pipeline.distill_queue_counts()
+        lines.append(
+            f"papers: {distilled} distilled, {q['pending']} pending, "
+            f"{q['retrying']} retrying, {q['failed']} failed"
+        )
 
         return "\n".join(lines)
 

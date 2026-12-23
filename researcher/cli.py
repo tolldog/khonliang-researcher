@@ -1326,8 +1326,11 @@ def health_check(ctx):
 
     # Paper stats
     distilled = len(pipeline.knowledge.get_by_status(EntryStatus.DISTILLED, tier=Tier.IMPORTED))
-    pending = len(pipeline.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED))
-    click.echo(f"Papers: {distilled} distilled, {pending} pending")
+    q = pipeline.distill_queue_counts()
+    click.echo(
+        f"Papers: {distilled} distilled, {q['pending']} pending, "
+        f"{q['retrying']} retrying, {q['failed']} failed"
+    )
 
 
 @cli.command("status")
@@ -1338,16 +1341,16 @@ def worker_status(ctx):
 
     pipeline = _get_pipeline(ctx)
 
-    pending = len(pipeline.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED))
+    q = pipeline.distill_queue_counts()
     processing = len(pipeline.knowledge.get_by_status(EntryStatus.PROCESSING, tier=Tier.IMPORTED))
     distilled = len(pipeline.knowledge.get_by_status(EntryStatus.DISTILLED, tier=Tier.IMPORTED))
-    failed = len(pipeline.knowledge.get_by_status(EntryStatus.FAILED, tier=Tier.IMPORTED))
     skipped = len(pipeline.knowledge.get_by_status(EntryStatus.SKIPPED, tier=Tier.IMPORTED))
 
-    click.echo(f"Pending:    {pending}")
+    click.echo(f"Pending:    {q['pending']}")
     click.echo(f"Processing: {processing}")
     click.echo(f"Distilled:  {distilled}")
-    click.echo(f"Failed:     {failed}")
+    click.echo(f"Retrying:   {q['retrying']}")
+    click.echo(f"Failed:     {q['failed']}")
     click.echo(f"Skipped:    {skipped}")
 
 

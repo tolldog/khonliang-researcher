@@ -18,7 +18,8 @@ from khonliang.roles.base import BaseRole
 
 logger = logging.getLogger(__name__)
 
-PROMPTS_DIR = Path(__file__).parent.parent / "prompts"
+# Package data (see pyproject.toml), so a regular non-editable install ships it.
+PROMPTS_DIR = Path(__file__).parent / "prompts"
 
 # (max_chars, model, max_input_chars)
 _DEFAULT_TIERS = (
@@ -255,12 +256,12 @@ def _clean_for_json(text: str) -> str:
 
 
 def _load_prompt(filename: str) -> str:
-    """Load a prompt file from the prompts/ directory."""
-    path = PROMPTS_DIR / filename
-    if path.exists():
-        return path.read_text().strip()
-    logger.warning("Prompt file not found: %s", path)
-    return f"You are a research paper {filename.replace('.md', '')}."
+    """Load a prompt file from the packaged prompts/ directory.
+
+    A missing prompt is an install bug and must fail loudly: the old
+    one-line stand-in made every role answer without its instructions
+    (summaries came back as prose and every distill failed)."""
+    return (PROMPTS_DIR / filename).read_text().strip()
 
 
 def _build_system_prompt(filename: str, domain_rules: Optional[str]) -> str:

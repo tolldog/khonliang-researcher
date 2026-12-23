@@ -1551,8 +1551,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         """Launch the continuous distillation drain loop as a retained
         background task.
 
-        ``DistillWorker.run()`` processes pending ``INGESTED`` entries then
-        idle-polls when the queue is empty, so ingest paths need not kick it.
+        ``DistillWorker.run()`` processes queued entries (``INGESTED``, plus
+        ``FAILED`` ones whose retry is due) then idle-polls when the queue
+        is empty, so ingest paths need not kick it.
         Without this, the bus-agent deployment never drained the queue —
         ``worker_status`` showed ``running=False`` with items pending forever
         (bug_researcher_0cadd7ea); the only drainer was the standalone

@@ -17,7 +17,7 @@ dependencies = [
     "pyyaml>=6.0",
     "pymupdf>=1.24",
     "markdownify>=0.12",
-    "mcp>=1.0.0",
+    "mcp>=1.0.0,<2",  # mcp 2.x renamed FastMCP (server.py imports mcp.server.fastmcp)
     "khonliang-bus-lib>=0.5.0",  # >=0.5.0 for Welcome / WelcomeEntryPoint exports
     "pydantic>=2.0",  # researcher/structure.py targets caller-supplied
                       # Pydantic schemas directly (fr_researcher_d813ad52);
@@ -46,6 +46,11 @@ khonliang-researcher = "researcher.cli:main"
 
 [tool.setuptools.packages.find]
 include = ["researcher*"]
+
+# Role prompts live inside the package; without this a non-editable
+# install (khonliang-deploy's force-reinstall) dropped them.
+[tool.setuptools.package-data]
+researcher = ["prompts/*.md"]
 
 [build-system]
 requires = ["setuptools>=68"]
