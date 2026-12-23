@@ -95,6 +95,18 @@ distill_worker:
 ingest_async_concurrency: 4
 ingest_max_inflight: 128
 
+# Distillation. After the summary, a distill extracts triples and assesses
+# each project whose relevance score for the paper is >= relevance_threshold
+# (projects with no score yet are assessed too), running at most
+# distill_llm_concurrency LLM calls at a time.
+distill_llm_concurrency: 2
+# A failed distill is retried by the worker after backoff_s * attempts
+# seconds, up to max_attempts attempts; then it stays FAILED. Health
+# reports pending / retrying / failed separately.
+distill_retry:
+  max_attempts: 3
+  backoff_s: 3600
+
 db_path: data/researcher.db
 
 # Optional: bus agent id stamped as the SelfCatalog's source/owner_agent

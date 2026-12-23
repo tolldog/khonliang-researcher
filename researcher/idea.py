@@ -13,7 +13,7 @@ from researcher.roles import _load_prompt
 class IdeaParserRole(BaseIdeaParser):
     """Decompose informal text into claims and search queries.
 
-    Uses the researcher project's prompt file from prompts/idea_parser.md.
+    Uses the packaged prompt file researcher/prompts/idea_parser.md.
     """
 
     def __init__(self, model_pool, **kwargs):

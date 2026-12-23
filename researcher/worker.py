@@ -42,10 +42,11 @@ class DistillWorker(BaseQueueWorker):
         self.pipeline = pipeline
 
     def count_pending(self) -> int:
-        return len(self.pipeline.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED))
+        return len(self.pipeline.distill_queue())
 
     def get_next(self):
-        """Get next ingested paper, skipping papers that failed too many times.
+        """Get the next queued paper (INGESTED, or FAILED with a retry due),
+        skipping papers that failed too many times in this process.
 
         Reclaims papers orphaned by a dead distiller first (bug abfe679b). The
         run loop calls get_next every drain / idle-poll cycle, so this recovers
@@ -54,7 +55,7 @@ class DistillWorker(BaseQueueWorker):
         whose lock owner is gone, never a live in-flight distill.
         """
         self.pipeline.recover_stalled_processing()
-        for entry in self.pipeline.knowledge.get_by_status(EntryStatus.INGESTED, tier=Tier.IMPORTED):
+        for entry in self.pipeline.distill_queue():
             retries = self._failed_ids.get(entry.id, 0)
             if retries >= self.max_retries_per_item:
                 continue
