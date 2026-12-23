@@ -138,14 +138,15 @@ def arxiv_id_from_doi(doi: str) -> Optional[str]:
     return extract_arxiv_id(match.group(1)) if match else None
 
 
-def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
+def extract_page_identifiers(html: str, *, json_fallback: bool = True) -> tuple[Optional[str], Optional[str]]:
     """``(doi, arxiv_id)`` declared in a page's metadata.
 
     Reads Highwire/Dublin Core/PRISM ``<meta>`` tags first, then a ``"doi"``
     key in embedded JSON (many publisher SPAs ship their metadata that way).
     The JSON fallback is used only when the page names exactly one DOI: a page
     that also lists references or related articles would otherwise hand back
-    a cited paper's DOI.
+    a cited paper's DOI. Even one embedded DOI can be a cited paper's (a blog
+    post about one paper), so ``json_fallback=False`` trusts meta tags only.
     """
     doi: Optional[str] = None
     arxiv_id: Optional[str] = None
@@ -154,7 +155,7 @@ def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
             doi = normalize_doi(content)
         elif not arxiv_id and name in _ARXIV_META_NAMES:
             arxiv_id = extract_arxiv_id(content)
-    if not doi:
+    if not doi and json_fallback:
         found = {normalize_doi(m) for m in _JSON_DOI_RE.findall(html or "")}
         found.discard(None)
         if len(found) == 1:

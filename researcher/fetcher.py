@@ -262,7 +262,9 @@ def _declared_paper_metadata(html: str, final_url: str, url: str) -> dict:
     title = next((c.strip() for n, c in iter_meta(html) if n == "citation_title" and c.strip()), "")
     if title:
         metadata["citation_title"] = title
-    doi, arxiv_id = extract_page_identifiers(html)
+    # Meta tags only: on a page that loaded fine, a DOI in embedded JSON is as
+    # likely a cited paper's as the page's own.
+    doi, arxiv_id = extract_page_identifiers(html, json_fallback=False)
     if doi:
         metadata["page_doi"] = doi
     if arxiv_id:

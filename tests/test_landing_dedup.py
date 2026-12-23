@@ -8,7 +8,7 @@ import pytest
 
 from khonliang.knowledge.store import KnowledgeEntry, Tier
 from researcher import open_access, pipeline, sources
-from researcher.fetcher import ContentFormat, FetchResult
+from researcher.fetcher import ContentFormat, FetchResult, _declared_paper_metadata
 from researcher.open_access import TitleMatch, lookup_by_title, title_key
 from researcher.pipeline import ResearchPipeline
 
@@ -163,6 +163,54 @@ def test_web_pages_with_the_same_title_are_not_merged(net):
     ids = [asyncio.run(pipe.ingest_paper(u)) for u in ("https://a.example.com/post", "https://b.example.com/post")]
     assert ids[0] != ids[1] and len(pipe.knowledge.entries) == 2
     assert net["lookups"] == []
+
+
+def test_papers_with_distinct_arxiv_ids_and_the_same_title_stay_separate(net):
+    pipe = _pipe([_stored("other", "https://arxiv.org/abs/2402.06196", "Large Language Models: A Survey")])
+    net["pages"]["arxiv:2402.99999"] = _arxiv(title="Large Language Models: A Survey")
+
+    new_id = asyncio.run(pipe.ingest_paper("https://arxiv.org/abs/2402.99999"))
+    assert new_id != "other" and len(pipe.knowledge.entries) == 2
+    assert pipe._url_index["https://arxiv.org/abs/2402.99999"] == new_id
+    # Still separate after a restart.
+    restarted = _pipe(pipe.knowledge.entries)
+    assert restarted._url_index["https://arxiv.org/abs/2402.99999"] == new_id
+    assert restarted._url_index["https://arxiv.org/abs/2402.06196"] == "other"
+
+
+def test_ambiguous_title_lookup_adopts_no_identifiers(net):
+    pipe = _pipe([_stored("arx", "https://arxiv.org/abs/2401.00001", "Unrelated Paper With Another Title")])
+    net["pages"][LANDING] = _landing()
+    net["matches"] = [
+        TitleMatch(source="openalex", arxiv_id="2401.00001"),
+        TitleMatch(source="openalex", arxiv_id="2401.14351", doi="10.1145/1"),
+    ]
+    new_id = asyncio.run(pipe.ingest_paper(LANDING))
+    entry = pipe.knowledge.entries[-1]
+    assert new_id != "arx" and entry.id == new_id
+    assert "arxiv_id" not in entry.metadata and "doi" not in entry.metadata
+
+
+def test_preprint_and_conference_version_share_one_arxiv_id(net):
+    pipe = _pipe([_stored("arx", ARXIV_ABS, "An Earlier Preprint Title For It")])
+    net["pages"][LANDING] = _landing()
+    net["matches"] = [
+        TitleMatch(source="openalex", doi="10.48550/arxiv.2401.14351"),
+        TitleMatch(source="openalex", doi="10.5555/osdi24-fu"),
+    ]
+    assert asyncio.run(pipe.ingest_paper(LANDING)) == "arx"
+
+
+def test_doi_cited_in_page_json_is_not_the_pages_own():
+    html = (
+        "<html><head><title>Why this paper matters</title>"
+        '<script type="application/ld+json">{"citation": {"doi": "10.1234/xyz.5"}}</script>'
+        "</head><body>post</body></html>"
+    )
+    assert "page_doi" not in _declared_paper_metadata(html, "https://blog.example.com/p", "https://blog.example.com/p")
+    declared = '<meta name="citation_doi" content="10.1234/xyz.5"><meta name="citation_title" content="A Paper Title Here">'
+    meta = _declared_paper_metadata(declared, "https://x.org/p", "https://x.org/p")
+    assert meta["page_doi"] == "10.1234/xyz.5" and meta["citation_title"] == "A Paper Title Here"
 
 
 class _Resp:
