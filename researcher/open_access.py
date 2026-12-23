@@ -22,7 +22,7 @@ from urllib.parse import quote, unquote, urlparse
 
 import aiohttp
 
-from researcher.fetcher import extract_arxiv_id
+from researcher.fetcher import extract_arxiv_id, iter_meta
 
 logger = logging.getLogger(__name__)
 
@@ -53,8 +53,6 @@ _RXIV_SUFFIX_RE = re.compile(
 # middle of some other identifier doesn't trigger a lookup.
 _PATH_DOI_START_RE = re.compile(r"(?:^|/)(10\.\d{4,9}/)")
 
-_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
-_META_ATTR_RE = re.compile(r"""(\w[\w.:-]*)\s*=\s*("[^"]*"|'[^']*')""")
 _DOI_META_NAMES = frozenset({
     "citation_doi", "dc.identifier", "dcterms.identifier", "prism.doi",
     "bepress_citation_doi", "eprints.id_number",
@@ -144,10 +142,7 @@ def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
     """
     doi: Optional[str] = None
     arxiv_id: Optional[str] = None
-    for tag in _META_TAG_RE.findall(html or ""):
-        attrs = {k.lower(): v[1:-1] for k, v in _META_ATTR_RE.findall(tag)}
-        name = (attrs.get("name") or attrs.get("property") or "").lower()
-        content = attrs.get("content", "")
+    for name, content in iter_meta(html):
         if not doi and name in _DOI_META_NAMES:
             doi = normalize_doi(content)
         elif not arxiv_id and name in _ARXIV_META_NAMES:

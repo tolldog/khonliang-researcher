@@ -10,6 +10,7 @@ Format is auto-detected from Content-Type header and URL extension.
 """
 
 import asyncio
+import html as html_lib
 import io
 import logging
 import re
@@ -17,7 +18,7 @@ import time
 from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
@@ -179,6 +180,9 @@ _CHALLENGE_MARKERS = (
     "verify you are a human",
     "checking your browser",
     "checking if the site connection is secure",
+    "verifying your browser",
+    "verify your browser",
+    "challenge verification required",
 )
 _CHALLENGE_MAX_WORDS = 150
 _SHELL_MAX_OTHER_WORDS = 25
@@ -204,6 +208,53 @@ def _no_content_reason(content: str) -> "str | None":
 
 _LINKEDIN_REDIRECT_PAGE_KEY = "d_shortlink_frontend_external_link_redirect_interstitial"
 _MAX_SHORTLINK_REDIRECTS = 3
+
+
+_META_TAG_RE = re.compile(r"<meta\b[^>]*>", re.IGNORECASE)
+# Quoted or bare attribute values: ACL Anthology writes name=citation_pdf_url.
+_META_ATTR_RE = re.compile(r"""([\w.:-]+)\s*=\s*("[^"]*"|'[^']*'|[^\s"'>]+)""")
+
+
+def iter_meta(html: str):
+    """Yield ``(name, content)`` for each ``<meta>`` tag in ``html``; ``name``
+    is the lowercased ``name`` or ``property`` attribute."""
+    for tag in _META_TAG_RE.findall(html or ""):
+        attrs = {}
+        for key, value in _META_ATTR_RE.findall(tag):
+            if value[:1] in "\"'":
+                value = value[1:-1]
+            attrs[key.lower()] = html_lib.unescape(value)
+        name = (attrs.get("name") or attrs.get("property") or "").lower()
+        if name:
+            yield name, attrs.get("content", "").strip()
+
+
+def citation_pdf_url(html: str, page_url: str) -> Optional[str]:
+    """The ``citation_pdf_url`` a landing page declares (Highwire metadata,
+    used by USENIX, ACL Anthology, PMLR and most journal platforms), resolved
+    against ``page_url``. Only a URL on the same site is returned, so a page
+    can't point the fetcher at an unrelated host."""
+    for name, content in iter_meta(html):
+        if name != "citation_pdf_url" or not content:
+            continue
+        pdf = urljoin(page_url, content)
+        parsed = urlparse(pdf)
+        if parsed.scheme not in ("http", "https") or parsed.username or parsed.password:
+            return None
+        return pdf if _same_site(parsed.hostname or "", urlparse(page_url).hostname or "") else None
+    return None
+
+
+def _same_site(host_a: str, host_b: str) -> bool:
+    """Same host, or both under the same parent domain (www.usenix.org and
+    usenix.org; proceedings.mlr.press and mlr.press)."""
+    a, b = host_a.lower().split("."), host_b.lower().split(".")
+    # Country second-level domains (ox.ac.uk, foo.co.jp) need three labels.
+    n = 3 if len(a[-1]) == 2 and len(a) >= 3 and a[-2] in _SECOND_LEVEL else 2
+    return len(a) >= n and len(b) >= n and a[-n:] == b[-n:]
+
+
+_SECOND_LEVEL = frozenset({"ac", "co", "com", "edu", "gov", "net", "org", "or", "ne"})
 
 
 def extract_arxiv_id(url_or_id: str) -> Optional[str]:
@@ -548,12 +599,17 @@ async def _fetch_url_direct(
             page_html=text_content if fmt == ContentFormat.HTML else "",
         )
 
+    metadata = {"source": "web", "content_type": content_type}
+    if fmt == ContentFormat.HTML:
+        pdf_url = citation_pdf_url(text_content, url)
+        if pdf_url and pdf_url != url:
+            metadata["citation_pdf_url"] = pdf_url
     return FetchResult(
         url=url,
         title=title,
         content=content,
         format=fmt,
-        metadata={"source": "web", "content_type": content_type},
+        metadata=metadata,
     )
 
 

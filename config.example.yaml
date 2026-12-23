@@ -95,6 +95,12 @@ feeds_opml: feeds.opml
 #     mailto: "you@example.com"
 #     openalex_api_key: ""
 #     semantic_scholar_api_key: ""
+#   # Site adapters (all on by default): arxiv, huggingface_papers (-> arXiv),
+#   # huggingface_cards (model/dataset/Space README), and citation_pdf_url
+#   # (an abstract-only landing page is swapped for the PDF it declares, e.g.
+#   # USENIX, ACL Anthology, PMLR). List names here to turn them off.
+#   adapters:
+#     disabled: []
 
 # Embedded distillation worker. The agent runs a background loop that drains
 # the ingest queue (distills INGESTED entries) and idle-polls when empty, so

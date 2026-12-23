@@ -4,7 +4,7 @@ import asyncio
 
 import pytest
 
-from researcher import open_access, pipeline
+from researcher import open_access, pipeline, sources
 from researcher.fetcher import ContentFormat, FetchNoContentError, FetchResult
 from researcher.open_access import (
     OpenCopy,
@@ -198,7 +198,7 @@ def _patch(monkeypatch, *, copy=None, fetch_url=None, fetch_arxiv=None):
 
     monkeypatch.setattr(pipeline, "resolve_open_copy", fake_resolve)
     monkeypatch.setattr(pipeline, "fetch_url", fake_fetch_url)
-    monkeypatch.setattr(pipeline, "fetch_arxiv", fake_fetch_arxiv)
+    monkeypatch.setattr(sources, "fetch_arxiv", fake_fetch_arxiv)
     return log
 
 
