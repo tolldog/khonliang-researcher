@@ -315,7 +315,10 @@ def _html_to_text(html: str) -> tuple[str, str]:
     """Convert HTML to clean text. Returns (title, body_text)."""
     soup = BeautifulSoup(html, "html.parser")
 
-    for tag in soup.find_all(["script", "style", "nav", "footer", "header"]):
+    # <noscript> holds fallback text ("enable JavaScript to view comments"),
+    # never content; keeping it would trip the challenge-page check on short
+    # posts with a comment widget.
+    for tag in soup.find_all(["script", "style", "nav", "footer", "header", "noscript"]):
         tag.decompose()
 
     title = ""
@@ -592,8 +595,9 @@ async def fetch_url(
 ) -> FetchResult:
     """Fetch any URL, auto-detect format, return clean text.
 
-    On a blocked direct fetch (403/429/503, or any 4xx/5xx from a known
-    anti-bot host) this retries through a configured readability proxy when
+    On a blocked direct fetch (403/429/503, any 4xx/5xx from a known anti-bot
+    host, or a 200 with no paper text: empty body or a bot-challenge /
+    JavaScript-required page) this retries through a configured readability proxy when
     ``readability_fallback`` is set and the host is allowlisted; otherwise the
     original :class:`FetchBlockedError` propagates. Fail-closed: no proxy call
     happens unless the fallback is explicitly configured (see

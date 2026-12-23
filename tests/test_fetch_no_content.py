@@ -88,6 +88,31 @@ def test_article_mentioning_javascript_is_kept(monkeypatch):
     assert "enable JavaScript" in result.content
 
 
+def test_short_post_with_comment_widget_noscript_is_kept(monkeypatch):
+    url = "https://blog.example.com/release-notes"
+    body = (
+        "<html><body><p>Release 1.2 adds faster model loading and fixes the "
+        "context overflow.</p><div id='disqus_thread'></div><noscript>Please "
+        "enable JavaScript to view the comments powered by Disqus.</noscript>"
+        "</body></html>"
+    )
+    _serve(monkeypatch, {url: ("text/html", body)})
+    result = asyncio.run(fetcher.fetch_url(url))
+    assert "Release 1.2" in result.content
+    assert "Disqus" not in result.content
+
+
+def test_js_app_shell_is_rejected(monkeypatch):
+    url = "https://app.example.com/paper/1"
+    body = (
+        "<html><body><noscript>You need to enable JavaScript to run this app."
+        "</noscript><div id='root'></div></body></html>"
+    )
+    _serve(monkeypatch, {url: ("text/html", body)})
+    with pytest.raises(fetcher.FetchNoContentError):
+        asyncio.run(fetcher.fetch_url(url))
+
+
 def test_short_genuine_page_is_kept(monkeypatch):
     url = "https://example.com/note"
     _serve(monkeypatch, {url: ("text/html", "<html><body><p>A short note about caching.</p></body></html>")})

@@ -538,8 +538,14 @@ class ResearchPipeline:
                 return self._url_index[canonical_url]
 
         if not result.content.strip():
-            logger.warning("Empty content from %s", url)
-            return None
+            # fetch_url already raises for this; fetch_arxiv does not. Raise
+            # so batch callers list the URL as failed (bug 8f9c7842).
+            from researcher.fetcher import FetchNoContentError, safe_url_ref
+
+            raise FetchNoContentError(
+                f"{safe_url_ref(url)} returned no extractable text.",
+                url=url,
+            )
 
         # Store as Tier 2 — use canonical URL for consistent IDs
         import hashlib
