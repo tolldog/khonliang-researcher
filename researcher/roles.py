@@ -30,6 +30,37 @@ _DEFAULT_TIERS = (
 _DEFAULT_FALLBACK_MODEL = "qwen2.5:32b"
 _FALLBACK_INPUT_LIMIT = 16_000
 
+# Context budget. Prompt + generated tokens must fit the model's context
+# window, or Ollama drops the start of the document (prompt truncation or
+# a mid-generation context shift). Ollama's per-request default window is
+# 4096 tokens unless `model_num_ctx` sets one for the model.
+_DEFAULT_NUM_CTX = 4096
+# Output reserve, capped at half the window: room for a thinking model's
+# reasoning plus the JSON (qwen3:14b used 760-1560 tokens on 16k-char papers).
+_SUMMARY_MAX_TOKENS = 3072
+# Conservative chars-per-token for cleaned (ASCII) paper text: a dense
+# datasheet measured 3.06; prose runs about 4.
+_CHARS_PER_TOKEN = 3
+# Prompt template, JSON instruction appended by generate_json, rounding.
+_PROMPT_OVERHEAD_TOKENS = 64
+_PROMPT_PREFIX = "Summarize this research paper:\n\n"
+
+
+def parse_model_num_ctx(value: Any) -> Dict[str, int]:
+    """Validate `model_num_ctx` (model name -> Ollama context window)."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ValueError("model_num_ctx must be a mapping of model name to context size")
+    for model, num_ctx in value.items():
+        if not isinstance(model, str) or not model.strip() or model != model.strip():
+            raise ValueError(
+                "model_num_ctx keys must be model names without surrounding whitespace"
+            )
+        if type(num_ctx) is not int or num_ctx <= 0:
+            raise ValueError(f"model_num_ctx.{model} must be a positive integer")
+    return value
+
 
 def parse_summarizer_models(models: Dict[str, Any]) -> Tuple[
     Tuple[Tuple[Optional[int], str, int], ...], str
@@ -116,21 +147,31 @@ class SummarizerRole(BaseRole):
                 if max_chars is None or content_length <= max_chars:
                     break
 
-        text = message[:ctx_limit] if content_length > ctx_limit else message
-        text = _clean_for_json(text)
-        prompt = f"Summarize this research paper:\n\n{text}"
+        client = self.client
+        num_ctx = client.num_ctx_for(model) or _DEFAULT_NUM_CTX
+        max_tokens = min(_SUMMARY_MAX_TOKENS, num_ctx // 2)
+        overhead = (len(self.system_prompt) + len(_PROMPT_PREFIX)) // _CHARS_PER_TOKEN
+        budget_chars = (num_ctx - max_tokens - overhead - _PROMPT_OVERHEAD_TOKENS) * _CHARS_PER_TOKEN
+
+        text = _clean_for_json(message[:ctx_limit])[:max(budget_chars, 0)]
+        prompt = f"{_PROMPT_PREFIX}{text}"
 
         logger.debug(
-            "Summarizing %d chars with %s (truncated to %d)",
-            content_length, model, min(content_length, ctx_limit),
+            "Summarizing %d chars with %s (sending %d, context %d)",
+            content_length, model, len(text), num_ctx,
         )
 
         try:
-            result = await self.client.generate_json(
+            if budget_chars <= 0:
+                raise ValueError(
+                    f"Context window {num_ctx} for {model} leaves no room for the paper; "
+                    "raise model_num_ctx for it"
+                )
+            result = await client.generate_json(
                 prompt=prompt,
                 system=self.system_prompt,
                 temperature=0.2,
-                max_tokens=4000,
+                max_tokens=max_tokens,
                 model=model,
                 constrained=is_retry,  # Use Ollama native JSON mode on retry
             )

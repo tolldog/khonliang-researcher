@@ -9,7 +9,9 @@ models:
   summarizer: qwen2.5:7b
   # Paper summaries pick the first tier whose inclusive max_chars covers the
   # paper. Thresholds must increase; the final tier must have max_chars: null.
-  # max_input_chars caps the paper text sent to the model (characters, not tokens).
+  # max_input_chars caps the paper text sent to the model (characters, not tokens);
+  # the text is cut further so prompt + summary fit the model's context window
+  # (model_num_ctx below, else Ollama's 4096-token default: about 4,000 chars).
   # These are the defaults when the keys are omitted.
   summarizer_tiers:
     - {max_chars: 8000, model: "qwen2.5:7b", max_input_chars: 8000}
@@ -28,6 +30,14 @@ models:
   # extraction). Falls back to `summarizer`'s model when omitted.
   # Escalation tier reuses `reviewer` above rather than adding a second key.
   structure: qwen2.5:7b
+
+# Ollama context window per model, sent on every request for that model
+# (one value per model: Ollama reloads a model when the context changes).
+# Summarizer models need about 8192 for the 12k/16k-char tiers. A larger
+# window costs VRAM (KV cache scales with num_ctx x OLLAMA_NUM_PARALLEL).
+model_num_ctx:
+  qwen2.5:7b: 8192
+  qwen2.5:32b: 8192
 
 model_timeouts:
   llama3.2:3b: 120
