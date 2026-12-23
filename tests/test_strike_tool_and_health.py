@@ -6,6 +6,7 @@ from __future__ import annotations
 import os
 import sqlite3
 import subprocess
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -14,6 +15,7 @@ import yaml
 from khonliang.knowledge.store import EntryStatus, KnowledgeEntry, Tier
 
 from researcher.distill_lock import owner_token_for
+from researcher.ingest_watcher import IngestWatcher, IngestWatcherConfig, IngestWatcherStore
 from researcher.pipeline import create_pipeline
 from researcher.server import create_research_server
 
@@ -46,15 +48,107 @@ async def _call(mcp, name, args):
 
 
 @pytest.mark.asyncio
-async def test_strike_paper_removes_entry_summary_and_url_alias(tmp_path):
+async def test_strike_paper_requires_confirmation(tmp_path):
     pipeline = _pipeline(tmp_path)
     _add_paper_with_summary(pipeline)
     mcp = create_research_server(pipeline)
 
     text = await _call(mcp, "strike_paper", {"entry_id": "e1"})
 
+    assert "confirm=true" in text
+    assert pipeline.knowledge.get("e1") is not None
+    assert pipeline.knowledge.get("e1_summary") is not None
+
+
+@pytest.mark.asyncio
+async def test_strike_paper_publishes_and_audits_requester(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    events = []
+
+    async def publish(topic, payload):
+        events.append((topic, payload))
+
+    pipeline.event_publisher = publish
+    mcp = create_research_server(pipeline)
+    args = {"entry_id": "e1", "confirm": True, "requested_by": "librarian-primary"}
+    before = time.time()
+    text = await _call(mcp, "strike_paper", args)
+    after = time.time()
+    assert "research.paper.struck published" in text
+    assert "not found" in await _call(mcp, "strike_paper", args)
+
+    (topic, payload), = events
+    assert topic == "research.paper.struck"
+    assert payload == {
+        "entry_id": "e1", "title": URL, "url": URL,
+        "requested_by": "librarian-primary", "at": payload["at"],
+    }
+    assert isinstance(payload["at"], float)
+    assert before <= payload["at"] <= after
+    assert [entry.summary for entry in pipeline.digest.get_since(tag="strike")] == [
+        f"Struck paper: {URL} (0 triples removed) by librarian-primary",
+    ]
+
+
+@pytest.mark.asyncio
+async def test_strike_paper_succeeds_if_publish_fails(tmp_path, caplog):
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+
+    async def publish(topic, payload):
+        raise RuntimeError("bus unavailable")
+
+    pipeline.event_publisher = publish
+    text = await _call(create_research_server(pipeline), "strike_paper", {
+        "entry_id": "e1", "confirm": True,
+    })
+
+    assert text.startswith("Struck e1")
+    assert "not published (publish failed)" in text
+    assert "bus unavailable" in caplog.text
+    assert pipeline.knowledge.get("e1") is None
+
+
+@pytest.mark.asyncio
+async def test_strike_lets_watcher_emit_distilled_for_reimport(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    events = []
+
+    async def publish(topic, payload):
+        events.append((topic, payload["entry_id"]))
+
+    store = IngestWatcherStore(pipeline.knowledge.db_path)
+    watcher = IngestWatcher(
+        config=IngestWatcherConfig("watcher", 5, 1.0),
+        store=store,
+        publish=publish,
+        snapshot_fn=pipeline.get_ingest_snapshot,
+    )
+    entry_id = await pipeline.ingest_url_with_body(URL, "# Paper\nFull body.")
+    pipeline.knowledge.set_status(entry_id, EntryStatus.DISTILLED)
+    assert await watcher.poll_once() == 1
+    assert await watcher.poll_once() == 0
+
+    assert pipeline.strike(entry_id)["paper"]
+    reimported_id = await pipeline.ingest_url_with_body(URL, "# Paper\nRevised body.")
+    assert reimported_id == entry_id
+    pipeline.knowledge.set_status(reimported_id, EntryStatus.DISTILLED)
+    assert await watcher.poll_once() == 1
+    assert events == [("ingest.url_distilled", entry_id)] * 2
+
+
+@pytest.mark.asyncio
+async def test_strike_paper_removes_entry_summary_and_url_alias(tmp_path):
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    mcp = create_research_server(pipeline)
+
+    text = await _call(mcp, "strike_paper", {"entry_id": "e1", "confirm": True})
+
     assert text.startswith("Struck e1")
     assert "summary removed" in text
+    assert "not published (no bus publisher)" in text
     assert pipeline.knowledge.get("e1") is None
     assert pipeline.knowledge.get("e1_summary") is None
     assert URL not in pipeline._url_index  # URL can be fetched again
@@ -75,7 +169,7 @@ async def test_strike_paper_refuses_while_being_distilled(tmp_path):
     conn.close()
     mcp = create_research_server(pipeline)
 
-    text = await _call(mcp, "strike_paper", {"entry_id": "e1"})
+    text = await _call(mcp, "strike_paper", {"entry_id": "e1", "confirm": True})
 
     assert "being distilled" in text
     assert pipeline.knowledge.get("e1") is not None
@@ -115,7 +209,7 @@ async def test_strike_during_relevance_filter_does_not_resurrect(tmp_path, monke
 
     task = asyncio.create_task(worker.process_item(entry))
     await in_filter.wait()
-    assert (await _call(mcp, "strike_paper", {"entry_id": "e1"})).startswith("Struck e1")
+    assert (await _call(mcp, "strike_paper", {"entry_id": "e1", "confirm": True})).startswith("Struck e1")
     struck.set()
     await task
 
@@ -144,7 +238,7 @@ async def test_distill_of_entry_struck_after_read_stores_nothing(tmp_path, monke
     monkeypatch.setattr(pipeline.summarizer, "handle", no_summarize)
     result = await pipeline.distill("e1")
 
-    assert result.title == "NOT FOUND"
+    assert result.not_found
     assert not result.success
     assert pipeline.knowledge.get("e1") is None
     assert pipeline.knowledge.get("e1_summary") is None
@@ -155,7 +249,9 @@ async def test_distill_of_entry_struck_after_read_stores_nothing(tmp_path, monke
 async def test_strike_paper_rejects_summary_ids(tmp_path):
     pipeline = _pipeline(tmp_path)
     _add_paper_with_summary(pipeline)
-    text = await _call(create_research_server(pipeline), "strike_paper", {"entry_id": "e1_summary"})
+    text = await _call(create_research_server(pipeline), "strike_paper", {
+        "entry_id": "e1_summary", "confirm": True,
+    })
     assert "not a stored paper" in text
     assert pipeline.knowledge.get("e1_summary") is not None
 
@@ -163,8 +259,26 @@ async def test_strike_paper_rejects_summary_ids(tmp_path):
 @pytest.mark.asyncio
 async def test_strike_paper_unknown_and_blank_ids(tmp_path):
     mcp = create_research_server(_pipeline(tmp_path))
-    assert "not found" in await _call(mcp, "strike_paper", {"entry_id": "nope"})
-    assert "required" in await _call(mcp, "strike_paper", {"entry_id": "  "})
+    assert "not found" in await _call(mcp, "strike_paper", {"entry_id": "nope", "confirm": True})
+    assert "required" in await _call(mcp, "strike_paper", {"entry_id": "  ", "confirm": True})
+
+
+@pytest.mark.asyncio
+async def test_worker_declines_missing_paper_without_retry(tmp_path, monkeypatch):
+    from researcher.worker import DistillWorker
+
+    pipeline = _pipeline(tmp_path)
+    _add_paper_with_summary(pipeline)
+    entry = pipeline.knowledge.get("e1")
+    pipeline.strike(entry.id)
+    worker = DistillWorker(pipeline)
+    monkeypatch.setattr(worker, "get_next", lambda: entry)
+
+    stats = await worker.run_batch(limit=1)
+
+    assert stats["declined"] == 1
+    assert stats["failed"] == 0
+    assert entry.id not in worker._failed_ids
 
 
 @pytest.mark.asyncio

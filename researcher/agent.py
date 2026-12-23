@@ -446,6 +446,8 @@ def create_researcher_agent(
         config_path=config_path,
     )
 
+    pipeline.event_publisher = agent.publish
+
     # Derive version from installed package metadata
     try:
         from importlib.metadata import version

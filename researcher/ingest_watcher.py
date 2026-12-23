@@ -136,6 +136,16 @@ class IngestWatcherStore:
             )
         return removed
 
+    @staticmethod
+    def clear_entry_dedupe(db_path: str, entry_id: str) -> None:
+        """Forget transitions for this entry, even if no watcher is running."""
+        with closing(sqlite3.connect(db_path)) as conn, conn:
+            table = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'ingest_watcher_dedupe'"
+            ).fetchone()
+            if table is not None:
+                conn.execute("DELETE FROM ingest_watcher_dedupe WHERE entry_id = ?", (entry_id,))
+
     def was_emitted(
         self,
         watcher_id: str,
