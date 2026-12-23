@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from researcher import fetcher, pipeline
+from researcher import fetcher, pipeline, sources
 from researcher.fetcher import FetchResult
 from researcher.parser import PaperReference
 from researcher.pipeline import ResearchPipeline
@@ -191,7 +191,7 @@ def test_empty_arxiv_content_raises_instead_of_returning_none(monkeypatch):
     async def fake_fetch_arxiv(url):
         return FetchResult(url="https://arxiv.org/abs/2308.12066", title="", content="  ")
 
-    monkeypatch.setattr(pipeline, "fetch_arxiv", fake_fetch_arxiv)
+    monkeypatch.setattr(sources, "fetch_arxiv", fake_fetch_arxiv)
     with pytest.raises(fetcher.FetchNoContentError, match="no extractable text"):
         asyncio.run(pipe.ingest_paper("https://arxiv.org/abs/2308.12066"))
 

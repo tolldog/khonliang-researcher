@@ -32,8 +32,8 @@ from khonliang.research.models import ResearchTask
 
 from researcher.fetcher import (
     FetchBlockedError,
+    FetchResult,
     extract_arxiv_id,
-    fetch_arxiv,
     fetch_url,
     is_http_url,
     safe_url_ref,
@@ -43,6 +43,12 @@ from researcher.open_access import (
     extract_doi,
     extract_page_identifiers,
     resolve_open_copy,
+)
+from researcher.sources import (
+    ARXIV as ARXIV_SOURCE,
+    SourceMatch,
+    disabled_adapters,
+    match_source,
 )
 from researcher.parser import parse_paper_list, PaperReference
 from researcher.queue import PaperFetcher, ListParser
@@ -228,14 +234,25 @@ def _readability_fallback_cfg(config) -> "Dict[str, Any] | None":
     return fetcher_cfg.get("readability_fallback")
 
 
+def _fetcher_cfg(config) -> Dict[str, Any]:
+    """The ``fetcher`` block of a possibly-absent/malformed config, or ``{}``."""
+    fetcher_cfg = config.get("fetcher") if isinstance(config, dict) else None
+    return fetcher_cfg if isinstance(fetcher_cfg, dict) else {}
+
+
 def _open_access_cfg(config) -> "Dict[str, Any] | None":
     """``fetcher.open_access`` from a possibly-absent/malformed config."""
-    if not isinstance(config, dict):
-        return None
-    fetcher_cfg = config.get("fetcher")
-    if not isinstance(fetcher_cfg, dict):
-        return None
-    return fetcher_cfg.get("open_access")
+    return _fetcher_cfg(config).get("open_access")
+
+
+def _adapter_disabled(config, name: str) -> bool:
+    return name in disabled_adapters(_fetcher_cfg(config).get("adapters"))
+
+
+# A landing page shorter than this is treated as abstract-only when it
+# declares a citation_pdf_url. Abstract pages with navigation and citation
+# exports reach ~2,000 words (ACL Anthology); full-text HTML runs far longer.
+_LANDING_PAGE_MAX_WORDS = 3000
 
 
 _IDEA_TITLE_MAX_CHARS = 120
@@ -540,6 +557,39 @@ class ResearchPipeline:
                     self._url_index[alias] = entry_id
         return entry_id
 
+    async def _prefer_declared_pdf(self, result: FetchResult, readability) -> FetchResult:
+        """Swap an abstract-only landing page for the PDF it declares in
+        ``citation_pdf_url`` (USENIX, ACL Anthology, PMLR, journal platforms).
+
+        Only when the landing page is short, since a page that already has the
+        full text needs no PDF. A failed PDF fetch keeps the landing page. The
+        result keeps the landing URL, so dedup and the entry id don't change.
+        """
+        pdf_url = result.metadata.get("citation_pdf_url")
+        if not pdf_url or len(result.content.split()) >= _LANDING_PAGE_MAX_WORDS:
+            return result
+        try:
+            pdf = await fetch_url(pdf_url, readability_fallback=readability)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:  # noqa: BLE001 - keep the landing page
+            logger.warning(
+                "Declared PDF %s failed (%s); keeping the landing page",
+                safe_url_ref(pdf_url), type(exc).__name__,
+            )
+            return result
+        if len(pdf.content.split()) <= len(result.content.split()):
+            return result
+        pdf.url = result.url
+        pdf.title = result.title or pdf.title
+        pdf.metadata = {
+            **result.metadata,
+            "content_type": pdf.metadata.get("content_type", ""),
+            "pdf_url": pdf_url,
+            "landing_url": result.url,
+        }
+        return pdf
+
     async def ingest_paper(self, url: str, *, _recovered: bool = False) -> Optional[str]:
         """Fetch a paper and store as Tier 2. Returns the entry_id (the existing
         one for a duplicate). Raises FetchBlockedError when the site refuses the
@@ -555,44 +605,44 @@ class ResearchPipeline:
             logger.info("Paper already ingested: %s", url)
             return self._url_index[url]
 
+        config = getattr(self, "config", None)
+        # config / fetcher block may be absent (__new__ test pipes) or
+        # malformed (`fetcher: null`, a bare string); the helpers fail-close.
+        readability = _readability_fallback_cfg(config)
         # DOI first: extract_arxiv_id matches any NNNN.NNNNN run, so it would
         # misread a DOI such as 10.1109/ISCA59077.2024.00078 as arXiv 9077.2024.
         doi = extract_doi(url)
-        arxiv_id = None if doi else extract_arxiv_id(url)
         doi_url = f"https://doi.org/{doi}" if doi else None
         open_copy: "OpenCopy | None" = None
+        source: "SourceMatch | None" = None
         if doi_url:
             known = self._known_entry(doi_url, url)
             if known:
                 return known
-            open_copy = await resolve_open_copy(
-                doi, _open_access_cfg(getattr(self, "config", None)),
-            )
+            open_copy = await resolve_open_copy(doi, _open_access_cfg(config))
             if open_copy and open_copy.arxiv_id:
-                arxiv_id = open_copy.arxiv_id
+                source = ARXIV_SOURCE.for_id(open_copy.arxiv_id)
+        else:
+            source = match_source(url, disabled_adapters(_fetcher_cfg(config).get("adapters")))
 
         result = None
-        if arxiv_id:
-            # Normalize arxiv URLs to canonical form for dedup
-            canonical_url = f"https://arxiv.org/abs/{arxiv_id}"
+        if source:
+            canonical_url = source.canonical_url
             known = self._known_entry(canonical_url, url, doi_url)
             if known:
                 return known
             try:
-                result = await fetch_arxiv(arxiv_id)
+                result = await source.adapter.fetch(source, readability_fallback=readability)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - DOI input: try the publisher page
                 if not doi:
                     raise
                 logger.warning(
-                    "arXiv copy %s for DOI %s failed (%s); fetching the DOI directly",
-                    arxiv_id, doi, type(exc).__name__,
+                    "%s copy for DOI %s failed (%s); fetching the DOI directly",
+                    source.adapter.name, doi, type(exc).__name__,
                 )
         if result is None:
-            # config / fetcher block may be absent (__new__ test pipes) or
-            # malformed (`fetcher: null`, a bare string); the helper fail-closes.
-            readability = _readability_fallback_cfg(getattr(self, "config", None))
             # A bare DOI is not fetchable; its doi.org link redirects to the publisher.
             direct_url = doi_url if doi_url and not is_http_url(url) else url
             if open_copy and open_copy.url:
@@ -645,6 +695,8 @@ class ResearchPipeline:
             known = self._known_entry(canonical_url, url, doi_url)
             if known:
                 return known
+            if not _adapter_disabled(config, "citation_pdf_url"):
+                result = await self._prefer_declared_pdf(result, readability)
 
         if doi:
             result.metadata = {**result.metadata, "doi": doi}
