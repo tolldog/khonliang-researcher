@@ -53,8 +53,10 @@ def parse_model_num_ctx(value: Any) -> Dict[str, int]:
     if not isinstance(value, dict):
         raise ValueError("model_num_ctx must be a mapping of model name to context size")
     for model, num_ctx in value.items():
-        if not isinstance(model, str) or not model.strip():
-            raise ValueError("model_num_ctx keys must be non-empty model names")
+        if not isinstance(model, str) or not model.strip() or model != model.strip():
+            raise ValueError(
+                "model_num_ctx keys must be model names without surrounding whitespace"
+            )
         if type(num_ctx) is not int or num_ctx <= 0:
             raise ValueError(f"model_num_ctx.{model} must be a positive integer")
     return value
@@ -145,7 +147,8 @@ class SummarizerRole(BaseRole):
                 if max_chars is None or content_length <= max_chars:
                     break
 
-        num_ctx = getattr(self.client, "num_ctx_for", lambda _model: None)(model) or _DEFAULT_NUM_CTX
+        client = self.client
+        num_ctx = client.num_ctx_for(model) or _DEFAULT_NUM_CTX
         max_tokens = min(_SUMMARY_MAX_TOKENS, num_ctx // 2)
         overhead = (len(self.system_prompt) + len(_PROMPT_PREFIX)) // _CHARS_PER_TOKEN
         budget_chars = (num_ctx - max_tokens - overhead - _PROMPT_OVERHEAD_TOKENS) * _CHARS_PER_TOKEN
@@ -164,7 +167,7 @@ class SummarizerRole(BaseRole):
                     f"Context window {num_ctx} for {model} leaves no room for the paper; "
                     "raise model_num_ctx for it"
                 )
-            result = await self.client.generate_json(
+            result = await client.generate_json(
                 prompt=prompt,
                 system=self.system_prompt,
                 temperature=0.2,

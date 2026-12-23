@@ -132,6 +132,7 @@ async def test_context_too_small_for_prompt_fails_without_a_request(tmp_path):
     (["qwen2.5:7b"], r"model_num_ctx must be a mapping"),
     ({"qwen2.5:7b": 0}, r"model_num_ctx\.qwen2\.5:7b must be a positive integer"),
     ({"qwen2.5:7b": "8192"}, r"must be a positive integer"),
+    ({"qwen2.5:7b ": 8192}, r"without surrounding whitespace"),
 ])
 def test_invalid_model_num_ctx_rejected_at_load(tmp_path, num_ctx, match):
     with pytest.raises(ValueError, match=match):
