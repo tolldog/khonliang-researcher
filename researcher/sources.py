@@ -57,6 +57,10 @@ class ArxivSource(SourceAdapter):
         return SourceMatch(self, f"https://arxiv.org/abs/{arxiv_id}", arxiv_id)
 
     def match(self, url: str) -> Optional[SourceMatch]:
+        # Hugging Face paper pages belong to their own adapter, so disabling
+        # it actually stops the arXiv conversion.
+        if _hf_path(url):
+            return None
         arxiv_id = extract_arxiv_id(url)
         return self.for_id(arxiv_id) if arxiv_id else None
 
@@ -99,7 +103,9 @@ class HuggingFacePaperSource(SourceAdapter):
         if not path or not path.startswith("/papers/"):
             return None
         arxiv_id = extract_arxiv_id(path.split("/")[2])
-        return self._arxiv.for_id(arxiv_id) if arxiv_id else None
+        if not arxiv_id:
+            return None
+        return SourceMatch(self, self._arxiv.for_id(arxiv_id).canonical_url, arxiv_id)
 
     async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
         return await self._arxiv.fetch(match)

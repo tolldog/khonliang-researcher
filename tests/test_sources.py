@@ -15,7 +15,7 @@ from researcher.sources import disabled_adapters, match_source
     "url, adapter, canonical, target",
     [
         ("https://arxiv.org/pdf/2308.12066v2", "arxiv", "https://arxiv.org/abs/2308.12066v2", "2308.12066v2"),
-        ("https://huggingface.co/papers/2308.12066", "arxiv", "https://arxiv.org/abs/2308.12066", "2308.12066"),
+        ("https://huggingface.co/papers/2308.12066", "huggingface_papers", "https://arxiv.org/abs/2308.12066", "2308.12066"),
         ("https://huggingface.co/Qwen/Qwen3.5-9B", "huggingface_cards",
          "https://huggingface.co/Qwen/Qwen3.5-9B", "https://huggingface.co/Qwen/Qwen3.5-9B/raw/main/README.md"),
         ("https://huggingface.co/Qwen/Qwen3.5-9B/tree/main?x=1", "huggingface_cards",
@@ -46,6 +46,8 @@ def test_no_adapter(url):
 
 def test_disabled_adapters():
     assert match_source("https://huggingface.co/Qwen/Qwen3.5-9B", {"huggingface_cards"}) is None
+    assert match_source("https://huggingface.co/papers/2308.12066", {"huggingface_papers"}) is None
+    assert match_source("https://huggingface.co/papers/2308.12066").adapter.name == "huggingface_papers"
     assert disabled_adapters({"disabled": ["HuggingFace_Cards", " arxiv ", 3]}) == {"huggingface_cards", "arxiv"}
     assert disabled_adapters({"disabled": "arxiv"}) == {"arxiv"}
     assert disabled_adapters(None) == disabled_adapters({"disabled": 7}) == frozenset()
