@@ -113,6 +113,56 @@ def test_js_app_shell_is_rejected(monkeypatch):
         asyncio.run(fetcher.fetch_url(url))
 
 
+def test_challenge_split_across_inline_tags_is_rejected(monkeypatch):
+    url = "https://example.com/shell"
+    body = "<html><body><p>Enable <b>JavaScript</b> to continue.</p></body></html>"
+    _serve(monkeypatch, {url: ("text/html", body)})
+    with pytest.raises(fetcher.FetchNoContentError):
+        asyncio.run(fetcher.fetch_url(url))
+
+
+def test_challenge_returned_by_proxy_as_text_is_rejected(monkeypatch):
+    url = "https://ieeexplore.ieee.org/document/10609634"
+    proxy = "https://r.example/" + url
+    _serve(monkeypatch, {
+        url: ("text/html", IEEE_CHALLENGE),
+        proxy: ("text/plain", "This requires JavaScript. Enable JavaScript and then reload the page."),
+    })
+    cfg = {"proxy": "https://r.example/{url}", "hosts": ["ieee.org"]}
+    with pytest.raises(fetcher.FetchBlockedError, match="readability-proxy"):
+        asyncio.run(fetcher.fetch_url(url, readability_fallback=cfg))
+
+
+def test_cloudflare_interstitial_is_rejected(monkeypatch):
+    url = "https://papers.example.com/abs/1"
+    body = (
+        "<html><head><title>Just a moment...</title></head><body>"
+        "<h1>papers.example.com</h1><h2>Checking if the site connection is secure</h2>"
+        "<p>papers.example.com needs to review the security of your connection "
+        "before proceeding.</p><p>Enable JavaScript and cookies to continue</p>"
+        "<div>Ray ID: 8f1c2d3e4a5b6c7d</div><div>Performance &amp; security by Cloudflare</div>"
+        "</body></html>"
+    )
+    _serve(monkeypatch, {url: ("text/html", body)})
+    with pytest.raises(fetcher.FetchNoContentError):
+        asyncio.run(fetcher.fetch_url(url))
+
+
+def test_short_article_mentioning_javascript_is_kept(monkeypatch):
+    url = "https://blog.example.com/js-gates"
+    body = "<html><body><article>" + (
+        "Some sites tell readers to enable JavaScript before showing content, "
+        "which breaks scripted fetchers and archive tools. This post measures "
+        "how often that happens across ten thousand research pages, and which "
+        "publishers serve a usable abstract without scripts. Results: most "
+        "preprint servers do, most commercial publishers do not, and a DOI "
+        "lookup finds an open copy for the majority of the rest."
+    ) + "</article></body></html>"
+    _serve(monkeypatch, {url: ("text/html", body)})
+    result = asyncio.run(fetcher.fetch_url(url))
+    assert "ten thousand research pages" in result.content
+
+
 def test_short_genuine_page_is_kept(monkeypatch):
     url = "https://example.com/note"
     _serve(monkeypatch, {url: ("text/html", "<html><body><p>A short note about caching.</p></body></html>")})

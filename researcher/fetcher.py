@@ -153,8 +153,11 @@ class FetchNoContentError(FetchBlockedError):
 
 
 # Phrases that mark a challenge / JS-required shell instead of content. Matched
-# case-insensitively, and only on short pages (see _CHALLENGE_MAX_WORDS) so an
-# article that merely mentions JavaScript is never rejected.
+# case-insensitively on whitespace-normalized text, in any format (a readability
+# proxy can hand back the shell as markdown or plain text). A short page is a
+# shell when, after dropping the sentences that contain a marker, fewer than
+# _SHELL_MAX_OTHER_WORDS words remain: IEEE leaves 0, a Cloudflare interstitial
+# ~20, while a short article that mentions JavaScript keeps its other sentences.
 _CHALLENGE_MARKERS = (
     "enable javascript",
     "javascript is disabled",
@@ -168,18 +171,23 @@ _CHALLENGE_MARKERS = (
     "checking if the site connection is secure",
 )
 _CHALLENGE_MAX_WORDS = 150
+_SHELL_MAX_OTHER_WORDS = 25
+_SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 
 
-def _no_content_reason(content: str, fmt: ContentFormat) -> "str | None":
+def _no_content_reason(content: str) -> "str | None":
     """Why ``content`` is not usable paper text, or ``None`` if it is."""
-    if not content.strip():
+    words = content.split()
+    if not words:
         return "no extractable text"
-    if fmt != ContentFormat.HTML:
+    if len(words) > _CHALLENGE_MAX_WORDS:
         return None
-    if len(content.split()) > _CHALLENGE_MAX_WORDS:
+    normalized = " ".join(words).lower().replace("\u2019", "'")
+    sentences = _SENTENCE_SPLIT_RE.split(normalized)
+    other = [s for s in sentences if not any(m in s for m in _CHALLENGE_MARKERS)]
+    if len(other) == len(sentences):
         return None
-    lowered = content.lower().replace("\u2019", "'")
-    if any(marker in lowered for marker in _CHALLENGE_MARKERS):
+    if sum(len(s.split()) for s in other) < _SHELL_MAX_OTHER_WORDS:
         return "a bot-challenge / JavaScript-required page"
     return None
 
@@ -519,7 +527,7 @@ async def _fetch_url_direct(
 
     title, content = _convert(raw, text_content, fmt)
 
-    reason = _no_content_reason(content, fmt)
+    reason = _no_content_reason(content)
     if reason:
         safe_ref = f"{parsed.scheme}://{host}{parsed.path or ''}"
         raise FetchNoContentError(

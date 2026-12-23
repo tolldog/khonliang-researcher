@@ -512,7 +512,11 @@ Most tools accept detail="compact|brief|full":
                 # FetchBlockedError messages are built from sanitized refs;
                 # other exceptions may embed the raw URL, so show the type only.
                 detail = str(exc) if isinstance(exc, FetchBlockedError) else type(exc).__name__
-                lines.append(f"- {safe_url_ref(url)}: {detail}")
+                try:
+                    ref = safe_url_ref(url)
+                except ValueError:  # malformed URL, e.g. "https://[broken"
+                    ref = "<invalid url>"
+                lines.append(f"- {ref}: {detail}")
         return "\n".join(lines)
 
     @mcp.tool()
