@@ -134,6 +134,18 @@ def test_challenge_page_retried_through_readability_proxy(monkeypatch):
     assert result.metadata["fetched_via"] == "readability_fallback"
 
 
+def test_empty_arxiv_content_raises_instead_of_returning_none(monkeypatch):
+    pipe = ResearchPipeline.__new__(ResearchPipeline)
+    pipe._url_index = {}
+
+    async def fake_fetch_arxiv(url):
+        return FetchResult(url="https://arxiv.org/abs/2308.12066", title="", content="  ")
+
+    monkeypatch.setattr(pipeline, "fetch_arxiv", fake_fetch_arxiv)
+    with pytest.raises(fetcher.FetchNoContentError, match="no extractable text"):
+        asyncio.run(pipe.ingest_paper("https://arxiv.org/abs/2308.12066"))
+
+
 def test_batch_reports_failed_urls_and_stores_nothing_for_them(monkeypatch):
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe._url_index = {}
