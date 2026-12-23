@@ -19,7 +19,7 @@ import re
 import unicodedata
 from dataclasses import dataclass
 from typing import Any, Optional
-from urllib.parse import quote, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import aiohttp
 
@@ -31,6 +31,10 @@ _OPENALEX_WORK = "https://api.openalex.org/works/doi:{doi}"
 _OPENALEX_WORKS = "https://api.openalex.org/works"
 _S2_PAPER = "https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
 _S2_TITLE_MATCH = "https://api.semanticscholar.org/graph/v1/paper/search/match"
+_IEEE_API = "https://ieeexploreapi.ieee.org/api/v1/search/articles"
+_IEEE_HOSTS = frozenset({"ieeexplore.ieee.org", "www.ieeexplore.ieee.org"})
+_IEEE_DOC_PATH_RE = re.compile(r"^/(?:abstract/)?document/(\d+)(?:/|$)")
+_IEEE_ARNUMBER_PATHS = frozenset({"/stamp/stamp.jsp", "/xpl/articleDetails.jsp", "/stampPDF/getPDF.jsp"})
 # A title shorter than this is too generic ("Introduction", "Abstract") to
 # identify a paper on its own.
 _TITLE_KEY_MIN_WORDS = 4
@@ -251,6 +255,49 @@ async def _get_json(session: aiohttp.ClientSession, url: str, params: dict, head
         resp.raise_for_status()
         data = await resp.json(content_type=None)
         return data if isinstance(data, dict) else None
+
+
+def ieee_article_number(url: str) -> Optional[str]:
+    """IEEE Xplore's article number from a ``/document/N`` (or
+    ``/abstract/document/N``, ``stamp.jsp?arnumber=N``) URL, else ``None``."""
+    parsed = urlparse(url.strip()) if isinstance(url, str) else None
+    if not parsed or (parsed.hostname or "").lower() not in _IEEE_HOSTS:
+        return None
+    match = _IEEE_DOC_PATH_RE.match(parsed.path)
+    if match:
+        return match.group(1)
+    if parsed.path in _IEEE_ARNUMBER_PATHS:
+        number = parse_qs(parsed.query).get("arnumber", [""])[0]
+        return number if number.isdigit() else None
+    return None
+
+
+async def ieee_doi(article_number: str, cfg: Any = None) -> Optional[str]:
+    """The DOI of IEEE Xplore article ``article_number``, from IEEE's Xplore
+    Metadata API. ``cfg`` is the ``fetcher.ieee`` block; without an
+    ``api_key`` there is no lookup. The ieeexplore.ieee.org pages themselves
+    are behind bot detection, and no open index maps article numbers to DOIs.
+    Best-effort: any failure returns ``None``.
+    """
+    options = cfg if isinstance(cfg, dict) else {}
+    api_key = options.get("api_key")
+    if not isinstance(api_key, str) or not api_key.strip() or not str(article_number).isdigit():
+        return None
+    params = {"article_number": str(article_number), "apikey": api_key.strip(), "format": "json"}
+    try:
+        async with aiohttp.ClientSession() as session:
+            data = await _get_json(session, _IEEE_API, params, {})
+    except Exception as exc:  # noqa: BLE001 - a lookup failure must not fail the ingest
+        # Type only: the message can embed the request URL with the API key.
+        logger.warning("IEEE Xplore API lookup failed for article %s: %s", article_number, type(exc).__name__)
+        return None
+    for article in (data or {}).get("articles") or []:
+        if isinstance(article, dict) and str(article.get("article_number")) == str(article_number):
+            doi = normalize_doi(article.get("doi") or "")
+            if doi:
+                logger.info("Resolved IEEE article %s to DOI %s", article_number, doi)
+                return doi
+    return None
 
 
 @dataclass

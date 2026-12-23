@@ -43,6 +43,8 @@ from researcher.open_access import (
     extract_doi,
     arxiv_id_from_doi,
     extract_page_identifiers,
+    ieee_article_number,
+    ieee_doi,
     lookup_by_title,
     resolve_open_copy,
     title_key,
@@ -732,6 +734,11 @@ class ResearchPipeline:
         # DOI first: extract_arxiv_id matches any NNNN.NNNNN run, so it would
         # misread a DOI such as 10.1109/ISCA59077.2024.00078 as arXiv 9077.2024.
         doi = extract_doi(url)
+        if not doi:
+            # IEEE /document/N links carry only IEEE's article number.
+            article_number = ieee_article_number(url)
+            if article_number:
+                doi = await ieee_doi(article_number, _fetcher_cfg(config).get("ieee"))
         doi_url = f"https://doi.org/{doi}" if doi else None
         open_copy: "OpenCopy | None" = None
         source: "SourceMatch | None" = None
@@ -801,6 +808,18 @@ class ResearchPipeline:
                     if doi:
                         raise type(blocked)(
                             f"{blocked} No usable open-access copy found for DOI {doi}.",
+                            url=blocked.url,
+                        ) from None
+                    if ieee_article_number(url):
+                        ieee_cfg = _fetcher_cfg(config).get("ieee")
+                        has_key = isinstance(ieee_cfg, dict) and bool(ieee_cfg.get("api_key"))
+                        how = (
+                            "the IEEE Xplore API lookup found no DOI for it" if has_key
+                            else "set fetcher.ieee.api_key to look the DOI up"
+                        )
+                        raise type(blocked)(
+                            f"{blocked} IEEE Xplore links only carry IEEE's article number "
+                            f"and {how}: pass the paper's DOI (doi:10.1109/...) instead.",
                             url=blocked.url,
                         ) from None
                     raise

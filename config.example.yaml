@@ -101,6 +101,12 @@ feeds_opml: feeds.opml
 #   # USENIX, ACL Anthology, PMLR). List names here to turn them off.
 #   adapters:
 #     disabled: []
+#   # IEEE Xplore /document/N links carry only IEEE's article number, and the
+#   # site blocks automated fetches. With a (free) IEEE Xplore Metadata API key
+#   # from developer.ieee.org the article number is looked up to its DOI, and
+#   # the DOI's open copy is fetched. Without one, pass the DOI instead.
+#   ieee:
+#     api_key: ""
 
 # Embedded distillation worker. The agent runs a background loop that drains
 # the ingest queue (distills INGESTED entries) and idle-polls when empty, so
