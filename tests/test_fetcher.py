@@ -19,6 +19,50 @@ LINKEDIN_INTERSTITIAL = """
 """
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("arXiv:2606.03979", "2606.03979"),
+        ("  ARXIV:2606.03979v2  ", "2606.03979v2"),
+        ("2606.03979v2", "2606.03979v2"),
+        ("0704.0001", "0704.0001"),
+        ("https://arxiv.org/abs/2606.03979", "2606.03979"),
+        ("http://www.arxiv.org/abs/2606.03979v2", "2606.03979v2"),
+        ("https://export.arxiv.org/pdf/2606.03979", "2606.03979"),
+        ("https://arxiv.org/pdf/2606.03979.pdf", "2606.03979"),
+        ("https://arxiv.org/pdf/2606.03979v2.pdf?download=1", "2606.03979v2"),
+        ("https://arxiv.org/html/2606.03979", "2606.03979"),
+        ("https://arxiv.org/html/2606.03979v2#sec1", "2606.03979v2"),
+    ],
+)
+def test_extract_arxiv_id_accepts_paper_ids_and_urls(value, expected):
+    assert fetcher.extract_arxiv_id(value) == expected
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://doi.org/10.1080/14778238.2026.2689386",
+        "https://example.org/paper?id=2026.12345",
+        "https://arxiv.org/search?query=2026.12345",
+        "https://arxiv.org/abs/?id=2026.12345",
+        "https://arxiv.org.example.org/abs/2606.03979",
+        "https://alphaxiv.org/abs/2606.03979",
+        "https://huggingface.co/papers/2606.03979",
+        "//arxiv.org/abs/2606.03979",
+        "ftp://arxiv.org/abs/2606.03979",
+        "https://[arxiv.org/abs/2606.03979",
+        "https://arxiv.org/abs/2606.03979.pdf",
+        "https://arxiv.org/abs/2606.03979;extra",
+        "https://arxiv.org/html/2606.03979v2/extra",
+        "https://arxiv.org/pdf/2606.039791",
+        "See arXiv:2606.03979",
+    ],
+)
+def test_extract_arxiv_id_rejects_unrelated_urls_and_text(value):
+    assert fetcher.extract_arxiv_id(value) is None
+
+
 @pytest.mark.asyncio
 async def test_fetch_file_reads_local_file_off_the_loop(tmp_path):
     # fetch_file now runs the blocking read+convert via asyncio.to_thread
