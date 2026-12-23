@@ -248,6 +248,28 @@ def citation_pdf_url(html: str, page_url: str) -> Optional[str]:
     return None
 
 
+def _declared_paper_metadata(html: str, final_url: str, url: str) -> dict:
+    """Paper metadata a page declares in ``<meta>`` tags: ``citation_pdf_url``
+    (see :func:`citation_pdf_url`), ``citation_title``, and the page's own
+    ``page_doi`` / ``page_arxiv_id``. Used by ``ingest_paper`` to swap in the
+    PDF and to recognise a paper already stored under another URL."""
+    from researcher.open_access import extract_page_identifiers  # circular at import time
+
+    metadata = {}
+    pdf_url = citation_pdf_url(html, final_url)
+    if pdf_url and pdf_url not in (url, final_url):
+        metadata["citation_pdf_url"] = pdf_url
+    title = next((c.strip() for n, c in iter_meta(html) if n == "citation_title" and c.strip()), "")
+    if title:
+        metadata["citation_title"] = title
+    doi, arxiv_id = extract_page_identifiers(html)
+    if doi:
+        metadata["page_doi"] = doi
+    if arxiv_id:
+        metadata["page_arxiv_id"] = arxiv_id
+    return metadata
+
+
 def _same_site(host_a: str, host_b: str) -> bool:
     """Same host, ignoring a leading ``www.`` (www.usenix.org / usenix.org).
 
@@ -608,9 +630,7 @@ async def _fetch_url_direct(
 
     metadata = {"source": "web", "content_type": content_type}
     if fmt == ContentFormat.HTML:
-        pdf_url = citation_pdf_url(text_content, final_url)
-        if pdf_url and pdf_url not in (url, final_url):
-            metadata["citation_pdf_url"] = pdf_url
+        metadata.update(_declared_paper_metadata(text_content, final_url, url))
     return FetchResult(
         url=url,
         title=title,

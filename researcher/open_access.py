@@ -16,6 +16,7 @@ from __future__ import annotations
 import html as html_lib
 import logging
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Any, Optional
 from urllib.parse import quote, unquote, urlparse
@@ -27,7 +28,13 @@ from researcher.fetcher import extract_arxiv_id, iter_meta
 logger = logging.getLogger(__name__)
 
 _OPENALEX_WORK = "https://api.openalex.org/works/doi:{doi}"
+_OPENALEX_WORKS = "https://api.openalex.org/works"
 _S2_PAPER = "https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}"
+_S2_TITLE_MATCH = "https://api.semanticscholar.org/graph/v1/paper/search/match"
+# A title shorter than this is too generic ("Introduction", "Abstract") to
+# identify a paper on its own.
+_TITLE_KEY_MIN_WORDS = 4
+_TITLE_KEY_MIN_CHARS = 20
 _LOOKUP_TIMEOUT_S = 15
 
 # DOI syntax: "10." + registrant code + "/" + suffix. The suffix may contain
@@ -155,20 +162,46 @@ def extract_page_identifiers(html: str) -> tuple[Optional[str], Optional[str]]:
     return doi, arxiv_id
 
 
+def title_key(title: Any) -> Optional[str]:
+    """Normalized form of a paper title for exact matching, or ``None`` when
+    the title is too short to identify a paper.
+
+    Case, accents, punctuation and BibTeX braces are dropped, so the USENIX
+    ``{ServerlessLLM}: {Low-Latency} Serverless ...`` matches arXiv's
+    ``ServerlessLLM: Low-Latency Serverless ...``.
+    """
+    if not isinstance(title, str):
+        return None
+    folded = unicodedata.normalize("NFKD", html_lib.unescape(title))
+    folded = "".join(ch for ch in folded if not unicodedata.combining(ch)).casefold()
+    words = re.sub(r"[^\w]+|_", " ", folded).split()
+    key = " ".join(words)
+    if len(words) < _TITLE_KEY_MIN_WORDS or len(key) < _TITLE_KEY_MIN_CHARS:
+        return None
+    return key
+
+
 def _open_access_cfg(cfg: Any) -> dict:
     return cfg if isinstance(cfg, dict) else {}
 
 
-def _from_openalex(doi: str, work: dict) -> Optional[OpenCopy]:
-    ids = work.get("ids") or {}
-    title = work.get("title") or work.get("display_name") or ""
-    arxiv_id = extract_arxiv_id(ids.get("arxiv") or "")
-    locations = [loc for loc in (work.get("locations") or []) if isinstance(loc, dict)]
-    if not arxiv_id:
-        for loc in locations:
-            arxiv_id = extract_arxiv_id(loc.get("landing_page_url") or "") if _is_arxiv_url(loc.get("landing_page_url")) else None
+def _openalex_arxiv_id(work: dict) -> Optional[str]:
+    arxiv_id = extract_arxiv_id((work.get("ids") or {}).get("arxiv") or "")
+    if arxiv_id:
+        return arxiv_id
+    for loc in work.get("locations") or []:
+        url = loc.get("landing_page_url") if isinstance(loc, dict) else None
+        if _is_arxiv_url(url):
+            arxiv_id = extract_arxiv_id(url)
             if arxiv_id:
-                break
+                return arxiv_id
+    return None
+
+
+def _from_openalex(doi: str, work: dict) -> Optional[OpenCopy]:
+    title = work.get("title") or work.get("display_name") or ""
+    arxiv_id = _openalex_arxiv_id(work)
+    locations = [loc for loc in (work.get("locations") or []) if isinstance(loc, dict)]
     if arxiv_id:
         return OpenCopy(doi=doi, source="openalex", arxiv_id=arxiv_id, title=title)
     best = work.get("best_oa_location")
@@ -214,6 +247,88 @@ async def _get_json(session: aiohttp.ClientSession, url: str, params: dict, head
         resp.raise_for_status()
         data = await resp.json(content_type=None)
         return data if isinstance(data, dict) else None
+
+
+@dataclass
+class TitleMatch:
+    """Identifiers of a work whose title exactly matches the queried one."""
+
+    source: str
+    doi: str = ""
+    arxiv_id: str = ""
+
+
+def _openalex_title_matches(key: str, data: dict) -> list[TitleMatch]:
+    matches = []
+    for work in data.get("results") or []:
+        if not isinstance(work, dict) or title_key(work.get("title") or work.get("display_name")) != key:
+            continue
+        doi = normalize_doi((work.get("ids") or {}).get("doi") or work.get("doi") or "") or ""
+        arxiv_id = _openalex_arxiv_id(work) or (arxiv_id_from_doi(doi) if doi else None) or ""
+        if doi or arxiv_id:
+            matches.append(TitleMatch(source="openalex", doi=doi, arxiv_id=arxiv_id))
+    return matches
+
+
+def _s2_title_matches(key: str, data: dict) -> list[TitleMatch]:
+    papers = data.get("data") if isinstance(data.get("data"), list) else [data]
+    matches = []
+    for paper in papers:
+        if not isinstance(paper, dict) or title_key(paper.get("title")) != key:
+            continue
+        ext = paper.get("externalIds") or {}
+        doi = normalize_doi(ext.get("DOI") or "") or ""
+        arxiv_id = extract_arxiv_id(ext.get("ArXiv") or "") or ""
+        if doi or arxiv_id:
+            matches.append(TitleMatch(source="semantic_scholar", doi=doi, arxiv_id=arxiv_id))
+    return matches
+
+
+async def lookup_by_title(title: str, cfg: Any = None) -> list[TitleMatch]:
+    """DOIs and arXiv IDs of works titled exactly ``title`` (after
+    :func:`title_key` normalization): OpenAlex first, Semantic Scholar if
+    OpenAlex finds none or is unreachable.
+
+    Used to recognise a paper fetched from a landing page with no DOI (USENIX)
+    as one already stored under its arXiv copy. Best-effort like
+    :func:`resolve_open_copy`: failures return an empty list.
+    """
+    key = title_key(title)
+    if not key:
+        return []
+    options = _open_access_cfg(cfg)
+    if options.get("enabled") is False:
+        return []
+    # OpenAlex filter values treat "," and "|" as operators; the normalized
+    # words are enough for its title search.
+    oa_params = {
+        "filter": f"title.search:{key}",
+        "select": "ids,doi,title,locations",
+        "per-page": "10",
+    }
+    if isinstance(options.get("openalex_api_key"), str) and options["openalex_api_key"]:
+        oa_params["api_key"] = options["openalex_api_key"]
+    if isinstance(options.get("mailto"), str) and options["mailto"]:
+        oa_params["mailto"] = options["mailto"]
+    s2_headers = {}
+    if isinstance(options.get("semantic_scholar_api_key"), str) and options["semantic_scholar_api_key"]:
+        s2_headers["x-api-key"] = options["semantic_scholar_api_key"]
+    lookups = [
+        ("openalex", _OPENALEX_WORKS, oa_params, {}, _openalex_title_matches),
+        ("semantic_scholar", _S2_TITLE_MATCH, {"query": key, "fields": "title,externalIds"},
+         s2_headers, _s2_title_matches),
+    ]
+    async with aiohttp.ClientSession() as session:
+        for name, url, params, headers, parse in lookups:
+            try:
+                data = await _get_json(session, url, params, headers)
+            except Exception as exc:  # noqa: BLE001 - a lookup failure must not fail the ingest
+                logger.warning("Title lookup via %s failed: %s", name, type(exc).__name__)
+                continue
+            matches = parse(key, data) if data else []
+            if matches:
+                return matches
+    return []
 
 
 async def resolve_open_copy(doi: str, cfg: Any = None) -> Optional[OpenCopy]:
