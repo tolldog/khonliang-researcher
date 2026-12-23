@@ -110,9 +110,8 @@ class DistillResult:
     # PROCESSING flip) — a transient infra failure, NOT a content failure.
     # Distinct from ``skipped`` (another live owner) and from an ordinary
     # ``success=False`` (LLM/content failure, entry marked FAILED): the entry's
-    # status is left untouched (usually still INGESTED) so the embedded worker's
-    # normal INGESTED-status scan retries it on its own, rather than silently
-    # falling out of automatic retry the way a FAILED status would
+    # status is left untouched (usually still INGESTED) so the embedded worker
+    # retries it on its next scan without spending a distill_retry attempt
     # (bug_khonliang-researcher_706df96b).
     errored: bool = False
     # True when the distill lock itself could not be released (release()
@@ -939,8 +938,17 @@ class ResearchPipeline:
             counts[key] += 1
         return counts
 
-    def _distill_llm_concurrency(self) -> int:
-        return max(1, int(self.config.get("distill_llm_concurrency", 2)))
+    def _distill_llm_slots(self) -> asyncio.Semaphore:
+        """Pipeline-wide cap on distill extraction/assessment calls, shared
+        by concurrent distills (embedded worker plus MCP distill tools)."""
+        # Keyed by loop: a semaphore binds to the loop it first waits on,
+        # and CLI paths may drive one pipeline from several asyncio.run()s.
+        loop = asyncio.get_running_loop()
+        held = getattr(self, "_llm_slots", None)
+        if held is None or held[0] is not loop:
+            held = (loop, asyncio.Semaphore(max(1, int(self.config.get("distill_llm_concurrency", 2)))))
+            self._llm_slots = held
+        return held[1]
 
     def _projects_to_assess(self, entry: KnowledgeEntry) -> Dict[str, Any]:
         """Projects a distill assesses ``entry`` against.
@@ -966,8 +974,8 @@ class ResearchPipeline:
         # each step individually. A transient DB-open failure here must not
         # propagate uncaught (that surfaced as an unhandled OperationalError
         # crashing the ingest job at phase=error — bug 706df96b) and must not
-        # burn the entry to FAILED, since FAILED entries fall out of the
-        # embedded worker's INGESTED-status scan and stop being retried. Leave
+        # burn the entry to FAILED, since a FAILED entry waits out a retry
+        # backoff and spends one of its distill_retry attempts. Leave
         # status untouched (normally still INGESTED) so the next drain cycle
         # naturally retries once the transient condition clears.
         #
@@ -1058,7 +1066,7 @@ class ResearchPipeline:
             # them at once overloaded a single GPU with model swaps).
             summary_text = json.dumps(result.summary, indent=2)
             projects = self._projects_to_assess(entry)
-            llm_slots = asyncio.Semaphore(self._distill_llm_concurrency())
+            llm_slots = self._distill_llm_slots()
 
             async def _extract():
                 async with llm_slots:

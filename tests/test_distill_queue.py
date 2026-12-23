@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 import subprocess
 import sys
 import zipfile
@@ -52,13 +53,20 @@ async def _boom(*a, **k):
 
 def test_built_wheel_ships_every_role_prompt(tmp_path):
     """khonliang-deploy force-reinstalls a regular (non-editable) wheel;
-    the prompts must be inside it."""
+    the prompts must be inside it. Built from a copy so the source tree
+    gets no build/ or egg-info artifacts."""
+    src = tmp_path / "src"
+    src.mkdir()
+    shutil.copy(REPO / "pyproject.toml", src)
+    shutil.copytree(REPO / "researcher", src / "researcher",
+                    ignore=shutil.ignore_patterns("__pycache__"))
+    out = tmp_path / "dist"
     subprocess.run(
         [sys.executable, "-m", "pip", "wheel", "--no-deps", "--no-build-isolation",
-         "-q", "-w", str(tmp_path), str(REPO)],
+         "-q", "-w", str(out), str(src)],
         check=True,
     )
-    [wheel] = tmp_path.glob("khonliang_researcher-*.whl")
+    [wheel] = out.glob("khonliang_researcher-*.whl")
     names = set(zipfile.ZipFile(wheel).namelist())
     expected = {f"researcher/prompts/{p.name}" for p in PROMPTS_DIR.glob("*.md")}
     assert {"researcher/prompts/summarizer.md", "researcher/prompts/extractor.md",
@@ -137,7 +145,10 @@ async def test_failed_distill_is_retried_after_backoff_until_exhausted(tmp_path,
 
     clock[0] += 100
     assert [e.id for e in pipeline.distill_queue()] == ["p1"]
-    assert DistillWorker(pipeline).get_next().id == "p1"
+    worker = DistillWorker(pipeline)
+    # The in-process failure cap must not block a due FAILED retry.
+    worker._failed_ids["p1"] = worker.max_retries_per_item
+    assert worker.get_next().id == "p1"
 
     await pipeline.distill("p1")
     clock[0] += 10_000

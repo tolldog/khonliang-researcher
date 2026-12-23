@@ -56,8 +56,11 @@ class DistillWorker(BaseQueueWorker):
         """
         self.pipeline.recover_stalled_processing()
         for entry in self.pipeline.distill_queue():
+            # A FAILED entry is only queued when its persisted retry budget
+            # (distill_retry) says it is due; the in-process cap would stop
+            # it short of max_attempts, so it only applies to INGESTED ones.
             retries = self._failed_ids.get(entry.id, 0)
-            if retries >= self.max_retries_per_item:
+            if entry.status != EntryStatus.FAILED and retries >= self.max_retries_per_item:
                 continue
             # Skip papers a sibling drainer is actively distilling (live lock) —
             # pick a different one instead of racing to a no-op claim. Avoids

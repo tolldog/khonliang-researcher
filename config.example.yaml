@@ -97,8 +97,9 @@ ingest_max_inflight: 128
 
 # Distillation. After the summary, a distill extracts triples and assesses
 # each project whose relevance score for the paper is >= relevance_threshold
-# (projects with no score yet are assessed too), running at most
-# distill_llm_concurrency LLM calls at a time.
+# (projects with no score yet are assessed too). Extraction and assessment
+# calls are capped at distill_llm_concurrency at a time across all
+# concurrent distills in the process.
 distill_llm_concurrency: 2
 # A failed distill is retried by the worker after backoff_s * attempts
 # seconds, up to max_attempts attempts; then it stays FAILED. Health
