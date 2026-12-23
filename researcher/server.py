@@ -497,9 +497,23 @@ Most tools accept detail="compact|brief|full":
             return "No URLs provided."
 
         from researcher.parser import PaperReference
+        from researcher.fetcher import FetchBlockedError, safe_url_ref
+
         refs = [PaperReference(title="", url=u) for u in url_list]
-        entry_ids = await pipeline.ingest_papers_from_list(refs)
-        return f"Ingested {len(entry_ids)} of {len(url_list)} papers.\nEntry IDs: {', '.join(entry_ids)}"
+        failures: list = []
+        entry_ids = await pipeline.ingest_papers_from_list(refs, failures=failures)
+        lines = [
+            f"Ingested {len(entry_ids)} of {len(url_list)} papers.",
+            f"Entry IDs: {', '.join(entry_ids)}",
+        ]
+        if failures:
+            lines.append("Failed:")
+            for url, exc in failures:
+                # FetchBlockedError messages are built from sanitized refs;
+                # other exceptions may embed the raw URL, so show the type only.
+                detail = str(exc) if isinstance(exc, FetchBlockedError) else type(exc).__name__
+                lines.append(f"- {safe_url_ref(url)}: {detail}")
+        return "\n".join(lines)
 
     @mcp.tool()
     async def distill_paper(entry_id: str) -> str:

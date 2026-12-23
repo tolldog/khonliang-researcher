@@ -708,9 +708,17 @@ class ResearchPipeline:
         return papers
 
     async def ingest_papers_from_list(
-        self, papers: List[PaperReference], max_concurrent: int = 5
+        self,
+        papers: List[PaperReference],
+        max_concurrent: int = 5,
+        failures: Optional[List[tuple]] = None,
     ) -> List[str]:
-        """Fetch and ingest multiple papers concurrently. Returns entry_ids."""
+        """Fetch and ingest multiple papers concurrently. Returns entry_ids.
+
+        When ``failures`` is given, each paper whose ingest raised is appended
+        to it as ``(url, exception)`` so callers can report which URLs failed
+        and why instead of only a count.
+        """
         sem = asyncio.Semaphore(max_concurrent)
         entry_ids = []
 
@@ -720,10 +728,16 @@ class ResearchPipeline:
                 if eid:
                     entry_ids.append(eid)
 
-        await asyncio.gather(
+        results = await asyncio.gather(
             *[_fetch_one(p) for p in papers],
             return_exceptions=True,
         )
+        if failures is not None:
+            failures.extend(
+                (paper.url, res)
+                for paper, res in zip(papers, results)
+                if isinstance(res, BaseException)
+            )
         return entry_ids
 
     # ------------------------------------------------------------------

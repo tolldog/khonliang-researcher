@@ -140,6 +140,50 @@ class FetchBlockedError(RuntimeError):
         self.url = url
 
 
+class FetchNoContentError(FetchBlockedError):
+    """The fetch succeeded at the HTTP level but produced no paper text.
+
+    Raised when conversion yields no text at all (image-only PDF, empty body)
+    or when a short HTML page is a bot challenge / JavaScript-required shell
+    (IEEE Xplore, Cloudflare interstitials), which returns HTTP 200
+    (bug_khonliang-researcher_8f9c7842). Subclasses :class:`FetchBlockedError`
+    so ``fetch_url`` tries the readability proxy where configured, and callers
+    that already route blocked fetches to ``ingest_url_with_body`` keep working.
+    """
+
+
+# Phrases that mark a challenge / JS-required shell instead of content. Matched
+# case-insensitively, and only on short pages (see _CHALLENGE_MAX_WORDS) so an
+# article that merely mentions JavaScript is never rejected.
+_CHALLENGE_MARKERS = (
+    "enable javascript",
+    "javascript is disabled",
+    "javascript is required",
+    "requires javascript",
+    "please turn javascript on",
+    "verify that you're not a robot",
+    "verify you are human",
+    "verify you are a human",
+    "checking your browser",
+    "checking if the site connection is secure",
+)
+_CHALLENGE_MAX_WORDS = 150
+
+
+def _no_content_reason(content: str, fmt: ContentFormat) -> "str | None":
+    """Why ``content`` is not usable paper text, or ``None`` if it is."""
+    if not content.strip():
+        return "no extractable text"
+    if fmt != ContentFormat.HTML:
+        return None
+    if len(content.split()) > _CHALLENGE_MAX_WORDS:
+        return None
+    lowered = content.lower().replace("\u2019", "'")
+    if any(marker in lowered for marker in _CHALLENGE_MARKERS):
+        return "a bot-challenge / JavaScript-required page"
+    return None
+
+
 _LINKEDIN_REDIRECT_PAGE_KEY = "d_shortlink_frontend_external_link_redirect_interstitial"
 _MAX_SHORTLINK_REDIRECTS = 3
 
@@ -471,6 +515,16 @@ async def _fetch_url_direct(
             return result
 
     title, content = _convert(raw, text_content, fmt)
+
+    reason = _no_content_reason(content, fmt)
+    if reason:
+        safe_ref = f"{parsed.scheme}://{host}{parsed.path or ''}"
+        raise FetchNoContentError(
+            f"{safe_ref} returned {reason}, not paper text. Try an arXiv or "
+            "open-access copy, or fetch the page in a browser and pass the "
+            "body to ingest_url_with_body.",
+            url=url if not (parsed.username or parsed.password) else None,
+        )
 
     return FetchResult(
         url=url,
