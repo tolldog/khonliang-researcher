@@ -35,7 +35,9 @@ from researcher.parser import parse_paper_list, PaperReference
 from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
 from researcher.relevance import RelevanceScorer
-from researcher.roles import SummarizerRole, ExtractorRole, AssessorRole, parse_summarizer_models
+from researcher.roles import (
+    SummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx, parse_summarizer_models,
+)
 from researcher.distill_lock import DistillLockStore
 from researcher.search_engines import search_papers
 from researcher.self_catalog import build_self_catalog, idea_index_record, paper_index_record
@@ -3443,6 +3445,7 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
     # An empty `models:` key loads as None; treat it as "all defaults".
     config["models"] = config.get("models") or {}
     parse_summarizer_models(config["models"])
+    parse_model_num_ctx(config.get("model_num_ctx"))
     return config
 
 
@@ -3555,6 +3558,7 @@ def create_pipeline(
         model_timeouts=model_timeouts or None,
         fallback_base_url=config.get("ollama_fallback_url"),
         caller=caller,
+        model_num_ctx=config.get("model_num_ctx") or None,
     )
 
     return ResearchPipeline(
