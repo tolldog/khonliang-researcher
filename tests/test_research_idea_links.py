@@ -101,30 +101,97 @@ async def test_research_idea_links_stored_hits_and_appends(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_research_idea_links_stored_arxiv_alias_past_fetch_budget(monkeypatch):
+    """An arXiv PDF hit resolves to the stored abs entry without a fetch, so
+    the fetch budget does not keep it out."""
+    knowledge = _Knowledge(_idea(), _paper("yin", EntryStatus.DISTILLED))
+    pipe = _pipe(knowledge, {"https://arxiv.org/abs/1909.00161": "yin"})
+
+    async def ingest_paper(url):
+        raise AssertionError(f"fetched {url}")
+
+    pipe.ingest_paper = ingest_paper
+    _search(monkeypatch, ["https://arxiv.org/pdf/1909.00161"])
+
+    stats = await pipe.research_idea("idea1", max_papers=0)
+
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["yin"]
+    assert stats["papers_existing"] == 1
+
+
+@pytest.mark.asyncio
+async def test_research_idea_keeps_links_added_while_fetching(monkeypatch):
+    knowledge = _Knowledge(_idea(), _paper("manual"), _paper("fresh"))
+    pipe = _pipe(knowledge, {})
+
+    async def ingest_paper(url):
+        # A link_paper_to_idea call lands while research_idea awaits the fetch.
+        pipe.link_papers_to_idea("idea1", ["manual"])
+        return "fresh"
+
+    pipe.ingest_paper = ingest_paper
+    _search(monkeypatch, ["https://new"])
+
+    await pipe.research_idea("idea1", auto_distill=False)
+
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["manual", "fresh"]
+
+
+@pytest.mark.asyncio
 async def test_research_idea_reports_distill_failures(monkeypatch):
     knowledge = _Knowledge(
         _idea(),
         _paper("broken", EntryStatus.FAILED, last_distill_error="summarizer timeout"),
         _paper("pending"),
+        _paper("locked"),
+        _paper("busy", EntryStatus.PROCESSING),
     )
-    pipe = _pipe(knowledge, {"https://broken": "broken", "https://pending": "pending"})
+    pipe = _pipe(knowledge, {
+        "https://broken": "broken", "https://pending": "pending",
+        "https://locked": "locked", "https://busy": "busy",
+    })
     distilled: list[str] = []
 
     async def distill(eid):
         distilled.append(eid)
+        if eid == "locked":
+            return DistillResult(entry_id=eid, title=eid, skipped=True)
         return DistillResult(entry_id=eid, title=eid, error="no JSON in summary")
 
     pipe.distill = distill
-    _search(monkeypatch, ["https://broken", "https://pending"])
+    _search(monkeypatch, ["https://broken", "https://pending", "https://locked", "https://busy"])
 
     stats = await pipe.research_idea("idea1")
 
-    assert distilled == ["pending"]  # FAILED entries are left to the queue's retry
+    assert distilled == ["pending", "locked"]  # FAILED entries are left to the queue's retry
     assert stats["papers_distilled"] == 0
+    assert stats["papers_distilling"] == 2  # lock skip + PROCESSING: pending, not failed
     assert stats["distill_failures"] == [
         {"entry_id": "broken", "reason": "summarizer timeout"},
         {"entry_id": "pending", "reason": "no JSON in summary"},
     ]
+
+
+@pytest.mark.asyncio
+async def test_reingesting_idea_keeps_paper_links():
+    knowledge = _Knowledge()
+    pipe = _pipe(knowledge, {})
+
+    async def parse(_text):
+        return {"success": True, "title": "Intent", "claims": ["c"], "search_queries": ["q"]}
+
+    async def no_triples(*_a):
+        return 0
+
+    pipe.idea_parser = SimpleNamespace(handle=parse)
+    pipe._extract_idea_triples = no_triples
+    pipe._catalog_upsert_idea = lambda _entry: None
+
+    idea_id = await pipe.ingest_idea("intent classification text")
+    knowledge.get(idea_id).metadata["papers_linked"] = ["yin"]
+    assert await pipe.ingest_idea("intent classification text") == idea_id
+
+    assert knowledge.get(idea_id).metadata["papers_linked"] == ["yin"]
 
 
 def test_link_papers_to_idea_by_id_and_url():

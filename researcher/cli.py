@@ -945,6 +945,8 @@ def idea_research(ctx, idea_id, max_papers, no_distill):
         click.echo(f"Already stored: {stats['papers_existing']}")
         click.echo(f"Linked to idea: {stats['papers_linked']}")
         click.echo(f"Distilled: {stats['papers_distilled']}")
+        if stats["papers_distilling"]:
+            click.echo(f"Distilling elsewhere: {stats['papers_distilling']}")
         if stats["fetch_failures"]:
             click.echo(f"Fetch failures: {stats['fetch_failures']}")
         for failure in stats["distill_failures"]:
@@ -999,6 +1001,8 @@ def idea_full(ctx, text, source, max_papers):
             f"Found {stats['papers_new']} new and {stats['papers_existing']} stored papers, "
             f"distilled {stats['papers_distilled']}"
         )
+        if stats["fetch_failures"]:
+            click.echo(f"Fetch failures: {stats['fetch_failures']}")
         for failure in stats["distill_failures"]:
             click.echo(f"Distill failed: {failure['entry_id']} ({failure['reason']})")
 

@@ -388,7 +388,9 @@ async def test_ingest_url_with_body_blank_content_type_normalized():
 def _idea_pipe(parsed, extracted=None, config=None):
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     captured = {"triples": []}
-    pipe.knowledge = SimpleNamespace(add=lambda e: captured.__setitem__("entry", e))
+    pipe.knowledge = SimpleNamespace(
+        add=lambda e: captured.__setitem__("entry", e), get=lambda _id: None,
+    )
     pipe.digest = SimpleNamespace(record=lambda **k: captured.__setitem__("digest", k))
     pipe.idea_parser = SimpleNamespace(handle=lambda text: _as_async(parsed))
     # Default extractor returns nothing (success=False) so query-promotion tests

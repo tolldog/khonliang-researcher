@@ -1247,7 +1247,7 @@ Most tools accept detail="compact|brief|full":
             f"idea {idea_id} | queries {stats['queries_run']} | found {stats['papers_found']}"
             f" | new {stats['papers_new']} | existing {stats['papers_existing']}"
             f" | linked {stats['papers_linked']} | distilled {stats['papers_distilled']}"
-            f" | fetch failed {stats['fetch_failures']}",
+            f" | distilling {stats['papers_distilling']} | fetch failed {stats['fetch_failures']}",
         ]
         failures = stats["distill_failures"]
         if failures:

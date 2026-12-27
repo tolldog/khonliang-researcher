@@ -1936,6 +1936,10 @@ class ResearchPipeline:
             raise RuntimeError(f"Idea parsing failed: {parsed.get('error', 'unknown')}")
 
         entry_id = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # Re-ingesting the same text rewrites the same id: keep its paper links
+        # so a rerun (e.g. `idea full`) does not drop earlier research.
+        previous = self.knowledge.get(entry_id)
+        papers_linked = list((previous.metadata or {}).get("papers_linked") or []) if previous else []
         # Backfill a real title from the body when the parser returns none —
         # otherwise blogs landed as the literal "Untitled idea"
         # (bug_khonliang-researcher_4acd9bbd). The source_label is appended as a
@@ -1979,6 +1983,7 @@ class ResearchPipeline:
                 "claims": claims,
                 "search_queries": search_queries,
                 "keywords": parsed.get("keywords", []),
+                **({"papers_linked": papers_linked} if papers_linked else {}),
             },
         )
         self.knowledge.add(entry)
@@ -2068,29 +2073,47 @@ class ResearchPipeline:
             stored += 1
         return stored
 
-    def _link_to_idea(self, idea: KnowledgeEntry, paper_ids: List[str]) -> List[str]:
-        """Append ``paper_ids`` to ``idea.metadata.papers_linked``; tag each paper.
+    def _link_to_idea(self, idea_id: str, paper_ids: List[str]) -> List[str]:
+        """Append ``paper_ids`` to the idea's ``papers_linked``; tag each paper.
 
         Order-preserving and idempotent: earlier links are kept (a second
-        research_idea run must not drop the first run's papers) and a paper
-        already linked is neither re-appended nor re-tagged. Persists the idea;
-        the caller owns any status change. Returns the ids newly linked.
+        research_idea run must not drop the first run's papers), duplicates are
+        dropped, and a paper already tagged is not re-tagged. Re-reads the idea
+        and writes it back with no await in between, so links added by a
+        concurrent research_idea / link_paper_to_idea are merged, not lost.
+        Returns the idea's full link list.
         """
-        linked = list(idea.metadata.get("papers_linked") or [])
-        added: List[str] = []
-        tag = f"idea:{idea.id}"
+        idea = self.knowledge.get(idea_id)
+        if idea is None:  # struck while research_idea was fetching
+            return []
+        linked = list(dict.fromkeys([*(idea.metadata.get("papers_linked") or []), *paper_ids]))
+        tag = f"idea:{idea_id}"
         for pid in paper_ids:
-            if pid in linked:
-                continue
-            linked.append(pid)
-            added.append(pid)
             paper = self.knowledge.get(pid)
             if paper and tag not in (paper.tags or []):
                 paper.tags = [*(paper.tags or []), tag]
                 self.knowledge.add(paper)
         idea.metadata["papers_linked"] = linked
         self.knowledge.add(idea)
-        return added
+        return linked
+
+    def _stored_entry_for(self, url: str) -> Optional[str]:
+        """Entry id of a stored paper ``url`` resolves to, without any network.
+
+        Covers the raw URL plus the DOI and source-canonical aliases
+        ingest_paper indexes (e.g. an arXiv PDF or versioned link for a paper
+        stored under its abs URL).
+        """
+        eid = self._url_index.get(url)
+        if eid:
+            return eid
+        doi = extract_doi(url)
+        if doi:
+            return self._url_index.get(f"https://doi.org/{doi}")
+        source = match_source(
+            url, disabled_adapters(_fetcher_cfg(getattr(self, "config", None)).get("adapters"))
+        )
+        return self._url_index.get(source.canonical_url) if source else None
 
     def link_papers_to_idea(self, idea_id: str, refs: List[str]) -> Dict[str, Any]:
         """Link stored papers to an idea so brief_idea reads them.
@@ -2108,7 +2131,7 @@ class ResearchPipeline:
         resolved: List[str] = []
         missing: List[str] = []
         for ref in refs:
-            pid = ref if self.knowledge.get(ref) else self._url_index.get(ref)
+            pid = ref if self.knowledge.get(ref) else self._stored_entry_for(ref)
             paper = self.knowledge.get(pid) if pid else None
             # Only stored papers: not ideas, briefs, or derived summaries.
             if (
@@ -2120,9 +2143,9 @@ class ResearchPipeline:
             elif pid not in resolved:
                 resolved.append(pid)
 
-        added = self._link_to_idea(idea, resolved)
+        self._link_to_idea(idea_id, resolved)
         return {
-            "linked": added,
+            "linked": [pid for pid in resolved if pid not in already_linked],
             "already": [pid for pid in resolved if pid in already_linked],
             "missing": missing,
         }
@@ -2137,7 +2160,8 @@ class ResearchPipeline:
         the idea's ``papers_linked``, never replacing earlier ones.
 
         Returns stats: queries_run, papers_found, papers_new, papers_existing,
-        papers_linked (total on the idea), papers_distilled, fetch_failures,
+        papers_linked (total on the idea), papers_distilled, papers_distilling
+        (linked papers another distill owns right now), fetch_failures,
         distill_failures (list of ``{"entry_id", "reason"}``).
         """
         from researcher.search_engines import search_papers
@@ -2157,6 +2181,7 @@ class ResearchPipeline:
             "papers_existing": 0,
             "papers_linked": 0,
             "papers_distilled": 0,
+            "papers_distilling": 0,
             "fetch_failures": 0,
             "distill_failures": [],
         }
@@ -2183,12 +2208,12 @@ class ResearchPipeline:
                 stats["papers_found"] += 1
 
         # Link hits already in the store without a fetch; fetch the rest. The
-        # max_papers budget caps fetches only. ingest_paper also resolves
-        # DOI/arXiv/title aliases to a stored paper, so a hit it maps to an id
-        # that existed before counts as existing, not new.
+        # max_papers budget caps fetches only. ingest_paper can still resolve a
+        # fetched page to a stored paper (title/page-DOI match), so a hit it
+        # maps to an id that existed before counts as existing, not new.
         known_ids = set(self._url_index.values())
         for url in seen_urls:
-            eid = self._url_index.get(url)
+            eid = self._stored_entry_for(url)
             if eid is None:
                 if stats["papers_new"] >= max_papers:
                     continue
@@ -2209,8 +2234,7 @@ class ResearchPipeline:
             else:
                 stats["papers_new"] += 1
 
-        self._link_to_idea(entry, hit_ids)
-        linked = entry.metadata["papers_linked"]
+        linked = self._link_to_idea(idea_id, hit_ids)
         stats["papers_linked"] = len(linked)
 
         # Distill every linked paper still waiting (new hits, and stored or
@@ -2224,15 +2248,16 @@ class ResearchPipeline:
             if paper.status == EntryStatus.FAILED:
                 reason = (paper.metadata or {}).get("last_distill_error") or "distill failed"
                 stats["distill_failures"].append({"entry_id": eid, "reason": reason})
+            elif paper.status == EntryStatus.PROCESSING:
+                stats["papers_distilling"] += 1
             elif auto_distill and paper.status == EntryStatus.INGESTED:
                 result = await self.distill(eid)
                 if result.success:
                     stats["papers_distilled"] += 1
+                elif result.skipped:
+                    stats["papers_distilling"] += 1
                 else:
-                    reason = (
-                        "in progress elsewhere" if result.skipped
-                        else result.error or "distill failed"
-                    )
+                    reason = result.error or "distill failed"
                     stats["distill_failures"].append({"entry_id": eid, "reason": reason})
 
         self.knowledge.set_status(idea_id, EntryStatus.DISTILLED)
@@ -2275,8 +2300,8 @@ class ResearchPipeline:
         if not summaries:
             if paper_ids:
                 return (
-                    f"{len(paper_ids)} papers linked to idea {idea_id}, none distilled. "
-                    "Run distill_paper on them, or research_idea to retry."
+                    f"{len(paper_ids)} papers linked to idea {idea_id}, none distilled yet. "
+                    "Run distill_paper on them; failed ones retry via the distill queue."
                 )
             return (
                 f"No papers linked to idea {idea_id}. Run research_idea, "
