@@ -331,3 +331,20 @@ async def test_research_idea_gives_each_query_its_share_before_spares(monkeypatc
     assert fetched == ["https://qa0", "https://qa1", "https://qb0"]
     assert knowledge.get("idea1").metadata["papers_linked"] == ["qa1", "qb0"]
     assert (stats["papers_new"], stats["fetch_failures"]) == (2, 1)
+
+
+@pytest.mark.asyncio
+async def test_research_idea_links_stored_hit_ranked_below_unfetched_one(monkeypatch):
+    """With the fetch budget spent, a hit needing a fetch is skipped, not the
+    end of the query: the stored hit ranked under it is still linked. Stored
+    hits far down the pool are not."""
+    knowledge = _Knowledge(_idea(), _paper("q1", EntryStatus.DISTILLED), _paper("q7", EntryStatus.DISTILLED))
+    pipe = _pipe(knowledge, {"https://q1": "q1", "https://q7": "q7"})
+    _ranked_search(monkeypatch)
+    pipe.ingest_paper, fetched = _fetcher(knowledge, set())
+
+    stats = await pipe.research_idea("idea1", max_papers=0)
+
+    assert fetched == []
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["q1"]
+    assert stats["papers_existing"] == 1
