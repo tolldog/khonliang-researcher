@@ -2217,12 +2217,13 @@ class ResearchPipeline:
         # next hit. Hits already in the store are linked on the way without
         # a fetch or a charge to the budget. Once the budget is spent a query
         # skips hits that need a fetch and links stored hits only within its
-        # top stored_window ranks (its share of max_papers from each of two
-        # engines, what the per-engine search used to return), so a stored
-        # paper ranked below an unfetched one is not lost while low-ranked
-        # stored papers stay off the idea. ingest_paper can still resolve a
-        # fetched page to a stored paper (title/page-DOI match), so a hit it
-        # maps to an id that existed before counts as existing.
+        # top stored_window ranks (twice its share of max_papers; a ranking
+        # policy), so a stored paper ranked below an unfetched one is not
+        # lost while low-ranked stored papers stay off the idea.
+        # papers_found counts every hit examined, skipped ones included.
+        # ingest_paper can still resolve a fetched page to a stored paper
+        # (title/page-DOI match), so a hit it maps to an id that existed
+        # before counts as existing.
         stored_window = 2 * max(1, max_papers // max(len(queries), 1))
         known_ids = set(self._url_index.values())
         cursors = [0] * len(ranked)
@@ -2244,6 +2245,8 @@ class ResearchPipeline:
                             break
                         if eid is None:
                             cursors[q] += 1
+                            seen_urls.add(url)
+                            stats["papers_found"] += 1
                             continue
                     cursors[q] += 1
                     seen_urls.add(url)

@@ -347,4 +347,4 @@ async def test_research_idea_links_stored_hit_ranked_below_unfetched_one(monkeyp
 
     assert fetched == []
     assert knowledge.get("idea1").metadata["papers_linked"] == ["q1"]
-    assert stats["papers_existing"] == 1
+    assert (stats["papers_existing"], stats["papers_found"]) == (1, 2)
