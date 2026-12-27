@@ -32,7 +32,7 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
 
     queries = [f"q{i}" for i in range(11)]  # 11 queries > 10 papers
     idea = SimpleNamespace(
-        title="idea", tags=[], metadata={"search_queries": queries},
+        id="idea_x", title="idea", tags=[], metadata={"search_queries": queries},
     )
 
     class _Knowledge:
