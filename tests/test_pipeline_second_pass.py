@@ -32,7 +32,7 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
 
     queries = [f"q{i}" for i in range(11)]  # 11 queries > 10 papers
     idea = SimpleNamespace(
-        title="idea", tags=[], metadata={"search_queries": queries},
+        id="idea_x", title="idea", tags=[], metadata={"search_queries": queries},
     )
 
     class _Knowledge:
@@ -389,7 +389,9 @@ async def test_ingest_url_with_body_blank_content_type_normalized():
 def _idea_pipe(parsed, extracted=None, config=None):
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     captured = {"triples": []}
-    pipe.knowledge = SimpleNamespace(add=lambda e: captured.__setitem__("entry", e))
+    pipe.knowledge = SimpleNamespace(
+        add=lambda e: captured.__setitem__("entry", e), get=lambda _id: None,
+    )
     pipe.digest = SimpleNamespace(record=lambda **k: captured.__setitem__("digest", k))
     pipe.idea_parser = SimpleNamespace(handle=lambda text: _as_async(parsed))
     # Default extractor returns nothing (success=False) so query-promotion tests
