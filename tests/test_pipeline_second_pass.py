@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from researcher.pipeline import _FETCH_SPARES, ResearchPipeline, derive_idea_title
+from researcher.pipeline import ResearchPipeline, derive_idea_title
 
 
 @pytest.mark.asyncio
@@ -57,9 +57,9 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
     stats = await pipe.research_idea("idea_x", max_papers=10)
 
     assert "error" not in stats
-    # naive 10 // 11 == 0; must be floored to 1 for every query (plus the
-    # spare candidates that replace failed fetches).
-    assert captured == [1 + _FETCH_SPARES] * 11
+    # naive 10 // 11 == 0 per query; every query must still be searched for
+    # papers (the target is at least one per query).
+    assert captured == [11] * 11
 
 
 def test_strike_removes_all_url_index_aliases(tmp_path):

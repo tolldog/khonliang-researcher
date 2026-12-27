@@ -221,6 +221,16 @@ async def test_non_arxiv_url_mentioning_arxiv_id_is_not_merged(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_untrimmed_search_returns_the_whole_ranked_pool(monkeypatch):
+    names = _engines(monkeypatch, _StaticEngine("fake_arxiv", OFF_TOPIC + [ON_TOPIC]))
+
+    results = await se.search_papers(QUERY, engines=names, max_results=1, trim=False)
+
+    assert len(results) == 3
+    assert results[0].title.startswith("FrugalGPT")
+
+
+@pytest.mark.asyncio
 async def test_scoring_does_not_mutate_engine_results(monkeypatch):
     cached = _r("cascade routing", "https://example.com/c")
     names = _engines(monkeypatch, _StaticEngine("fake_rss", [cached]))

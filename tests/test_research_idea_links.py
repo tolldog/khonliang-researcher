@@ -247,13 +247,14 @@ def test_link_papers_to_idea_by_id_and_url():
     assert pipe.link_papers_to_idea("missing_idea", ["a"]) == {"error": "Idea missing_idea not found"}
 
 
-def _ranked_search(monkeypatch, pool: int = 10):
-    """search_papers stand-in honouring max_results (a total, not per engine)."""
+def _ranked_search(monkeypatch, pools=None):
+    """search_papers stand-in: max_results is a total, not per engine, and
+    trim=False returns the query's whole ranked pool (10 hits by default)."""
     import researcher.search_engines as se
 
-    async def fake_search_papers(query, max_results=10, **kwargs):
-        hits = [f"https://{query}{i}" for i in range(pool)]
-        return [SimpleNamespace(url=u) for u in hits[:max_results]]
+    async def fake_search_papers(query, max_results=10, trim=True, **kwargs):
+        hits = [f"https://{query}{i}" for i in range((pools or {}).get(query, 10))]
+        return [SimpleNamespace(url=u) for u in (hits[:max_results] if trim else hits)]
 
     monkeypatch.setattr(se, "search_papers", fake_search_papers)
 
@@ -280,13 +281,27 @@ async def test_research_idea_walks_past_failed_fetches(monkeypatch):
     knowledge = _Knowledge(_idea())
     pipe = _pipe(knowledge, {})
     _ranked_search(monkeypatch)
-    pipe.ingest_paper, fetched = _fetcher(knowledge, {"https://q0", "https://q1", "https://q2"})
+    failing = {f"https://q{i}" for i in range(8)}
+    pipe.ingest_paper, fetched = _fetcher(knowledge, failing)
 
     stats = await pipe.research_idea("idea1", max_papers=1, auto_distill=False)
 
-    assert fetched == ["https://q0", "https://q1", "https://q2", "https://q3"]
-    assert knowledge.get("idea1").metadata["papers_linked"] == ["q3"]
-    assert (stats["papers_new"], stats["fetch_failures"]) == (1, 3)
+    assert fetched == [f"https://q{i}" for i in range(9)]
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["q8"]
+    assert (stats["papers_new"], stats["fetch_failures"]) == (1, 8)
+
+
+@pytest.mark.asyncio
+async def test_research_idea_gives_a_dry_query_s_slots_to_the_others(monkeypatch):
+    knowledge = _Knowledge(_idea(search_queries=["qa", "qb"]))
+    pipe = _pipe(knowledge, {})
+    _ranked_search(monkeypatch, {"qa": 0, "qb": 4})
+    pipe.ingest_paper, fetched = _fetcher(knowledge, set())
+
+    stats = await pipe.research_idea("idea1", max_papers=3, auto_distill=False)
+
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["qb0", "qb1", "qb2"]
+    assert stats["papers_new"] == 3
 
 
 @pytest.mark.asyncio

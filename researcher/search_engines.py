@@ -241,6 +241,7 @@ async def search_papers(
     engines: Optional[List[str]] = None,
     max_results: int = 20,
     embed: Optional[Embedder] = None,
+    trim: bool = True,
     **kwargs,
 ) -> List[EngineResult]:
     """Search engines in parallel, merge, dedupe, and rank by relevance.
@@ -255,6 +256,9 @@ async def search_papers(
         engines: List of engine names to use (default: all)
         max_results: Max results returned in total
         embed: Optional batch embedder (``RelevanceScorer.embed``)
+        trim: False returns the whole ranked pool (sized for
+            ``max_results``), for callers that fetch hits and walk past the
+            ones whose fetch fails
         **kwargs: Passed to each engine
     """
     if max_results <= 0:
@@ -314,4 +318,4 @@ async def search_papers(
         for i, r in enumerate(merged)
     ]
     ranked.sort(key=lambda r: -r.score)  # stable: ties keep interleaved order
-    return ranked[:max_results]
+    return ranked[:max_results] if trim else ranked

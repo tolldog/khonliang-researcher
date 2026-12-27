@@ -515,17 +515,20 @@ async def test_consume_research_request_backfills_failed_fetch(monkeypatch, tmp_
     pipeline = create_pipeline(_make_config(tmp_path))
     requested: list[int] = []
 
-    async def fake_search(query, engines=None, max_results=8, **kwargs):
-        requested.append(max_results)
-        return [
+    async def fake_search(query, engines=None, max_results=8, trim=True, **kwargs):
+        requested.append(trim)
+        hits = [
             SimpleNamespace(title=f"Paper {i}", url=f"https://example.com/p{i}", source="arxiv")
-            for i in range(max_results)
+            for i in range(10)
         ]
+        return hits[:max_results] if trim else hits
 
     monkeypatch.setattr("researcher.pipeline.search_papers", fake_search)
 
+    failing = {f"https://example.com/p{i}" for i in range(7)}
+
     async def fake_ingest(url: str):
-        if url == "https://example.com/p0":
+        if url in failing:
             return None
         return f"entry-{url.rsplit('/', 1)[-1]}"
 
@@ -535,9 +538,15 @@ async def test_consume_research_request_backfills_failed_fetch(monkeypatch, tmp_
         topic="backfill", max_results=1, auto_fetch=True
     )
 
-    assert requested[0] > 1
-    assert result["ingested"] == ["entry-p1"]
+    assert requested == [False]  # whole ranked pool, not just max_results
+    assert result["ingested"] == ["entry-p7"]
+    assert [p["url"] for p in result["papers"]] == [
+        f"https://example.com/p{i}" for i in range(8)
+    ]
+    assert result["status"] == "partial"
+
+    # Search-only requests stay capped at max_results.
+    result = await pipeline.consume_research_request(topic="backfill", max_results=2)
     assert [p["url"] for p in result["papers"]] == [
         "https://example.com/p0", "https://example.com/p1",
     ]
-    assert result["status"] == "partial"
