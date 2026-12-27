@@ -392,7 +392,7 @@ async def test_ingest_idea_end_to_end_upserts_to_catalog():
 
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     captured = {}
-    pipe.knowledge = NS(add=lambda e: captured.__setitem__("entry", e))
+    pipe.knowledge = NS(add=lambda e: captured.__setitem__("entry", e), get=lambda _id: None)
     pipe.digest = NS(record=lambda **k: None)
     pipe.idea_parser = NS(
         handle=lambda text: _as_async(

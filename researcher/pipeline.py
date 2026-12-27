@@ -1936,6 +1936,10 @@ class ResearchPipeline:
             raise RuntimeError(f"Idea parsing failed: {parsed.get('error', 'unknown')}")
 
         entry_id = hashlib.sha256(text.encode()).hexdigest()[:16]
+        # Re-ingesting the same text rewrites the same id: keep its paper links
+        # so a rerun (e.g. `idea full`) does not drop earlier research.
+        previous = self.knowledge.get(entry_id)
+        papers_linked = list((previous.metadata or {}).get("papers_linked") or []) if previous else []
         # Backfill a real title from the body when the parser returns none —
         # otherwise blogs landed as the literal "Untitled idea"
         # (bug_khonliang-researcher_4acd9bbd). The source_label is appended as a
@@ -1979,6 +1983,7 @@ class ResearchPipeline:
                 "claims": claims,
                 "search_queries": search_queries,
                 "keywords": parsed.get("keywords", []),
+                **({"papers_linked": papers_linked} if papers_linked else {}),
             },
         )
         self.knowledge.add(entry)
@@ -2068,12 +2073,98 @@ class ResearchPipeline:
             stored += 1
         return stored
 
+    def _link_to_idea(self, idea_id: str, paper_ids: List[str]) -> List[str]:
+        """Append ``paper_ids`` to the idea's ``papers_linked``; tag each paper.
+
+        Order-preserving and idempotent: earlier links are kept (a second
+        research_idea run must not drop the first run's papers), duplicates are
+        dropped, and a paper already tagged is not re-tagged. Re-reads the idea
+        and writes it back with no await in between, so links added by a
+        concurrent research_idea / link_paper_to_idea in this process are
+        merged, not lost. Separate processes sharing the DB can still race;
+        closing that needs an atomic KnowledgeStore metadata update.
+        Returns the idea's full link list.
+        """
+        idea = self.knowledge.get(idea_id)
+        if idea is None:  # struck while research_idea was fetching
+            return []
+        linked = list(dict.fromkeys([*(idea.metadata.get("papers_linked") or []), *paper_ids]))
+        tag = f"idea:{idea_id}"
+        for pid in paper_ids:
+            paper = self.knowledge.get(pid)
+            if paper and tag not in (paper.tags or []):
+                paper.tags = [*(paper.tags or []), tag]
+                self.knowledge.add(paper)
+        idea.metadata["papers_linked"] = linked
+        self.knowledge.add(idea)
+        return linked
+
+    def _stored_entry_for(self, url: str) -> Optional[str]:
+        """Entry id of a stored paper ``url`` resolves to, without any network.
+
+        Covers the raw URL plus the DOI and source-canonical aliases
+        ingest_paper indexes (e.g. an arXiv PDF link for a paper stored under
+        its abs URL). A malformed URL resolves to nothing.
+        """
+        eid = self._url_index.get(url)
+        if eid:
+            return eid
+        try:
+            doi = extract_doi(url)
+            if doi:
+                return self._url_index.get(f"https://doi.org/{doi}")
+            source = match_source(
+                url, disabled_adapters(_fetcher_cfg(getattr(self, "config", None)).get("adapters"))
+            )
+        except ValueError:  # urlparse rejects e.g. "https://[broken"
+            return None
+        return self._url_index.get(source.canonical_url) if source else None
+
+    def link_papers_to_idea(self, idea_id: str, refs: List[str]) -> Dict[str, Any]:
+        """Link stored papers to an idea so brief_idea reads them.
+
+        ``refs`` are paper entry ids or URLs already in the store (no fetch:
+        ingest unknown URLs with fetch_paper first). Returns ``linked`` (newly
+        linked ids), ``already`` (ids linked before), ``missing`` (refs that
+        resolve to no stored paper), or ``error`` when the idea is unknown.
+        """
+        idea = self.knowledge.get(idea_id)
+        if not idea or "claims" not in (idea.metadata or {}):
+            return {"error": f"Idea {idea_id} not found"}
+
+        already_linked = set(idea.metadata.get("papers_linked") or [])
+        resolved: List[str] = []
+        missing: List[str] = []
+        for ref in refs:
+            pid = ref if self.knowledge.get(ref) else self._stored_entry_for(ref)
+            paper = self.knowledge.get(pid) if pid else None
+            # Only stored papers (incl. ingest_file's file:// ones): not ideas,
+            # repos, briefs, or derived summaries.
+            if not paper or paper.tier != Tier.IMPORTED or not is_paper_entry(paper):
+                missing.append(ref)
+            elif pid not in resolved:
+                resolved.append(pid)
+
+        self._link_to_idea(idea_id, resolved)
+        return {
+            "linked": [pid for pid in resolved if pid not in already_linked],
+            "already": [pid for pid in resolved if pid in already_linked],
+            "missing": missing,
+        }
+
     async def research_idea(
         self, idea_id: str, max_papers: int = 10, auto_distill: bool = True
     ) -> Dict[str, Any]:
         """Search for papers backing an idea's claims, fetch and optionally distill.
 
-        Returns stats: queries_run, papers_found, papers_new, papers_distilled.
+        Search hits already in the store are linked without a fetch; new hits
+        are fetched (up to ``max_papers``) and linked. Links are appended to
+        the idea's ``papers_linked``, never replacing earlier ones.
+
+        Returns stats: queries_run, papers_found, papers_new, papers_existing,
+        papers_linked (total on the idea), papers_distilled, papers_distilling
+        (linked papers another distill owns right now), fetch_failures,
+        distill_failures (list of ``{"entry_id", "reason"}``).
         """
         from researcher.search_engines import search_papers
 
@@ -2085,9 +2176,19 @@ class ResearchPipeline:
         if not queries:
             return {"error": "No search queries in idea metadata"}
 
-        stats = {"queries_run": 0, "papers_found": 0, "papers_new": 0, "papers_distilled": 0}
-        seen_urls: set = set()
-        new_entry_ids: list = []
+        stats: Dict[str, Any] = {
+            "queries_run": 0,
+            "papers_found": 0,
+            "papers_new": 0,
+            "papers_existing": 0,
+            "papers_linked": 0,
+            "papers_distilled": 0,
+            "papers_distilling": 0,
+            "fetch_failures": 0,
+            "distill_failures": [],
+        }
+        seen_urls: list = []  # ordered: search rank decides who gets the fetch budget
+        hit_ids: list = []
 
         # Search all queries in parallel. Floor the per-query budget at 1:
         # integer division yields 0 when the queries outnumber max_papers,
@@ -2103,48 +2204,72 @@ class ResearchPipeline:
                 logger.warning("Search failed for query %d: %s", i, results)
                 continue
             for r in results:
-                if r.url in seen_urls or r.url in self._url_index:
+                if r.url in seen_urls:
                     continue
-                seen_urls.add(r.url)
+                seen_urls.append(r.url)
                 stats["papers_found"] += 1
 
-        # Fetch new papers (deduplicated)
-        distilled_ids = {e.id for e in self.knowledge.get_by_status(EntryStatus.DISTILLED, tier=Tier.IMPORTED)}
+        # Link hits already in the store without a fetch; fetch the rest. The
+        # max_papers budget caps fetches only. ingest_paper can still resolve a
+        # fetched page to a stored paper (title/page-DOI match), so a hit it
+        # maps to an id that existed before counts as existing, not new.
+        known_ids = set(self._url_index.values())
         for url in seen_urls:
-            if stats["papers_new"] >= max_papers:
-                break
-            try:
-                eid = await self.ingest_paper(url)
-            except Exception as e:
-                logger.warning("Failed to fetch %s: %s", url, e)
+            eid = self._stored_entry_for(url)
+            if eid is None:
+                if stats["papers_new"] >= max_papers:
+                    continue
+                try:
+                    eid = await self.ingest_paper(url)
+                except Exception as e:
+                    logger.warning("Failed to fetch %s: %s", url, e)
+                    stats["fetch_failures"] += 1
+                    continue
+                if not eid:
+                    stats["fetch_failures"] += 1
+                    continue
+            if eid in hit_ids:
                 continue
-            if eid and eid not in distilled_ids:
-                new_entry_ids.append(eid)
+            hit_ids.append(eid)
+            if eid in known_ids:
+                stats["papers_existing"] += 1
+            else:
                 stats["papers_new"] += 1
-                # Tag paper as linked to this idea
-                paper = self.knowledge.get(eid)
-                if paper:
-                    tags = paper.tags or []
-                    tags.append(f"idea:{idea_id}")
-                    paper.tags = tags
-                    self.knowledge.add(paper)
 
-        # Distill new papers if requested
-        if auto_distill:
-            for eid in new_entry_ids:
-                paper = self.knowledge.get(eid)
-                if paper and paper.status == EntryStatus.INGESTED:
-                    result = await self.distill(eid)
-                    if result.success:
-                        stats["papers_distilled"] += 1
+        linked = self._link_to_idea(idea_id, hit_ids)
+        stats["papers_linked"] = len(linked)
 
-        # Mark idea as researched
-        entry.metadata["papers_linked"] = new_entry_ids
-        self.knowledge.add(entry)
+        # Distill every linked paper still waiting (new hits, and stored or
+        # hand-fetched papers never distilled) so brief_idea can read them.
+        # Linked papers whose distill already failed are reported, not
+        # retried here: the distill queue owns retry/backoff.
+        for eid in linked:
+            paper = self.knowledge.get(eid)
+            if not paper:
+                continue
+            if paper.status == EntryStatus.FAILED:
+                reason = (paper.metadata or {}).get("last_distill_error") or "distill failed"
+                stats["distill_failures"].append({"entry_id": eid, "reason": reason})
+            elif paper.status == EntryStatus.PROCESSING:
+                stats["papers_distilling"] += 1
+            elif auto_distill and paper.status == EntryStatus.INGESTED:
+                result = await self.distill(eid)
+                if result.success:
+                    stats["papers_distilled"] += 1
+                elif result.skipped:
+                    stats["papers_distilling"] += 1
+                else:
+                    reason = result.error or "distill failed"
+                    stats["distill_failures"].append({"entry_id": eid, "reason": reason})
+
         self.knowledge.set_status(idea_id, EntryStatus.DISTILLED)
 
         self.digest.record(
-            summary=f"Researched idea: {entry.title} — {stats['papers_new']} new papers, {stats['papers_distilled']} distilled",
+            summary=(
+                f"Researched idea: {entry.title} — {stats['papers_new']} new, "
+                f"{stats['papers_existing']} existing, {stats['papers_distilled']} distilled, "
+                f"{len(stats['distill_failures'])} distill failures"
+            ),
             source="pipeline",
             audience="research",
             tags=["idea", "researched"],
@@ -2175,7 +2300,15 @@ class ResearchPipeline:
                     pass
 
         if not summaries:
-            return f"No distilled papers linked to idea {idea_id}. Run research_idea first."
+            if paper_ids:
+                return (
+                    f"{len(paper_ids)} papers linked to idea {idea_id}, none distilled yet. "
+                    "Run distill_paper on them; failed ones retry via the distill queue."
+                )
+            return (
+                f"No papers linked to idea {idea_id}. Run research_idea, "
+                "or link_paper_to_idea for papers already in the store."
+            )
 
         synth = Synthesizer(self.knowledge, self.triples, self.pool, self.relevance)
         result = await synth.idea_brief(entry.content, claims, summaries)

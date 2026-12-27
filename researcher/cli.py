@@ -942,7 +942,15 @@ def idea_research(ctx, idea_id, max_papers, no_distill):
         click.echo(f"Queries run: {stats['queries_run']}")
         click.echo(f"Papers found: {stats['papers_found']}")
         click.echo(f"New papers: {stats['papers_new']}")
+        click.echo(f"Already stored: {stats['papers_existing']}")
+        click.echo(f"Linked to idea: {stats['papers_linked']}")
         click.echo(f"Distilled: {stats['papers_distilled']}")
+        if stats["papers_distilling"]:
+            click.echo(f"Distilling elsewhere: {stats['papers_distilling']}")
+        if stats["fetch_failures"]:
+            click.echo(f"Fetch failures: {stats['fetch_failures']}")
+        for failure in stats["distill_failures"]:
+            click.echo(f"Distill failed: {failure['entry_id']} ({failure['reason']})")
 
     _run(_research())
 
@@ -989,14 +997,21 @@ def idea_full(ctx, text, source, max_papers):
         if "error" in stats:
             click.echo(f"Error: {stats['error']}", err=True)
             sys.exit(1)
-        click.echo(f"Found {stats['papers_new']} new papers, distilled {stats['papers_distilled']}")
+        click.echo(
+            f"Found {stats['papers_new']} new and {stats['papers_existing']} stored papers, "
+            f"distilled {stats['papers_distilled']}"
+        )
+        if stats["fetch_failures"]:
+            click.echo(f"Fetch failures: {stats['fetch_failures']}")
+        for failure in stats["distill_failures"]:
+            click.echo(f"Distill failed: {failure['entry_id']} ({failure['reason']})")
 
-        if stats["papers_new"] > 0:
+        if stats["papers_linked"] > 0:
             click.echo("\nGenerating brief...")
             content = await pipeline.brief_idea(idea_id)
             click.echo(f"\n{content}")
         else:
-            click.echo("\nNo new papers found — skipping brief.")
+            click.echo("\nNo papers linked — skipping brief.")
 
     _run(_full())
 

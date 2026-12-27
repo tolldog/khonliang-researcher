@@ -312,7 +312,8 @@ paper/evidence references remain resolvable by ID.
 
 ## Ideas Pipeline
 - `ingest_idea(text)` — parse claims + generate search queries
-- `research_idea(idea_id)` — find papers for each claim
+- `research_idea(idea_id)` — find papers for each claim; links stored hits too
+- `link_paper_to_idea(idea_id, papers)` — link stored papers (ids/URLs) by hand
 - `brief_idea(idea_id)` — synthesize claim-by-claim assessment
 
 ## Evaluation
@@ -1234,20 +1235,50 @@ Most tools accept detail="compact|brief|full":
         """Search for papers backing an idea's claims, fetch and distill them.
 
         Runs all search queries from the idea in parallel, deduplicates,
-        fetches new papers, and optionally distills them.
+        links hits already in the store, fetches up to max_papers new ones,
+        and optionally distills linked papers not yet distilled. Links are
+        appended to earlier ones, never replaced.
         """
         stats = await pipeline.research_idea(idea_id, max_papers, auto_distill)
         if "error" in stats:
             return f"Error: {stats['error']}"
 
-        return (
-            f"Research complete for idea {idea_id}:\n"
-            f"  Queries run: {stats['queries_run']}\n"
-            f"  Papers found: {stats['papers_found']}\n"
-            f"  New papers ingested: {stats['papers_new']}\n"
-            f"  Papers distilled: {stats['papers_distilled']}\n"
-            f"\nNext: call brief_idea('{idea_id}') to synthesize findings."
-        )
+        lines = [
+            f"idea {idea_id} | queries {stats['queries_run']} | found {stats['papers_found']}"
+            f" | new {stats['papers_new']} | existing {stats['papers_existing']}"
+            f" | linked {stats['papers_linked']} | distilled {stats['papers_distilled']}"
+            f" | distilling {stats['papers_distilling']} | fetch failed {stats['fetch_failures']}",
+        ]
+        failures = stats["distill_failures"]
+        if failures:
+            lines.append(f"Distill failed ({len(failures)}):")
+            lines.extend(f"- {f['entry_id']} | {f['reason']}" for f in failures)
+        lines.append(f"Next: brief_idea('{idea_id}')")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def link_paper_to_idea(idea_id: str, papers: str) -> str:
+        """Link papers already in the store to an idea so brief_idea uses them.
+
+        papers: comma-separated entry IDs or stored paper URLs. Does not
+        fetch; ingest unknown URLs with fetch_paper first. Appends to the
+        idea's existing links.
+        """
+        refs = [p.strip() for p in papers.split(",") if p.strip()]
+        if not refs:
+            return "No papers provided."
+        result = pipeline.link_papers_to_idea(idea_id, refs)
+        if "error" in result:
+            return f"Error: {result['error']}"
+        lines = [
+            f"idea {idea_id} | linked {len(result['linked'])}"
+            f" | already {len(result['already'])} | not found {len(result['missing'])}"
+        ]
+        if result["linked"]:
+            lines.append(f"Linked: {', '.join(result['linked'])}")
+        if result["missing"]:
+            lines.append(f"Not found: {', '.join(result['missing'])}")
+        return "\n".join(lines)
 
     @mcp.tool()
     async def brief_idea(idea_id: str) -> str:
