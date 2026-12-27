@@ -57,8 +57,9 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
     stats = await pipe.research_idea("idea_x", max_papers=10)
 
     assert "error" not in stats
-    # naive 10 // 11 == 0; must be floored to 1 for every query.
-    assert captured == [1] * 11
+    # naive 10 // 11 == 0; must be floored to 1 for every query (asked for
+    # twice over, the spares backfill failed fetches).
+    assert captured == [2] * 11
 
 
 def test_strike_removes_all_url_index_aliases(tmp_path):

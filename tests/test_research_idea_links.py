@@ -52,6 +52,7 @@ def _pipe(knowledge: _Knowledge, url_index: dict) -> ResearchPipeline:
     pipe.knowledge = knowledge
     pipe.digest = SimpleNamespace(record=lambda **k: None)
     pipe._url_index = dict(url_index)
+    pipe.relevance = SimpleNamespace(embed=None)
     return pipe
 
 
@@ -244,3 +245,40 @@ def test_link_papers_to_idea_by_id_and_url():
     assert knowledge.get("idea1").metadata["papers_linked"] == ["a", "b", "c", "local"]
     assert "idea:idea1" in knowledge.get("c").tags
     assert pipe.link_papers_to_idea("missing_idea", ["a"]) == {"error": "Idea missing_idea not found"}
+
+
+@pytest.mark.asyncio
+async def test_research_idea_backfills_failed_fetch_from_spare_hits(monkeypatch):
+    """search_papers returns max_results in total, not per engine. research_idea
+    asks each query for spares and fetches top hits across queries first, so a
+    failed fetch of a query's top hit does not leave the idea without papers."""
+    import researcher.search_engines as se
+
+    knowledge = _Knowledge(_idea(search_queries=["qa", "qb"]))
+    pipe = _pipe(knowledge, {})
+    requested: list[int] = []
+
+    async def fake_search_papers(query, max_results=10, **kwargs):
+        requested.append(max_results)
+        hits = [f"https://{query}{i}" for i in range(5)]
+        return [SimpleNamespace(url=u) for u in hits[:max_results]]
+
+    monkeypatch.setattr(se, "search_papers", fake_search_papers)
+    fetched: list[str] = []
+
+    async def ingest_paper(url):
+        fetched.append(url)
+        if url == "https://qa0":
+            return None  # paywalled / unreachable top hit
+        eid = url.removeprefix("https://")
+        knowledge.add(_paper(eid))
+        return eid
+
+    pipe.ingest_paper = ingest_paper
+
+    stats = await pipe.research_idea("idea1", max_papers=2, auto_distill=False)
+
+    assert requested == [2, 2]
+    assert fetched == ["https://qa0", "https://qb0", "https://qa1"]
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["qb0", "qa1"]
+    assert (stats["papers_new"], stats["fetch_failures"]) == (2, 1)

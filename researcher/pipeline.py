@@ -2193,23 +2193,31 @@ class ResearchPipeline:
         # Search all queries in parallel. Floor the per-query budget at 1:
         # integer division yields 0 when the queries outnumber max_papers,
         # which would search every query for zero papers and find nothing
-        # (bug_researcher_b5597e90).
+        # (bug_researcher_b5597e90). search_papers returns max_results in
+        # total across engines, so ask for twice the share: the spares
+        # backfill hits whose fetch fails instead of leaving the idea short
+        # (or empty when every query's only hit fails).
         per_query = max(1, max_papers // max(len(queries), 1))
         search_tasks = [
-            search_papers(q, max_results=per_query, embed=self.relevance.embed)
+            search_papers(q, max_results=2 * per_query, embed=self.relevance.embed)
             for q in queries
         ]
         search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
 
+        ranked: list = []
         for i, results in enumerate(search_results):
             stats["queries_run"] += 1
             if isinstance(results, Exception):
                 logger.warning("Search failed for query %d: %s", i, results)
                 continue
-            for r in results:
-                if r.url in seen_urls:
+            ranked.append(results)
+        # Interleave queries by rank so every query's top hit is fetched
+        # before any query's spares spend the fetch budget.
+        for rank in range(max((len(r) for r in ranked), default=0)):
+            for results in ranked:
+                if rank >= len(results) or results[rank].url in seen_urls:
                     continue
-                seen_urls.append(r.url)
+                seen_urls.append(results[rank].url)
                 stats["papers_found"] += 1
 
         # Link hits already in the store without a fetch; fetch the rest. The
