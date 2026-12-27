@@ -7,6 +7,7 @@ papers never reached brief_idea and a rerun dropped earlier links.
 
 from __future__ import annotations
 
+import copy
 from types import SimpleNamespace
 
 import pytest
@@ -16,14 +17,16 @@ from researcher.pipeline import DistillResult, ResearchPipeline
 
 
 class _Knowledge:
+    """In-memory store handing out detached copies, like the SQLite store."""
+
     def __init__(self, *entries: KnowledgeEntry):
         self.entries = {e.id: e for e in entries}
 
     def get(self, entry_id):
-        return self.entries.get(entry_id)
+        return copy.deepcopy(self.entries.get(entry_id))
 
     def add(self, entry):
-        self.entries[entry.id] = entry
+        self.entries[entry.id] = copy.deepcopy(entry)
 
     def set_status(self, entry_id, status):
         self.entries[entry_id].status = status
@@ -32,7 +35,7 @@ class _Knowledge:
 def _paper(pid: str, status=EntryStatus.INGESTED, **meta) -> KnowledgeEntry:
     return KnowledgeEntry(
         id=pid, tier=Tier.IMPORTED, title=pid, content="text",
-        tags=["paper"], status=status, metadata=meta,
+        tags=["paper"], status=status, metadata={"url": f"https://x/{pid}", **meta},
     )
 
 
@@ -120,6 +123,23 @@ async def test_research_idea_links_stored_arxiv_alias_past_fetch_budget(monkeypa
 
 
 @pytest.mark.asyncio
+async def test_research_idea_counts_malformed_hit_as_fetch_failure(monkeypatch):
+    knowledge = _Knowledge(_idea(), _paper("ok", EntryStatus.DISTILLED))
+    pipe = _pipe(knowledge, {"https://ok": "ok"})
+
+    async def ingest_paper(url):
+        raise ValueError("Invalid IPv6 URL")
+
+    pipe.ingest_paper = ingest_paper
+    _search(monkeypatch, ["https://[broken", "https://ok"])
+
+    stats = await pipe.research_idea("idea1")
+
+    assert stats["fetch_failures"] == 1
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["ok"]
+
+
+@pytest.mark.asyncio
 async def test_research_idea_keeps_links_added_while_fetching(monkeypatch):
     knowledge = _Knowledge(_idea(), _paper("manual"), _paper("fresh"))
     pipe = _pipe(knowledge, {})
@@ -188,7 +208,9 @@ async def test_reingesting_idea_keeps_paper_links():
     pipe._catalog_upsert_idea = lambda _entry: None
 
     idea_id = await pipe.ingest_idea("intent classification text")
-    knowledge.get(idea_id).metadata["papers_linked"] = ["yin"]
+    idea = knowledge.get(idea_id)
+    idea.metadata["papers_linked"] = ["yin"]
+    knowledge.add(idea)
     assert await pipe.ingest_idea("intent classification text") == idea_id
 
     assert knowledge.get(idea_id).metadata["papers_linked"] == ["yin"]
@@ -200,16 +222,25 @@ def test_link_papers_to_idea_by_id_and_url():
         _paper("a"),
         _paper("b"),
         _paper("c"),
+        _paper("local", url="file:///home/u/paper.pdf"),
         KnowledgeEntry(id="other_idea", tier=Tier.IMPORTED, title="x", content="x",
-                       metadata={"claims": []}),
+                       tags=["idea"], metadata={"claims": []}),
+        KnowledgeEntry(id="repo", tier=Tier.IMPORTED, title="r", content="r",
+                       tags=["repo"], metadata={}),
     )
     pipe = _pipe(knowledge, {"https://arxiv.org/abs/1909.00161": "c"})
 
     result = pipe.link_papers_to_idea(
-        "idea1", ["a", "b", "https://arxiv.org/abs/1909.00161", "nope", "other_idea"],
+        "idea1",
+        ["a", "b", "https://arxiv.org/pdf/1909.00161", "local", "nope", "https://[broken",
+         "other_idea", "repo"],
     )
 
-    assert result == {"linked": ["b", "c"], "already": ["a"], "missing": ["nope", "other_idea"]}
-    assert knowledge.get("idea1").metadata["papers_linked"] == ["a", "b", "c"]
+    assert result == {
+        "linked": ["b", "c", "local"],
+        "already": ["a"],
+        "missing": ["nope", "https://[broken", "other_idea", "repo"],
+    }
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["a", "b", "c", "local"]
     assert "idea:idea1" in knowledge.get("c").tags
     assert pipe.link_papers_to_idea("missing_idea", ["a"]) == {"error": "Idea missing_idea not found"}

@@ -2101,18 +2101,21 @@ class ResearchPipeline:
         """Entry id of a stored paper ``url`` resolves to, without any network.
 
         Covers the raw URL plus the DOI and source-canonical aliases
-        ingest_paper indexes (e.g. an arXiv PDF or versioned link for a paper
-        stored under its abs URL).
+        ingest_paper indexes (e.g. an arXiv PDF link for a paper stored under
+        its abs URL). A malformed URL resolves to nothing.
         """
         eid = self._url_index.get(url)
         if eid:
             return eid
-        doi = extract_doi(url)
-        if doi:
-            return self._url_index.get(f"https://doi.org/{doi}")
-        source = match_source(
-            url, disabled_adapters(_fetcher_cfg(getattr(self, "config", None)).get("adapters"))
-        )
+        try:
+            doi = extract_doi(url)
+            if doi:
+                return self._url_index.get(f"https://doi.org/{doi}")
+            source = match_source(
+                url, disabled_adapters(_fetcher_cfg(getattr(self, "config", None)).get("adapters"))
+            )
+        except ValueError:  # urlparse rejects e.g. "https://[broken"
+            return None
         return self._url_index.get(source.canonical_url) if source else None
 
     def link_papers_to_idea(self, idea_id: str, refs: List[str]) -> Dict[str, Any]:
@@ -2133,12 +2136,9 @@ class ResearchPipeline:
         for ref in refs:
             pid = ref if self.knowledge.get(ref) else self._stored_entry_for(ref)
             paper = self.knowledge.get(pid) if pid else None
-            # Only stored papers: not ideas, briefs, or derived summaries.
-            if (
-                not paper
-                or paper.tier != Tier.IMPORTED
-                or "claims" in (paper.metadata or {})
-            ):
+            # Only stored papers (incl. ingest_file's file:// ones): not ideas,
+            # repos, briefs, or derived summaries.
+            if not paper or paper.tier != Tier.IMPORTED or not is_paper_entry(paper):
                 missing.append(ref)
             elif pid not in resolved:
                 resolved.append(pid)
