@@ -723,7 +723,8 @@ Most tools accept detail="compact|brief|full":
     async def find_papers(query: str, max_results: int = 20, engines: str = "") -> str:
         """Search for research papers across multiple sources.
 
-        Searches arxiv and Semantic Scholar in parallel, deduplicates results.
+        Searches arxiv and Semantic Scholar in parallel, deduplicates, and
+        returns the max_results most relevant to the query.
         Pass comma-separated engine names to filter: "arxiv", "semantic_scholar"
         Use fetch_paper(url) to ingest any interesting results.
         """
@@ -731,7 +732,12 @@ Most tools accept detail="compact|brief|full":
 
         engine_list = [e.strip() for e in engines.split(",") if e.strip()] or None
         try:
-            results = await search_papers(query, engines=engine_list, max_results=max_results)
+            results = await search_papers(
+                query,
+                engines=engine_list,
+                max_results=max_results,
+                embed=pipeline.relevance.embed,
+            )
         except Exception as e:
             return f"Search failed: {e}"
 

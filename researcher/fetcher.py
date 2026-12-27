@@ -869,8 +869,13 @@ async def search_arxiv(
     import urllib.parse
     import xml.etree.ElementTree as ET
 
+    from researcher.search_query import arxiv_search_query
+
+    search_query = arxiv_search_query(query)
+    if not search_query:
+        return []
     params = {
-        "search_query": f"all:{query}",
+        "search_query": search_query,
         "start": 0,
         "max_results": max_results,
         "sortBy": sort_by,

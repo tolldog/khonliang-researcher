@@ -2094,7 +2094,10 @@ class ResearchPipeline:
         # which would search every query for zero papers and find nothing
         # (bug_researcher_b5597e90).
         per_query = max(1, max_papers // max(len(queries), 1))
-        search_tasks = [search_papers(q, max_results=per_query) for q in queries]
+        search_tasks = [
+            search_papers(q, max_results=per_query, embed=self.relevance.embed)
+            for q in queries
+        ]
         search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
 
         for i, results in enumerate(search_results):
@@ -3276,7 +3279,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
                     continue
                 try:
                     results = await search_papers(
-                        query_str, max_results=max_results,
+                        query_str, max_results=max_results, embed=self.relevance.embed,
                     )
                     all_results.append({
                         "project": proj,
@@ -3683,7 +3686,9 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             for stripped in [str(s).strip()]
             if stripped
         ] or None
-        results = await search_papers(query, engines=engines, max_results=max_results)
+        results = await search_papers(
+            query, engines=engines, max_results=max_results, embed=self.relevance.embed
+        )
         papers = [
             {
                 "title": item.title,

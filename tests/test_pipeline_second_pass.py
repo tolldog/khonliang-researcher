@@ -51,6 +51,7 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = _Knowledge()
     pipe.digest = SimpleNamespace(record=lambda **k: None)
+    pipe.relevance = SimpleNamespace(embed=None)
     pipe._url_index = {}
 
     stats = await pipe.research_idea("idea_x", max_papers=10)
