@@ -16,6 +16,7 @@ Adding a new engine:
 """
 
 import asyncio
+import dataclasses
 import itertools
 import logging
 import re
@@ -196,8 +197,10 @@ ENGINES: Dict[str, BaseEngine] = {
 
 def _candidate_pool(max_results: int) -> int:
     """Per-engine fetch size: over-fetch so reranking has on-topic
-    candidates to promote past each engine's own ordering."""
-    return min(max(3 * max_results, 25), 60)
+    candidates to promote past each engine's own ordering. Over-fetching
+    stops at 60 (arXiv slows sharply on large quorum pages), never below
+    ``max_results``."""
+    return min(max(3 * max_results, 25), max(60, max_results))
 
 
 def _dedup_key(result: EngineResult) -> str:
@@ -247,6 +250,8 @@ async def search_papers(
         embed: Optional batch embedder (``RelevanceScorer.embed``)
         **kwargs: Passed to each engine
     """
+    if max_results <= 0:
+        return []
     engine_names = engines or list(ENGINES.keys())
     active_engines = [ENGINES[n] for n in engine_names if n in ENGINES]
 
@@ -270,28 +275,36 @@ async def search_papers(
         result_sets.append(result_set)
 
     # Interleave engines rank by rank so ties keep each engine's own order
-    # instead of favouring whichever engine was listed first.
-    seen = set()
+    # instead of favouring whichever engine was listed first. Of duplicate
+    # copies, keep the one with the longer abstract (Semantic Scholar often
+    # has none) at the first copy's rank.
+    position: Dict[str, int] = {}
     merged: List[EngineResult] = []
     for rank_group in itertools.zip_longest(*result_sets):
         for r in rank_group:
             if r is None:
                 continue
             key = _dedup_key(r)
-            if key not in seen:
-                seen.add(key)
+            if key not in position:
+                position[key] = len(merged)
                 merged.append(r)
+            elif len(r.content) > len(merged[position[key]].content):
+                merged[position[key]] = r
     if not merged:
         return []
 
     patterns = term_patterns(query_terms(query))
     lexical = [lexical_relevance(patterns, r.title, r.content) for r in merged]
     semantic = await _semantic_scores(embed, query, merged) if embed else None
-    for i, r in enumerate(merged):
-        if semantic is None:
-            r.score = lexical[i]
-        else:
-            r.score = _SEMANTIC_WEIGHT * semantic[i] + _LEXICAL_WEIGHT * lexical[i]
-
-    merged.sort(key=lambda r: -r.score)  # stable: ties keep interleaved order
-    return merged[:max_results]
+    # Scored copies: engines may hand out cached objects (RSSEngine does),
+    # which one query's score must not overwrite for another caller.
+    ranked = [
+        dataclasses.replace(
+            r,
+            score=lexical[i] if semantic is None
+            else _SEMANTIC_WEIGHT * semantic[i] + _LEXICAL_WEIGHT * lexical[i],
+        )
+        for i, r in enumerate(merged)
+    ]
+    ranked.sort(key=lambda r: -r.score)  # stable: ties keep interleaved order
+    return ranked[:max_results]

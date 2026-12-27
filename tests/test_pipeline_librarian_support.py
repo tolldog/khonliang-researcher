@@ -101,7 +101,9 @@ async def test_consume_research_request_searches_and_records(monkeypatch, tmp_pa
     pipeline = create_pipeline(_make_config(tmp_path))
 
     async def fake_search(query: str, engines=None, max_results: int = 8, **kwargs):
-        assert "code review" in query
+        # Topic only: audience/branch as terms would satisfy arXiv's term
+        # quorum without the topic.
+        assert query == "code review"
         return [
             SimpleNamespace(
                 title="Paper A",

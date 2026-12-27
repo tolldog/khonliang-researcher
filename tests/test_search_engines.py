@@ -30,8 +30,16 @@ def test_multi_concept_query_requires_a_quorum_of_terms():
     assert 'all:"to"' not in q
 
 
-def test_short_query_requires_every_term():
+def test_two_term_query_requires_both():
     assert arxiv_search_query("the calibration of NLI") == 'all:"calibration" AND all:"NLI"'
+
+
+def test_three_term_query_tolerates_one_missing_term():
+    # Strict AND of rare terms can return nothing; any two of three must match.
+    assert arxiv_search_query("LLM cascade routing") == (
+        '(all:"LLM" AND all:"cascade") OR (all:"LLM" AND all:"routing") '
+        'OR (all:"cascade" AND all:"routing")'
+    )
 
 
 def test_query_syntax_in_input_is_neutralized():
@@ -180,18 +188,44 @@ async def test_on_topic_paper_outranks_engine_order_and_results_are_trimmed(monk
 
 
 @pytest.mark.asyncio
-async def test_arxiv_versions_dedupe_across_engines(monkeypatch):
+async def test_arxiv_versions_dedupe_keeping_the_copy_with_an_abstract(monkeypatch):
+    # Semantic Scholar ranks it first but has no abstract; the arXiv copy
+    # (versioned URL) carries the abstract that matches the query.
     s2_copy = _r(ON_TOPIC.title, "https://arxiv.org/abs/2305.05176",
-                 ON_TOPIC.content, source="semantic_scholar")
+                 "", source="semantic_scholar")
     names = _engines(
         monkeypatch,
-        _StaticEngine("fake_arxiv", [ON_TOPIC]),
         _StaticEngine("fake_s2", [s2_copy]),
+        _StaticEngine("fake_arxiv", [OFF_TOPIC[0], ON_TOPIC]),
     )
 
-    results = await se.search_papers(QUERY, engines=names, max_results=5)
+    results = await se.search_papers(QUERY, engines=names, max_results=1)
 
     assert len(results) == 1
+    assert results[0].content == ON_TOPIC.content
+
+
+@pytest.mark.asyncio
+async def test_scoring_does_not_mutate_engine_results(monkeypatch):
+    cached = _r("cascade routing", "https://example.com/c")
+    names = _engines(monkeypatch, _StaticEngine("fake_rss", [cached]))
+
+    first = await se.search_papers("cascade routing", engines=names)
+    await se.search_papers("unrelated words entirely", engines=names)
+
+    assert first[0].score == 1.0
+    assert cached.score == 0.0
+
+
+@pytest.mark.asyncio
+async def test_max_results_above_pool_cap_is_still_honoured(monkeypatch):
+    engine = _StaticEngine("fake", [])
+    names = _engines(monkeypatch, engine)
+
+    await se.search_papers("x", engines=names, max_results=80)
+    assert await se.search_papers("x", engines=names, max_results=0) == []
+
+    assert engine.requested == [80]
 
 
 @pytest.mark.asyncio

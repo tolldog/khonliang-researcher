@@ -4,8 +4,8 @@ arXiv's API ORs bare terms: ``all:LLM cascade routing`` matched 1.7M papers
 and ranked astronomy data models above LLM cascades
 (bug_khonliang-researcher_afd3e2bc). A strict AND of every term over-corrects
 (zero hits for the same query), so ``arxiv_search_query`` asks for a quorum:
-papers containing at least ``_QUORUM`` of the query's content terms, which
-Lucene's coordination scoring ranks by how many clauses each paper satisfies.
+papers containing most of the query's content terms, which arXiv's scoring
+ranks by how many clauses each paper satisfies.
 
 ``lexical_relevance`` scores a result by query-term coverage so merged
 results from several engines can be reranked against the query.
@@ -57,18 +57,20 @@ def query_terms(query: str) -> list[str]:
 def arxiv_search_query(query: str) -> str:
     """arXiv ``search_query`` requiring most of the query's content terms.
 
-    Up to ``_QUORUM`` terms: all must match. More: any ``_QUORUM`` of the
-    first ``_MAX_TERMS`` must match. Terms are quoted, which neutralizes
-    arXiv query syntax in user input (``AND``, ``:``, parentheses).
+    One or two terms: all must match. Three or more: any ``n - 1`` of the
+    first ``_MAX_TERMS``, at most ``_QUORUM``, must match; arXiv ranks papers
+    matching more clauses first. Terms are quoted, which neutralizes arXiv
+    query syntax in user input (``AND``, ``ti:``, parentheses).
     Returns "" when the query has no searchable terms.
     """
     terms = query_terms(query)[:_MAX_TERMS]
     clauses = [f'all:"{t}"' for t in terms]
-    if len(clauses) <= _QUORUM:
+    if len(clauses) <= 2:
         return " AND ".join(clauses)
+    quorum = min(_QUORUM, len(clauses) - 1)
     return " OR ".join(
         "(" + " AND ".join(combo) + ")"
-        for combo in itertools.combinations(clauses, _QUORUM)
+        for combo in itertools.combinations(clauses, quorum)
     )
 
 

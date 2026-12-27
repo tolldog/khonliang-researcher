@@ -3669,12 +3669,9 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
         auto_distill: bool = False,
     ) -> dict[str, Any]:
         """Translate a structured research request into searches/fetches."""
-        query_parts = [topic.strip()]
-        if audience.strip():
-            query_parts.append(f"audience {audience.strip()}")
-        if branch.strip():
-            query_parts.append(f"branch {branch.strip()}")
-        query = " ".join(part for part in query_parts if part).strip()
+        # Search the topic alone: audience/branch are routing metadata, and
+        # as query terms they satisfy arXiv's term quorum without the topic.
+        query = topic.strip()
         # Thread suggested_sources through to search_papers so callers who supply
         # engine hints (e.g. ["arxiv", "semantic_scholar"]) actually constrain
         # the search. Unknown engine names are silently dropped by search_papers.
