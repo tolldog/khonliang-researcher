@@ -1,0 +1,6 @@
+# CI and the sandbox venv_setup both install this file.
+.[catalog]
+setuptools>=68
+wheel
+khonliang-bus-lib @ git+https://github.com/tolldog/khonliang-bus-lib.git@main
+khonliang-librarian-lib @ git+https://github.com/tolldog/khonliang-librarian-lib.git@main
