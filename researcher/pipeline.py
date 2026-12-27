@@ -300,6 +300,10 @@ def _adapter_disabled(config, name: str) -> bool:
 _LANDING_PAGE_MAX_WORDS = 3000
 
 
+# Ranked candidates research_idea and consume_research_request walk past their
+# paper count, to replace hits whose fetch fails.
+_FETCH_SPARES = 5
+
 _IDEA_TITLE_MAX_CHARS = 120
 
 # Cap on the body text fed to the triple extractor for ideas/blogs. The
@@ -2187,19 +2191,21 @@ class ResearchPipeline:
             "fetch_failures": 0,
             "distill_failures": [],
         }
-        seen_urls: list = []  # ordered: search rank decides who gets the fetch budget
+        seen_urls: set = set()
         hit_ids: list = []
 
-        # Search all queries in parallel. Floor the per-query budget at 1:
-        # integer division yields 0 when the queries outnumber max_papers,
-        # which would search every query for zero papers and find nothing
-        # (bug_researcher_b5597e90). search_papers returns max_results in
-        # total across engines, so ask for twice the share: the spares
-        # backfill hits whose fetch fails instead of leaving the idea short
-        # (or empty when every query's only hit fails).
+        # Search all queries in parallel. Each query gets a share of
+        # max_papers, floored at 1: integer division yields 0 when the
+        # queries outnumber max_papers, which would search every query for
+        # zero papers and find nothing (bug_researcher_b5597e90).
+        # search_papers returns max_results in total across engines, so ask
+        # for _FETCH_SPARES ranked candidates beyond the share: they replace
+        # hits whose fetch fails instead of leaving the idea short or empty.
         per_query = max(1, max_papers // max(len(queries), 1))
         search_tasks = [
-            search_papers(q, max_results=2 * per_query, embed=self.relevance.embed)
+            search_papers(
+                q, max_results=per_query + _FETCH_SPARES, embed=self.relevance.embed
+            )
             for q in queries
         ]
         search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
@@ -2211,41 +2217,51 @@ class ResearchPipeline:
                 logger.warning("Search failed for query %d: %s", i, results)
                 continue
             ranked.append(results)
-        # Interleave queries by rank so every query's top hit is fetched
-        # before any query's spares spend the fetch budget.
-        for rank in range(max((len(r) for r in ranked), default=0)):
-            for results in ranked:
-                if rank >= len(results) or results[rank].url in seen_urls:
-                    continue
-                seen_urls.append(results[rank].url)
-                stats["papers_found"] += 1
 
-        # Link hits already in the store without a fetch; fetch the rest. The
-        # max_papers budget caps fetches only. ingest_paper can still resolve a
-        # fetched page to a stored paper (title/page-DOI match), so a hit it
-        # maps to an id that existed before counts as existing, not new.
+        # Walk each query's ranked candidates until it has per_query papers.
+        # Queries take turns, one paper each, so every query's top paper is
+        # in before any query's later ones spend the fetch budget. Hits
+        # already in the store are linked without a fetch; the max_papers
+        # budget caps fetches only. ingest_paper can still resolve a fetched
+        # page to a stored paper (title/page-DOI match), so a hit it maps to
+        # an id that existed before counts as existing, not new.
         known_ids = set(self._url_index.values())
-        for url in seen_urls:
-            eid = self._stored_entry_for(url)
-            if eid is None:
-                if stats["papers_new"] >= max_papers:
-                    continue
-                try:
-                    eid = await self.ingest_paper(url)
-                except Exception as e:
-                    logger.warning("Failed to fetch %s: %s", url, e)
-                    stats["fetch_failures"] += 1
-                    continue
-                if not eid:
-                    stats["fetch_failures"] += 1
-                    continue
-            if eid in hit_ids:
-                continue
-            hit_ids.append(eid)
-            if eid in known_ids:
-                stats["papers_existing"] += 1
-            else:
-                stats["papers_new"] += 1
+        cursors = [0] * len(ranked)
+        quotas = [per_query] * len(ranked)
+        progressed = True
+        while progressed:
+            progressed = False
+            for q, results in enumerate(ranked):
+                while quotas[q] and cursors[q] < len(results):
+                    url = results[cursors[q]].url
+                    cursors[q] += 1
+                    progressed = True
+                    if url in seen_urls:
+                        continue
+                    seen_urls.add(url)
+                    stats["papers_found"] += 1
+                    eid = self._stored_entry_for(url)
+                    if eid is None:
+                        if stats["papers_new"] >= max_papers:
+                            continue
+                        try:
+                            eid = await self.ingest_paper(url)
+                        except Exception as e:
+                            logger.warning("Failed to fetch %s: %s", url, e)
+                            stats["fetch_failures"] += 1
+                            continue
+                        if not eid:
+                            stats["fetch_failures"] += 1
+                            continue
+                    if eid in hit_ids:
+                        continue
+                    hit_ids.append(eid)
+                    quotas[q] -= 1
+                    if eid in known_ids:
+                        stats["papers_existing"] += 1
+                    else:
+                        stats["papers_new"] += 1
+                    break
 
         linked = self._link_to_idea(idea_id, hit_ids)
         stats["papers_linked"] = len(linked)
@@ -3824,10 +3840,16 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             for stripped in [str(s).strip()]
             if stripped
         ] or None
+        # With auto_fetch, search past max_results: the spare ranked hits
+        # replace papers whose fetch fails, so one failure does not leave the
+        # request short (or failed) while another engine had a usable hit.
         results = await search_papers(
-            query, engines=engines, max_results=max_results, embed=self.relevance.embed
+            query,
+            engines=engines,
+            max_results=max_results + _FETCH_SPARES if auto_fetch else max_results,
+            embed=self.relevance.embed,
         )
-        papers = [
+        candidates = [
             {
                 "title": item.title,
                 "url": item.url,
@@ -3835,6 +3857,8 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             }
             for item in results
         ]
+        # ``papers`` lists the hits returned (search only) or attempted (fetch).
+        papers = candidates if not auto_fetch else []
 
         ingested: list[str] = []
         failed: list[dict[str, str]] = []
@@ -3844,7 +3868,10 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             # in a 20-paper batch must not abort the whole request. Collect
             # failures into ``failed`` and keep going so callers see both the
             # successes and the per-paper errors.
-            for paper in papers:
+            for paper in candidates:
+                if len(ingested) >= max_results:
+                    break
+                papers.append(paper)
                 url = paper["url"]
                 try:
                     entry_id = await self.ingest_paper(url)

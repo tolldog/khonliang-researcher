@@ -247,38 +247,57 @@ def test_link_papers_to_idea_by_id_and_url():
     assert pipe.link_papers_to_idea("missing_idea", ["a"]) == {"error": "Idea missing_idea not found"}
 
 
-@pytest.mark.asyncio
-async def test_research_idea_backfills_failed_fetch_from_spare_hits(monkeypatch):
-    """search_papers returns max_results in total, not per engine. research_idea
-    asks each query for spares and fetches top hits across queries first, so a
-    failed fetch of a query's top hit does not leave the idea without papers."""
+def _ranked_search(monkeypatch, pool: int = 10):
+    """search_papers stand-in honouring max_results (a total, not per engine)."""
     import researcher.search_engines as se
 
-    knowledge = _Knowledge(_idea(search_queries=["qa", "qb"]))
-    pipe = _pipe(knowledge, {})
-    requested: list[int] = []
-
     async def fake_search_papers(query, max_results=10, **kwargs):
-        requested.append(max_results)
-        hits = [f"https://{query}{i}" for i in range(5)]
+        hits = [f"https://{query}{i}" for i in range(pool)]
         return [SimpleNamespace(url=u) for u in hits[:max_results]]
 
     monkeypatch.setattr(se, "search_papers", fake_search_papers)
+
+
+def _fetcher(knowledge, failing):
     fetched: list[str] = []
 
     async def ingest_paper(url):
         fetched.append(url)
-        if url == "https://qa0":
-            return None  # paywalled / unreachable top hit
+        if url in failing:
+            return None  # paywalled / unreachable
         eid = url.removeprefix("https://")
         knowledge.add(_paper(eid))
         return eid
 
-    pipe.ingest_paper = ingest_paper
+    return ingest_paper, fetched
+
+
+@pytest.mark.asyncio
+async def test_research_idea_walks_past_failed_fetches(monkeypatch):
+    """search_papers returns max_results in total, not per engine: when every
+    hit in the query's share fails to fetch, research_idea keeps walking the
+    ranked candidates instead of ending the idea with zero papers."""
+    knowledge = _Knowledge(_idea())
+    pipe = _pipe(knowledge, {})
+    _ranked_search(monkeypatch)
+    pipe.ingest_paper, fetched = _fetcher(knowledge, {"https://q0", "https://q1", "https://q2"})
+
+    stats = await pipe.research_idea("idea1", max_papers=1, auto_distill=False)
+
+    assert fetched == ["https://q0", "https://q1", "https://q2", "https://q3"]
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["q3"]
+    assert (stats["papers_new"], stats["fetch_failures"]) == (1, 3)
+
+
+@pytest.mark.asyncio
+async def test_research_idea_gives_each_query_its_share_before_spares(monkeypatch):
+    knowledge = _Knowledge(_idea(search_queries=["qa", "qb"]))
+    pipe = _pipe(knowledge, {})
+    _ranked_search(monkeypatch)
+    pipe.ingest_paper, fetched = _fetcher(knowledge, {"https://qa0"})
 
     stats = await pipe.research_idea("idea1", max_papers=2, auto_distill=False)
 
-    assert requested == [2, 2]
-    assert fetched == ["https://qa0", "https://qb0", "https://qa1"]
-    assert knowledge.get("idea1").metadata["papers_linked"] == ["qb0", "qa1"]
+    assert fetched == ["https://qa0", "https://qa1", "https://qb0"]
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["qa1", "qb0"]
     assert (stats["papers_new"], stats["fetch_failures"]) == (2, 1)

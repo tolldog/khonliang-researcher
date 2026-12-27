@@ -206,6 +206,21 @@ async def test_arxiv_versions_dedupe_keeping_the_copy_with_an_abstract(monkeypat
 
 
 @pytest.mark.asyncio
+async def test_non_arxiv_url_mentioning_arxiv_id_is_not_merged(monkeypatch):
+    journal = _r("Journal cascade routing", "https://journal.example/articles/2305.05176?from=arxiv.org",
+                 "cascade routing", source="semantic_scholar")
+    names = _engines(
+        monkeypatch,
+        _StaticEngine("fake_s2", [journal]),
+        _StaticEngine("fake_arxiv", [ON_TOPIC]),
+    )
+
+    results = await se.search_papers(QUERY, engines=names, max_results=5)
+
+    assert {r.url for r in results} == {journal.url, ON_TOPIC.url}
+
+
+@pytest.mark.asyncio
 async def test_scoring_does_not_mutate_engine_results(monkeypatch):
     cached = _r("cascade routing", "https://example.com/c")
     names = _engines(monkeypatch, _StaticEngine("fake_rss", [cached]))

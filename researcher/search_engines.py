@@ -204,9 +204,16 @@ def _candidate_pool(max_results: int) -> int:
 
 
 def _dedup_key(result: EngineResult) -> str:
-    match = _ARXIV_ID_RE.search(result.url)
-    if match and "arxiv.org" in result.url:
-        return f"arxiv:{match.group(1)}"
+    """arXiv versions and abs/pdf links of one paper share a key."""
+    try:
+        parsed = urllib.parse.urlparse(result.url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:  # e.g. "https://[broken"
+        host = ""
+    if host == "arxiv.org" or host.endswith(".arxiv.org"):
+        match = _ARXIV_ID_RE.search(parsed.path)
+        if match:
+            return f"arxiv:{match.group(1)}"
     return result.url.rstrip("/")
 
 

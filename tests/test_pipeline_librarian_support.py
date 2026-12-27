@@ -505,3 +505,39 @@ def test_get_ingest_snapshot_excludes_non_url_entries(tmp_path):
     rows = pipeline.get_ingest_snapshot()
     assert [row["entry_id"] for row in rows] == ["paper-ok"]
     assert rows[0]["url"] == "https://example.com/a"
+
+
+@pytest.mark.asyncio
+async def test_consume_research_request_backfills_failed_fetch(monkeypatch, tmp_path):
+    """search_papers returns max_results in total, not per engine: with
+    auto_fetch the request searches spare hits and fetches past a failure
+    until max_results papers land, instead of failing on the only hit."""
+    pipeline = create_pipeline(_make_config(tmp_path))
+    requested: list[int] = []
+
+    async def fake_search(query, engines=None, max_results=8, **kwargs):
+        requested.append(max_results)
+        return [
+            SimpleNamespace(title=f"Paper {i}", url=f"https://example.com/p{i}", source="arxiv")
+            for i in range(max_results)
+        ]
+
+    monkeypatch.setattr("researcher.pipeline.search_papers", fake_search)
+
+    async def fake_ingest(url: str):
+        if url == "https://example.com/p0":
+            return None
+        return f"entry-{url.rsplit('/', 1)[-1]}"
+
+    monkeypatch.setattr(pipeline, "ingest_paper", fake_ingest)
+
+    result = await pipeline.consume_research_request(
+        topic="backfill", max_results=1, auto_fetch=True
+    )
+
+    assert requested[0] > 1
+    assert result["ingested"] == ["entry-p1"]
+    assert [p["url"] for p in result["papers"]] == [
+        "https://example.com/p0", "https://example.com/p1",
+    ]
+    assert result["status"] == "partial"
