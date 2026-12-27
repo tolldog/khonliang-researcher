@@ -40,6 +40,7 @@ dependencies = [
 # other khonliang-* dependency in this file already uses).
 [project.optional-dependencies]
 catalog = ["khonliang-librarian-lib>=0.1.0"]
+test = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [project.scripts]
 khonliang-researcher = "researcher.cli:main"
