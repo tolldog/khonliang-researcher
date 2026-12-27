@@ -2080,7 +2080,9 @@ class ResearchPipeline:
         research_idea run must not drop the first run's papers), duplicates are
         dropped, and a paper already tagged is not re-tagged. Re-reads the idea
         and writes it back with no await in between, so links added by a
-        concurrent research_idea / link_paper_to_idea are merged, not lost.
+        concurrent research_idea / link_paper_to_idea in this process are
+        merged, not lost. Separate processes sharing the DB can still race;
+        closing that needs an atomic KnowledgeStore metadata update.
         Returns the idea's full link list.
         """
         idea = self.knowledge.get(idea_id)
