@@ -58,8 +58,8 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
 
     assert "error" not in stats
     # naive 10 // 11 == 0 per query; every query must still be searched for
-    # papers (the target is at least one per query).
-    assert captured == [11] * 11
+    # papers.
+    assert captured == [10] * 11
 
 
 def test_strike_removes_all_url_index_aliases(tmp_path):

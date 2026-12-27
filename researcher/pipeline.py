@@ -2190,15 +2190,14 @@ class ResearchPipeline:
         seen_urls: set = set()
         hit_ids: list = []
 
-        # Link max_papers papers, and at least one per query: with more
-        # queries than max_papers a per-query share of max_papers // queries
-        # is 0, which would find nothing (bug_researcher_b5597e90). Search
-        # all queries in parallel for their whole ranked candidate pool, so
-        # hits whose fetch fails are replaced by the next-ranked ones instead
-        # of leaving the idea short or empty.
-        target = max(max_papers, len(queries))
+        # Search all queries in parallel for their whole ranked candidate
+        # pool, so hits whose fetch fails are replaced by the next-ranked
+        # ones instead of leaving the idea short or empty. Floor the pool
+        # size at 1: max_papers can be 0 (link stored hits only).
         search_tasks = [
-            search_papers(q, max_results=target, embed=self.relevance.embed, trim=False)
+            search_papers(
+                q, max_results=max(1, max_papers), embed=self.relevance.embed, trim=False
+            )
             for q in queries
         ]
         search_results = await asyncio.gather(*search_tasks, return_exceptions=True)
@@ -2211,34 +2210,37 @@ class ResearchPipeline:
                 continue
             ranked.append(results)
 
-        # Walk the ranked candidates until target papers are in or every
-        # pool is exhausted. Queries take turns, one paper each, so every
-        # query's top paper is in before any query's later ones; a query
-        # that runs dry leaves its turns to the rest. Hits already in the
-        # store are linked without a fetch; the max_papers budget caps
-        # fetches only. ingest_paper can still resolve a fetched page to a
-        # stored paper (title/page-DOI match), so a hit it maps to an id that
-        # existed before counts as existing, not new.
+        # Walk the ranked candidates down to max_papers new papers. Queries
+        # take turns, one new paper each, so every query's top paper is in
+        # before any query's later ones; a query that runs dry leaves its
+        # turns to the rest, and a failed fetch is replaced by the query's
+        # next hit. Hits already in the store are linked on the way without
+        # a fetch or a charge to the budget. A query stops at its first hit
+        # that would need a fetch once the budget is spent, so it links only
+        # the stored hits ranked above that point. ingest_paper can still
+        # resolve a fetched page to a stored paper (title/page-DOI match), so
+        # a hit it maps to an id that existed before counts as existing.
         known_ids = set(self._url_index.values())
         cursors = [0] * len(ranked)
-        progressed = True
-        while progressed and len(hit_ids) < target:
-            progressed = False
+        done = [False] * len(ranked)
+        while not all(done):
             for q, results in enumerate(ranked):
-                if len(hit_ids) >= target:
-                    break
-                while cursors[q] < len(results):
+                while not done[q]:
+                    if cursors[q] >= len(results):
+                        done[q] = True
+                        break
                     url = results[cursors[q]].url
-                    cursors[q] += 1
-                    progressed = True
                     if url in seen_urls:
+                        cursors[q] += 1
                         continue
+                    eid = self._stored_entry_for(url)
+                    if eid is None and stats["papers_new"] >= max_papers:
+                        done[q] = True
+                        break
+                    cursors[q] += 1
                     seen_urls.add(url)
                     stats["papers_found"] += 1
-                    eid = self._stored_entry_for(url)
                     if eid is None:
-                        if stats["papers_new"] >= max_papers:
-                            continue
                         try:
                             eid = await self.ingest_paper(url)
                         except Exception as e:
@@ -2255,7 +2257,7 @@ class ResearchPipeline:
                         stats["papers_existing"] += 1
                     else:
                         stats["papers_new"] += 1
-                    break
+                        break  # this query's turn is over
 
         linked = self._link_to_idea(idea_id, hit_ids)
         stats["papers_linked"] = len(linked)
@@ -3880,6 +3882,8 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
                             }
                         )
                         continue
+                    if entry_id in ingested:
+                        continue  # another URL alias of a paper already counted
                     ingested.append(entry_id)
                     if auto_distill:
                         try:

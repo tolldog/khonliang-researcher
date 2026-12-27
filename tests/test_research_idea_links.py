@@ -292,6 +292,21 @@ async def test_research_idea_walks_past_failed_fetches(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_research_idea_stored_hits_do_not_spend_the_fetch_budget(monkeypatch):
+    """A rerun whose top hit is already linked still fetches the next paper."""
+    knowledge = _Knowledge(_idea(papers_linked=["q0"]), _paper("q0", EntryStatus.DISTILLED))
+    pipe = _pipe(knowledge, {"https://q0": "q0"})
+    _ranked_search(monkeypatch)
+    pipe.ingest_paper, fetched = _fetcher(knowledge, set())
+
+    stats = await pipe.research_idea("idea1", max_papers=1, auto_distill=False)
+
+    assert fetched == ["https://q1"]  # stops at the next fetch once the budget is spent
+    assert knowledge.get("idea1").metadata["papers_linked"] == ["q0", "q1"]
+    assert (stats["papers_new"], stats["papers_existing"]) == (1, 1)
+
+
+@pytest.mark.asyncio
 async def test_research_idea_gives_a_dry_query_s_slots_to_the_others(monkeypatch):
     knowledge = _Knowledge(_idea(search_queries=["qa", "qb"]))
     pipe = _pipe(knowledge, {})

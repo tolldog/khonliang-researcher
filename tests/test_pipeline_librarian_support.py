@@ -545,6 +545,19 @@ async def test_consume_research_request_backfills_failed_fetch(monkeypatch, tmp_
     ]
     assert result["status"] == "partial"
 
+    # URL aliases of one paper count once toward max_results.
+    failing.clear()
+    alias_ids = {"https://example.com/p0": "old", "https://example.com/p1": "old"}
+
+    async def alias_ingest(url: str):
+        return alias_ids.get(url, f"entry-{url.rsplit('/', 1)[-1]}")
+
+    monkeypatch.setattr(pipeline, "ingest_paper", alias_ingest)
+    result = await pipeline.consume_research_request(
+        topic="backfill", max_results=2, auto_fetch=True
+    )
+    assert result["ingested"] == ["old", "entry-p2"]
+
     # Search-only requests stay capped at max_results.
     result = await pipeline.consume_research_request(topic="backfill", max_results=2)
     assert [p["url"] for p in result["papers"]] == [
