@@ -79,6 +79,19 @@ def fetch(ctx, url):
     _run(_fetch())
 
 
+@cli.command("backfill-passages")
+@click.option("--force", is_flag=True, help="Re-sync papers that already have passages")
+@click.option("--limit", type=int, default=None, help="Max papers to process")
+@click.pass_context
+def backfill_passages(ctx, force, limit):
+    """Split stored papers into addressable passages."""
+    stats = _get_pipeline(ctx).backfill_passages(force=force, limit=limit)
+    click.echo(
+        f"papers {stats['papers']} | skipped {stats['skipped']} | passages {stats['passages']} "
+        f"| new {stats['minted']} | orphaned {stats['orphaned']}"
+    )
+
+
 @cli.command("fetch-list")
 @click.argument("url")
 @click.option("--auto-fetch", is_flag=True, help="Auto-fetch all discovered papers")

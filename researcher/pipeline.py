@@ -23,6 +23,7 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 import yaml
 
+from khonliang.knowledge.passages import PassageStore
 from khonliang.knowledge.store import KnowledgeStore, KnowledgeEntry, Tier, EntryStatus
 from khonliang.knowledge.triples import TripleStore
 from khonliang.digest.store import DigestStore
@@ -541,6 +542,11 @@ class ResearchPipeline:
         # every `_catalog_upsert_*` call site below).
         self.catalog = build_self_catalog(self.config)
 
+        # Addressable passages of stored papers, in the knowledge db
+        # (fr_khonliang-researcher_349a59d3). Written at ingest, re-anchored
+        # on re-ingest, removed on strike.
+        self.passages = PassageStore(self.knowledge.db_path)
+
         # Research pool for threaded fetching. Thread the readability-fallback
         # config through so worker-mode URL ingestion matches ingest_paper.
         self.research_pool = ResearchPool()
@@ -919,6 +925,7 @@ class ResearchPipeline:
             },
         )
         self.knowledge.add(entry)
+        self.sync_passages(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
@@ -1037,6 +1044,7 @@ class ResearchPipeline:
             },
         )
         self.knowledge.add(entry)
+        self.sync_passages(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
@@ -1681,6 +1689,50 @@ class ResearchPipeline:
         except Exception:
             logger.warning("self_catalog upsert failed for idea %s", entry.id, exc_info=True)
 
+    def sync_passages(self, entry: KnowledgeEntry) -> None:
+        """Split a stored paper into passages and sync them (best-effort).
+
+        Same ``getattr`` convention as ``_catalog_upsert_paper`` for
+        ``__new__``-built test pipelines. A failure leaves the paper stored
+        without (or with stale) passages; ``backfill_passages`` repairs it.
+        """
+        passages = getattr(self, "passages", None)
+        if passages is None:
+            return
+        from researcher.passages import split_passages
+
+        try:
+            passages.sync_passages(entry.id, split_passages(entry.content or ""))
+        except sqlite3.Error:
+            logger.warning("passage sync failed for %s", entry.id, exc_info=True)
+
+    def backfill_passages(self, *, force: bool = False, limit: Optional[int] = None) -> Dict[str, Any]:
+        """Split stored papers that have no passages yet (all papers with ``force``).
+
+        Re-syncing an already-split paper is safe: ``sync_passages`` keeps
+        every unchanged passage's id. Bodies are read one paper at a time.
+        """
+        from researcher.passages import split_passages
+
+        stats = {"papers": 0, "skipped": 0, "passages": 0, "minted": 0, "orphaned": 0}
+        for meta in self.knowledge.get_by_tier(Tier.IMPORTED, content=False):
+            if limit is not None and stats["papers"] >= limit:
+                break
+            if not is_paper_entry(meta):
+                continue
+            if not force and self.passages.get_passages(meta.id, 0, 1):
+                stats["skipped"] += 1
+                continue
+            entry = self.knowledge.get(meta.id)
+            if entry is None:
+                continue
+            result = self.passages.sync_passages(entry.id, split_passages(entry.content or ""))
+            stats["papers"] += 1
+            stats["passages"] += len(result.passage_ids)
+            stats["minted"] += result.minted
+            stats["orphaned"] += len(result.orphaned)
+        return stats
+
     def _catalog_delete(self, entry_id: str) -> None:
         """Remove ALL of an entry's index cards from the SelfCatalog (best-effort).
 
@@ -1933,9 +1985,12 @@ class ResearchPipeline:
             if self.triples.remove_source(subject, predicate, obj, src):
                 removed["triples"] += 1
 
-        # Remove the paper itself
+        # Remove the paper itself, and its passages
         self.knowledge.remove(entry_id)
         removed["paper"] = True
+        passages = getattr(self, "passages", None)
+        if passages is not None:
+            removed["passages"] = passages.remove_passages(entry_id)
 
         # Self-catalog: drop the index card too, so a struck paper stops
         # surfacing via catalog_query/catalog_search (best-effort — see
@@ -3632,6 +3687,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             self.triples,
             min_confidence=min_confidence,
             max_branches=max_branches,
+            passages=getattr(self, "passages", None),
         )
 
     async def concept_index(
