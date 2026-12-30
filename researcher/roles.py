@@ -219,20 +219,17 @@ class ExtractorRole(BaseRole):
     ) -> Dict[str, Any]:
         prompt = f"Extract relationship triples from this paper summary:\n\n{message}"
         try:
-            result = await self.client.generate_json(
+            # Plain generate, not generate_json: Ollama's JSON mode forces one
+            # top-level object (a small model then emits a single bare triple),
+            # and a list cut off at max_tokens fails to parse whole. Keeping
+            # the text lets every complete triple in it survive.
+            text = await self.client.generate(
                 prompt=prompt,
-                system=self.system_prompt,
+                system=f"{self.system_prompt}\n\nRespond with valid JSON only.",
                 temperature=0.1,
                 max_tokens=3000,
             )
-            # Normalize: might be a list or {"triples": [...]}
-            if isinstance(result, dict) and "triples" in result:
-                triples = result["triples"]
-            elif isinstance(result, list):
-                triples = result
-            else:
-                triples = []
-            return {"triples": triples, "success": True}
+            return {"triples": _parse_triples(text), "success": True}
         except Exception as e:
             logger.error("Extraction failed: %s", e)
             return {"triples": [], "success": False, "error": str(e)}
@@ -273,6 +270,39 @@ class AssessorRole(BaseRole):
         except Exception as e:
             logger.error("Assessment failed: %s", e)
             return {"assessment": None, "success": False, "error": str(e)}
+
+
+def _parse_triples(text: str) -> List[Dict[str, Any]]:
+    """Triples from an extractor reply: ``{"triples": [...]}``, a bare list,
+    or, when the reply doesn't parse (cut off, stray prose), every complete
+    ``{"subject": ...}`` object in it."""
+    from khonliang._json_utils import parse_llm_json
+
+    try:
+        result = parse_llm_json(text)
+    except ValueError:
+        result = None
+    if isinstance(result, dict) and isinstance(result.get("triples"), list):
+        return result["triples"]
+    if isinstance(result, list):
+        return result
+    if isinstance(result, dict) and "subject" in result:
+        return [result]
+    decoder = json.JSONDecoder()
+    found: List[Dict[str, Any]] = []
+    pos = text.find("{")
+    while pos != -1:
+        try:
+            obj, end = decoder.raw_decode(text, pos)
+        except json.JSONDecodeError:
+            pos = text.find("{", pos + 1)
+            continue
+        if isinstance(obj, dict) and "subject" in obj:
+            found.append(obj)
+            pos = text.find("{", end)
+        else:
+            pos = text.find("{", pos + 1)
+    return found
 
 
 def _clean_for_json(text: str) -> str:
