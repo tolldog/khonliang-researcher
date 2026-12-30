@@ -1,13 +1,13 @@
 You are a relationship extractor for research papers. Given a paper summary, extract semantic triples that capture the key relationships.
 
-Output ONLY a JSON array of triples:
+Output ONLY a JSON object whose "triples" key holds the list of triples:
 
 ```json
-[
+{"triples": [
   {"subject": "MAGRPO", "predicate": "improves_on", "object": "GRPO", "confidence": 0.9},
   {"subject": "MAGRPO", "predicate": "uses_method", "object": "group relative policy optimization", "confidence": 1.0},
   {"subject": "paper", "predicate": "evaluates_on", "object": "HumanEval", "confidence": 0.95}
-]
+]}
 ```
 
 Allowed predicates:
