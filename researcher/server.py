@@ -1150,8 +1150,89 @@ Most tools accept detail="compact|brief|full":
             f"Worker running: {s['running']}\n"
             f"Pending: {s['pending']}\n"
             f"Processed: {s['processed']}\n"
-            f"Failed: {s['failed']}"
+            f"Failed: {s['failed']}\n"
+            f"Batch items pending: {pipeline.batches.pending_count()}"
         )
+
+    # ------------------------------------------------------------------
+    # Re-run batches (fr_khonliang-researcher_fa5a63c8)
+    # ------------------------------------------------------------------
+
+    def _batch_line(b: dict) -> str:
+        c = b["counts"]
+        eta = f", eta {b['eta_secs'] // 60}m" if b.get("eta_secs") else ""
+        return (f"{b['id']} {b['status']} {b['operation']}/{b['selector']}: "
+                f"{c.get('ok', 0)} ok, {c.get('failed', 0)} failed, "
+                f"{c.get('skipped', 0)} skipped, {b['remaining']}/{b['total']} left{eta}")
+
+    def _batch_call(fn, batch_id: str) -> str:
+        try:
+            return _batch_line(fn(batch_id.strip()))
+        except KeyError:
+            return f"Error: no batch {batch_id}"
+        except ValueError as exc:
+            return f"Error: {exc}"
+
+    @mcp.tool()
+    def create_batch(operation: str, selector: str, params: Optional[dict] = None,
+                     note: str = "", dry_run: bool = False) -> str:
+        """Re-run an operation over stored entries, durably and resumably.
+
+        operation: distill | reextract_triples (extractor only, keeps the
+        summary) | reassess (project assessments from the stored summary).
+        selector + params: zero_triples {min_chars=1000} | status {status} |
+        summarized_before {before: ISO date} | idea {idea_id} | ids {ids: [...]}.
+        The matching ids are snapshotted now; the distill worker runs them one
+        at a time when no new ingest is waiting, and resumes after a restart.
+        An entry that no longer matches when its turn comes is skipped.
+        dry_run: only count the matches.
+        """
+        params = params or {}
+        try:
+            if dry_run:
+                return f"{len(pipeline.batches.select(selector, params))} entries match"
+            return _batch_line(pipeline.batches.create(operation, selector, params, note))
+        except ValueError as exc:
+            return f"Error: {exc}"
+
+    @mcp.tool()
+    def batch_status(batch_id: str, detail: str = "brief") -> str:
+        """Progress of a batch. detail: brief | full (JSON with failures)."""
+        try:
+            status = pipeline.batches.status(batch_id.strip(), failures=50 if detail == "full" else 5)
+        except KeyError:
+            return f"Error: no batch {batch_id}"
+        if detail == "full":
+            return json.dumps(status, indent=2)
+        lines = [_batch_line(status)]
+        lines += [f"  failed {f['entry_id']}: {f['error']}" for f in status["failed"]]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def list_batches(status: str = "") -> str:
+        """Batches, newest first. status: running | paused | cancelled | done | '' (all)."""
+        batches = pipeline.batches.list(status.strip())
+        return "\n".join(_batch_line(b) for b in batches) or "No batches."
+
+    @mcp.tool()
+    def pause_batch(batch_id: str) -> str:
+        """Stop handing a running batch's items to the worker."""
+        return _batch_call(pipeline.batches.pause, batch_id)
+
+    @mcp.tool()
+    def resume_batch(batch_id: str) -> str:
+        """Resume a paused batch."""
+        return _batch_call(pipeline.batches.resume, batch_id)
+
+    @mcp.tool()
+    def cancel_batch(batch_id: str) -> str:
+        """Cancel a batch; finished items keep their results."""
+        return _batch_call(pipeline.batches.cancel, batch_id)
+
+    @mcp.tool()
+    def retry_failed_batch(batch_id: str) -> str:
+        """Put a batch's failed items back in its queue."""
+        return _batch_call(pipeline.batches.retry_failed, batch_id)
 
 
     @mcp.tool()
