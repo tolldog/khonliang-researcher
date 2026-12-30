@@ -25,7 +25,7 @@ import yaml
 
 from khonliang.knowledge.passages import PassageStore
 from khonliang.knowledge.store import KnowledgeStore, KnowledgeEntry, Tier, EntryStatus
-from khonliang.knowledge.triples import TripleStore
+from khonliang.knowledge.triples import TripleStore, normalize_predicate
 from khonliang.digest.store import DigestStore
 from khonliang.pool import ModelPool
 from khonliang.research.pool import ResearchPool
@@ -553,6 +553,10 @@ class ResearchPipeline:
         # (fr_khonliang-researcher_349a59d3). Written at ingest, re-anchored
         # on re-ingest, removed on strike.
         self.passages = PassageStore(self.knowledge.db_path)
+        # Which passages each triple was drawn from (summary-tree distills).
+        from researcher.triple_passages import TriplePassageStore
+
+        self.triple_passages = TriplePassageStore(self.knowledge.db_path)
 
         # Research pool for threaded fetching. Thread the readability-fallback
         # config through so worker-mode URL ingestion matches ingest_paper.
@@ -1483,9 +1487,13 @@ class ResearchPipeline:
                 )
                 return result
             result.summary = summary_resp["summary"]
+            # The extractor reads the summary with its [P#] labels still in
+            # place, so each triple can cite the passages it came from.
+            cited_text = None
             if tree is not None:
                 from researcher.summary_tree import split_citations
 
+                cited_text = json.dumps(result.summary, indent=2)
                 citations = (
                     split_citations(result.summary, tree.labels)
                     if isinstance(result.summary, dict) else {}
@@ -1502,7 +1510,7 @@ class ResearchPipeline:
 
             async def _extract():
                 async with llm_slots:
-                    resp = await self.extractor.handle(summary_text)
+                    resp = await self.extractor.handle(cited_text or summary_text)
                 return resp.get("triples", []) if resp.get("success") else []
 
             tasks = [_extract()]
@@ -1513,6 +1521,14 @@ class ResearchPipeline:
 
             # Collect results
             result.triples = results[0] if not isinstance(results[0], Exception) else []
+            labels = tree.labels if tree is not None else {}
+            for triple in result.triples:
+                if isinstance(triple, dict):
+                    cite = triple.pop("cite", None)
+                    cite = cite if isinstance(cite, list) else []
+                    triple["passages"] = list(dict.fromkeys(
+                        labels[c] for c in (str(x).strip() for x in cite) if c in labels
+                    ))
             for r in results[1:]:
                 if isinstance(r, tuple) and r[1] is not None:
                     result.assessments[r[0]] = r[1]
@@ -1591,16 +1607,29 @@ class ResearchPipeline:
         self._catalog_upsert_paper(entry, result)
 
     def store_paper_triples(self, entry_id: str, triples: List[Dict[str, Any]]) -> None:
-        """Add extractor triples under the paper's ``paper:<id>`` source."""
+        """Add extractor triples under the paper's ``paper:<id>`` source, and
+        link each to the passages it was drawn from (replacing old links)."""
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         for triple in triples:
             if isinstance(triple, dict) and triple.get("subject") and triple.get("object"):
+                predicate = triple.get("predicate", "related_to")
                 self.triples.add(
                     subject=triple["subject"],
-                    predicate=triple.get("predicate", "related_to"),
+                    predicate=predicate,
                     obj=triple["object"],
                     confidence=float(triple.get("confidence", 0.7)),
                     source=f"paper:{entry_id}",
                 )
+                if links is not None and triple.get("passages"):
+                    links.link(
+                        entry_id,
+                        triple["subject"],
+                        normalize_predicate(predicate, self.triples.predicate_aliases),
+                        triple["object"],
+                        triple["passages"],
+                    )
 
     def clear_paper_triples(self, entry_id: str) -> int:
         """Drop the paper's ``paper:<id>`` source from its triples; a fact
@@ -1609,6 +1638,9 @@ class ResearchPipeline:
         for subject, predicate, obj, src in self._triples_for_sources((f"paper:{entry_id}",)):
             if self.triples.remove_source(subject, predicate, obj, src):
                 removed += 1
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         return removed
 
     async def _summary_tree(self, entry: KnowledgeEntry):
@@ -1950,6 +1982,9 @@ class ResearchPipeline:
             self.knowledge.remove(summary_id)
             removed["summary"] = 1
         self._set_passage_summaries(entry_id, {})
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         # Find exactly this paper's triples via a READ-ONLY query on the
         # triple_sources side-table. TripleStore.get() is NOT read-only — it bumps
         # access_count and commits per row — so scanning it here would rewrite the
@@ -2050,6 +2085,9 @@ class ResearchPipeline:
         passages = getattr(self, "passages", None)
         if passages is not None:
             removed["passages"] = passages.remove_passages(entry_id)
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
 
         # Self-catalog: drop the index card too, so a struck paper stops
         # surfacing via catalog_query/catalog_search (best-effort — see
@@ -3747,6 +3785,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             min_confidence=min_confidence,
             max_branches=max_branches,
             passages=getattr(self, "passages", None),
+            triple_passages=getattr(self, "triple_passages", None),
         )
 
     async def concept_index(

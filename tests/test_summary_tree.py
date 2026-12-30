@@ -169,6 +169,51 @@ async def test_long_paper_distills_through_the_tree_with_cited_findings(pipeline
 
 
 @pytest.mark.asyncio
+async def test_triples_cite_their_passages_and_expand_leads_with_them(pipeline):
+    body = "".join(f"\n{n} {name}\n{_SECTION_BODY}\n" for n, name in
+                   enumerate(["Introduction", "Method", "Results", "Discussion"], 1))
+    entry_id = await pipeline.ingest_url_with_body("https://example.org/t", body, title="T")
+    passages = pipeline.passages.get_passages(entry_id)
+    real = pipeline.summarizer
+    extractor_inputs = []
+
+    async def summarize(message, context=None):
+        return {"success": True, "summary": {"title": "T", "key_findings": ["Zorblax wins [P3]"]}}
+
+    async def extract(message, **k):
+        extractor_inputs.append(message)
+        return {"success": True, "triples": [
+            {"subject": "Zorblax", "predicate": "Outperforms", "object": "BM25",
+             "confidence": 0.9, "cite": ["P3", "P99"]},
+            {"subject": "Zorblax", "predicate": "uses_method", "object": "hashing"},
+        ]}
+
+    pipeline.summarizer = SimpleNamespace(input_chars=real.input_chars, handle=summarize)
+    pipeline.section_summarizer = _Section(budget=4000)
+    pipeline.extractor = SimpleNamespace(handle=extract)
+    pipeline.assessor = SimpleNamespace(handle=_ok_extract)
+
+    assert (await pipeline.distill(entry_id)).success
+    assert "[P3]" in extractor_inputs[0]  # the extractor saw the labels
+    # Source token is unchanged; the passage link lives beside it.
+    assert {s for t in pipeline.triples.get(subject="Zorblax") for s in t.sources} == {
+        f"paper:{entry_id}"
+    }
+    assert pipeline.triple_passages.passages_for("zorblax", 5) == [
+        (entry_id, passages[2].passage_id)
+    ]
+    detail = (await pipeline.concept_expand(["Zorblax"]))["Zorblax"]["detail"]
+    assert detail.startswith("[T § ")
+    assert f"paper:{entry_id}#{passages[2].passage_id}" in detail.split("\n\n")[0]
+
+    # A removed triple's link is never returned, and strike drops the rows.
+    pipeline.triples.remove_source("Zorblax", "outperforms", "BM25", f"paper:{entry_id}")
+    assert pipeline.triple_passages.passages_for("Zorblax", 5) == []
+    pipeline.strike(entry_id)
+    assert pipeline.triple_passages.remove_entry(entry_id) == 0
+
+
+@pytest.mark.asyncio
 async def test_short_paper_keeps_the_single_call(pipeline):
     entry_id = await pipeline.ingest_url_with_body(
         "https://example.org/short", "1 Introduction\nShort paper body.\n", title="Short"
