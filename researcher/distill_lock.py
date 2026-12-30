@@ -128,7 +128,7 @@ class DistillLockStore:
             conn.close()
 
     @staticmethod
-    def _owner_alive(owner: str) -> bool:
+    def owner_alive(owner: str) -> bool:
         """True unless the owning process is DEFINITIVELY gone or PID-reused.
 
         Errs toward "alive" whenever liveness can't be confirmed, so live work is
@@ -160,7 +160,7 @@ class DistillLockStore:
             row = conn.execute(
                 "SELECT owner FROM distill_locks WHERE paper_id = ?", (paper_id,)
             ).fetchone()
-            if row is not None and self._owner_alive(row[0]):
+            if row is not None and self.owner_alive(row[0]):
                 conn.rollback()
                 return False
             conn.execute(
@@ -195,7 +195,7 @@ class DistillLockStore:
             ).fetchone()
         finally:
             conn.close()
-        return row is not None and self._owner_alive(row[0])
+        return row is not None and self.owner_alive(row[0])
 
     def reclaim_dead(self) -> List[str]:
         """Delete every lock whose owner process is gone; return freed paper_ids.
@@ -209,7 +209,7 @@ class DistillLockStore:
         try:
             conn.execute("BEGIN IMMEDIATE")  # block concurrent claimers
             rows = conn.execute("SELECT paper_id, owner FROM distill_locks").fetchall()
-            dead = [(pid, owner) for pid, owner in rows if not self._owner_alive(owner)]
+            dead = [(pid, owner) for pid, owner in rows if not self.owner_alive(owner)]
             for pid, owner in dead:
                 conn.execute(
                     "DELETE FROM distill_locks WHERE paper_id = ? AND owner = ?",

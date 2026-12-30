@@ -29,6 +29,7 @@ from khonliang.knowledge.store import EntryStatus, Tier
 from khonliang_researcher import BaseQueueWorker
 from khonliang_researcher.worker import SKIP
 
+from researcher.batches import DEFER, BatchItem
 from researcher.pipeline import ResearchPipeline, create_pipeline
 
 logger = logging.getLogger(__name__)
@@ -46,7 +47,9 @@ class DistillWorker(BaseQueueWorker):
 
     def get_next(self):
         """Get the next queued paper (INGESTED, or FAILED with a retry due),
-        skipping papers that failed too many times in this process.
+        skipping papers that failed too many times in this process. With no
+        paper queued, claim the next re-run batch item: batches only use the
+        worker when ingest has nothing waiting.
 
         Reclaims papers orphaned by a dead distiller first (bug abfe679b). The
         run loop calls get_next every drain / idle-poll cycle, so this recovers
@@ -68,10 +71,17 @@ class DistillWorker(BaseQueueWorker):
             if self.pipeline.locks.is_locked_live(entry.id):
                 continue
             return entry
-        return None
+        self.pipeline.batches.recover()
+        return self.pipeline.batches.claim_next()
 
     async def process_item(self, entry) -> bool:
-        """Pre-filter by relevance, then distill."""
+        """Pre-filter by relevance, then distill; or run a batch item."""
+        if isinstance(entry, BatchItem):
+            # The outcome is recorded on the batch item; only a deferral
+            # (entry locked, transient DB error) is not progress.
+            outcome = await self.pipeline.batches.run(self.pipeline, entry)
+            logger.info("  batch %s: %s %s", entry.batch_id, outcome.status, outcome.error)
+            return SKIP if outcome.status == DEFER else True
         skipped = await self.pipeline.filter_irrelevant(entry.id)
         if skipped:
             logger.info("  SKIPPED (low relevance): %s", entry.title[:60])

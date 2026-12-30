@@ -63,6 +63,7 @@ from researcher.relevance import RelevanceScorer
 from researcher.roles import (
     SummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx, parse_summarizer_models,
 )
+from researcher.batches import BatchStore
 from researcher.distill_lock import DistillLockStore
 from researcher.search_engines import search_papers
 from researcher.self_catalog import build_self_catalog, idea_index_record, paper_index_record
@@ -475,6 +476,9 @@ class ResearchPipeline:
         # drainers (embedded worker + on-demand start_distillation + standalone
         # worker) coordinate cross-process (bug abfe679b).
         self.locks = DistillLockStore(knowledge.db_path)
+        # Durable re-run batches (fr_khonliang-researcher_fa5a63c8), drained by
+        # the distill worker when its ingest queue is empty.
+        self.batches = BatchStore(knowledge.db_path, self.locks.owner, self.locks.owner_alive)
 
         # Domain rules — injected into LLM prompts for domain-specific evaluation.
         # Generic researcher has no rules; domain researchers add them via config.
@@ -1463,17 +1467,9 @@ class ResearchPipeline:
                     resp = await self.extractor.handle(summary_text)
                 return resp.get("triples", []) if resp.get("success") else []
 
-            async def _assess(name, cfg):
-                async with llm_slots:
-                    resp = await self.assessor.handle(
-                        summary_text,
-                        context={"project_description": cfg.get("description", "")},
-                    )
-                return name, resp.get("assessment") if resp.get("success") else None
-
             tasks = [_extract()]
             for proj_name, proj_cfg in projects.items():
-                tasks.append(_assess(proj_name, proj_cfg))
+                tasks.append(self._assess_project(summary_text, proj_name, proj_cfg, llm_slots))
 
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
@@ -1520,6 +1516,63 @@ class ResearchPipeline:
         result.success = True
         return result
 
+    async def _assess_project(self, summary_text: str, name: str, cfg: Dict[str, Any],
+                              llm_slots: asyncio.Semaphore) -> tuple:
+        """``(project, assessment or None)`` for one project."""
+        async with llm_slots:
+            resp = await self.assessor.handle(
+                summary_text,
+                context={"project_description": cfg.get("description", "")},
+            )
+        return name, resp.get("assessment") if resp.get("success") else None
+
+    async def assess_summary(self, entry: KnowledgeEntry,
+                             summary_text: str) -> Optional[Dict[str, Any]]:
+        """Assess a stored summary against the projects ``entry`` qualifies
+        for. ``None`` when projects were due and none produced an assessment
+        (the caller keeps the old ones)."""
+        projects = self._projects_to_assess(entry)
+        if not projects:
+            return {}
+        llm_slots = self._distill_llm_slots()
+        results = await asyncio.gather(
+            *(self._assess_project(summary_text, n, c, llm_slots) for n, c in projects.items()),
+            return_exceptions=True,
+        )
+        assessments = {r[0]: r[1] for r in results if isinstance(r, tuple) and r[1] is not None}
+        return assessments or None
+
+    def store_assessments(self, entry: KnowledgeEntry, summary: KnowledgeEntry,
+                          assessments: Dict[str, Any]) -> None:
+        """Replace a summary's assessments and republish the paper's catalog card."""
+        summary.metadata = {**(summary.metadata or {}), "assessments": assessments}
+        self.knowledge.add(summary)
+        result = DistillResult(entry_id=entry.id, title=entry.title,
+                               summary=json.loads(summary.content), assessments=assessments,
+                               success=True)
+        self._catalog_upsert_paper(entry, result)
+
+    def store_paper_triples(self, entry_id: str, triples: List[Dict[str, Any]]) -> None:
+        """Add extractor triples under the paper's ``paper:<id>`` source."""
+        for triple in triples:
+            if isinstance(triple, dict) and triple.get("subject") and triple.get("object"):
+                self.triples.add(
+                    subject=triple["subject"],
+                    predicate=triple.get("predicate", "related_to"),
+                    obj=triple["object"],
+                    confidence=float(triple.get("confidence", 0.7)),
+                    source=f"paper:{entry_id}",
+                )
+
+    def clear_paper_triples(self, entry_id: str) -> int:
+        """Drop the paper's ``paper:<id>`` source from its triples; a fact
+        another source also asserts survives."""
+        removed = 0
+        for subject, predicate, obj, src in self._triples_for_sources((f"paper:{entry_id}",)):
+            if self.triples.remove_source(subject, predicate, obj, src):
+                removed += 1
+        return removed
+
     def _store_distillation(self, entry: KnowledgeEntry, result: DistillResult):
         """Persist distillation results to knowledge + triple stores."""
         # Store summary as Tier 3
@@ -1541,16 +1594,7 @@ class ResearchPipeline:
             )
             self.knowledge.add(summary_entry)
 
-        # Store triples
-        for triple in result.triples:
-            if isinstance(triple, dict) and triple.get("subject") and triple.get("object"):
-                self.triples.add(
-                    subject=triple["subject"],
-                    predicate=triple.get("predicate", "related_to"),
-                    obj=triple["object"],
-                    confidence=float(triple.get("confidence", 0.7)),
-                    source=f"paper:{entry.id}",
-                )
+        self.store_paper_triples(entry.id, result.triples)
 
         # Mark original entry as distilled — the terminal, persisted state.
         self.knowledge.set_status(entry.id, EntryStatus.DISTILLED)
