@@ -101,7 +101,9 @@ async def test_consume_research_request_searches_and_records(monkeypatch, tmp_pa
     pipeline = create_pipeline(_make_config(tmp_path))
 
     async def fake_search(query: str, engines=None, max_results: int = 8, **kwargs):
-        assert "code review" in query
+        # Topic only: audience/branch as terms would satisfy arXiv's term
+        # quorum without the topic.
+        assert query == "code review"
         return [
             SimpleNamespace(
                 title="Paper A",
@@ -503,3 +505,61 @@ def test_get_ingest_snapshot_excludes_non_url_entries(tmp_path):
     rows = pipeline.get_ingest_snapshot()
     assert [row["entry_id"] for row in rows] == ["paper-ok"]
     assert rows[0]["url"] == "https://example.com/a"
+
+
+@pytest.mark.asyncio
+async def test_consume_research_request_backfills_failed_fetch(monkeypatch, tmp_path):
+    """search_papers returns max_results in total, not per engine: with
+    auto_fetch the request searches spare hits and fetches past a failure
+    until max_results papers land, instead of failing on the only hit."""
+    pipeline = create_pipeline(_make_config(tmp_path))
+    requested: list[int] = []
+
+    async def fake_search(query, engines=None, max_results=8, trim=True, **kwargs):
+        requested.append(trim)
+        hits = [
+            SimpleNamespace(title=f"Paper {i}", url=f"https://example.com/p{i}", source="arxiv")
+            for i in range(10)
+        ]
+        return hits[:max_results] if trim else hits
+
+    monkeypatch.setattr("researcher.pipeline.search_papers", fake_search)
+
+    failing = {f"https://example.com/p{i}" for i in range(7)}
+
+    async def fake_ingest(url: str):
+        if url in failing:
+            return None
+        return f"entry-{url.rsplit('/', 1)[-1]}"
+
+    monkeypatch.setattr(pipeline, "ingest_paper", fake_ingest)
+
+    result = await pipeline.consume_research_request(
+        topic="backfill", max_results=1, auto_fetch=True
+    )
+
+    assert requested == [False]  # whole ranked pool, not just max_results
+    assert result["ingested"] == ["entry-p7"]
+    assert [p["url"] for p in result["papers"]] == [
+        f"https://example.com/p{i}" for i in range(8)
+    ]
+    assert result["status"] == "partial"
+
+    # URL aliases of one paper count once toward max_results.
+    failing.clear()
+    alias_ids = {"https://example.com/p0": "old", "https://example.com/p1": "old"}
+
+    async def alias_ingest(url: str):
+        return alias_ids.get(url, f"entry-{url.rsplit('/', 1)[-1]}")
+
+    monkeypatch.setattr(pipeline, "ingest_paper", alias_ingest)
+    result = await pipeline.consume_research_request(
+        topic="backfill", max_results=2, auto_fetch=True
+    )
+    assert result["ingested"] == ["old", "entry-p2"]
+
+    # Search-only requests stay capped at max_results.
+    result = await pipeline.consume_research_request(topic="backfill", max_results=2)
+    assert [p["url"] for p in result["papers"]] == [
+        "https://example.com/p0", "https://example.com/p1",
+    ]

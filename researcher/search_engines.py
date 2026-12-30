@@ -16,17 +16,40 @@ Adding a new engine:
 """
 
 import asyncio
-import json
+import dataclasses
+import itertools
 import logging
+import re
 import urllib.parse
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 import aiohttp
 from khonliang.research.engine import BaseEngine, EngineResult
+from khonliang_researcher.relevance import cosine_similarity
+
+from researcher.search_query import (
+    arxiv_search_query,
+    lexical_relevance,
+    query_terms,
+    term_patterns,
+)
 
 logger = logging.getLogger(__name__)
+
+# Embeds a batch of texts; returns one vector per text, or [] when the
+# embedder is unavailable (RelevanceScorer.embed's contract).
+Embedder = Callable[[List[str]], Awaitable[List[List[float]]]]
+
+# arXiv id without version: "2305.05176v2" and "2305.05176" are one paper.
+_ARXIV_ID_RE = re.compile(r"(\d{4}\.\d{4,5})(?:v\d+)?")
+
+# Blend weights when embeddings are available. Lexical coverage keeps
+# papers that literally contain the query's terms above ones that are only
+# topically near it.
+_SEMANTIC_WEIGHT = 0.6
+_LEXICAL_WEIGHT = 0.4
+_ABSTRACT_EMBED_CHARS = 1500
 
 _HEADERS = {
     "User-Agent": "khonliang-researcher/0.1 (research tool; mailto:noreply@example.com)"
@@ -45,8 +68,11 @@ class ArxivEngine(BaseEngine):
         max_results = kwargs.get("max_results", 20)
         sort_by = kwargs.get("sort_by", "relevance")
 
+        search_query = arxiv_search_query(query)
+        if not search_query:
+            return []
         params = {
-            "search_query": f"all:{query}",
+            "search_query": search_query,
             "start": 0,
             "max_results": max_results,
             "sortBy": sort_by,
@@ -78,12 +104,16 @@ class ArxivEngine(BaseEngine):
                 if name_el is not None:
                     authors.append(name_el.text.strip())
 
+            # Same canonical form Semantic Scholar results use, so the two
+            # engines' copies of a paper dedupe in search_papers.
+            id_match = _ARXIV_ID_RE.search(entry_url)
+            arxiv_id = id_match.group(1) if id_match else ""
             results.append(EngineResult(
                 title=title,
                 content=abstract,
-                url=entry_url,
+                url=f"https://arxiv.org/abs/{arxiv_id}" if arxiv_id else entry_url,
                 source="arxiv",
-                metadata={"authors": authors},
+                metadata={"authors": authors, "arxiv_id": arxiv_id},
             ))
 
         return results
@@ -165,23 +195,74 @@ ENGINES: Dict[str, BaseEngine] = {
 }
 
 
+def _candidate_pool(max_results: int) -> int:
+    """Per-engine fetch size: over-fetch so reranking has on-topic
+    candidates to promote past each engine's own ordering. Over-fetching
+    stops at 60 (arXiv slows sharply on large quorum pages), never below
+    ``max_results``."""
+    return min(max(3 * max_results, 25), max(60, max_results))
+
+
+def _dedup_key(result: EngineResult) -> str:
+    """arXiv versions and abs/pdf links of one paper share a key."""
+    try:
+        parsed = urllib.parse.urlparse(result.url)
+        host = (parsed.hostname or "").lower()
+    except ValueError:  # e.g. "https://[broken"
+        host = ""
+    if host == "arxiv.org" or host.endswith(".arxiv.org"):
+        match = _ARXIV_ID_RE.search(parsed.path)
+        if match:
+            return f"arxiv:{match.group(1)}"
+    return result.url.rstrip("/")
+
+
+async def _semantic_scores(
+    embed: Embedder, query: str, results: List[EngineResult]
+) -> Optional[List[float]]:
+    """Cosine of each result to the query, or None if embedding failed.
+
+    The ``search_query:`` / ``search_document:`` prefixes are the retrieval
+    task prompts of nomic-embed-text, the configured embedder.
+    """
+    texts = [f"search_query: {query}"] + [
+        f"search_document: {r.title}. {r.content[:_ABSTRACT_EMBED_CHARS]}"
+        for r in results
+    ]
+    vectors = await embed(texts)
+    if len(vectors) != len(texts):
+        return None
+    query_vector = vectors[0]
+    return [cosine_similarity(query_vector, v) for v in vectors[1:]]
+
+
 async def search_papers(
     query: str,
     engines: Optional[List[str]] = None,
     max_results: int = 20,
+    embed: Optional[Embedder] = None,
+    trim: bool = True,
     **kwargs,
 ) -> List[EngineResult]:
-    """Search multiple engines in parallel, merge and deduplicate results.
+    """Search engines in parallel, merge, dedupe, and rank by relevance.
+
+    Each engine is over-fetched (``_candidate_pool``); the merged pool is
+    scored against the query and the best ``max_results`` returned, each
+    with ``score`` set. The score is query-term coverage, blended with
+    embedding similarity when ``embed`` is given and succeeds.
 
     Args:
         query: Search keywords
         engines: List of engine names to use (default: all)
-        max_results: Max results per engine
+        max_results: Max results returned in total
+        embed: Optional batch embedder (``RelevanceScorer.embed``)
+        trim: False returns the whole ranked pool (sized for
+            ``max_results``), for callers that fetch hits and walk past the
+            ones whose fetch fails
         **kwargs: Passed to each engine
-
-    Returns:
-        Merged, deduplicated results sorted by source diversity.
     """
+    if max_results <= 0:
+        return []
     engine_names = engines or list(ENGINES.keys())
     active_engines = [ENGINES[n] for n in engine_names if n in ENGINES]
 
@@ -193,21 +274,48 @@ async def search_papers(
         e.start()
 
     # Run all searches in parallel
-    tasks = [e.query(query, max_results=max_results, **kwargs) for e in active_engines]
+    pool = _candidate_pool(max_results)
+    tasks = [e.query(query, max_results=pool, **kwargs) for e in active_engines]
     all_results = await asyncio.gather(*tasks, return_exceptions=True)
 
-    # Merge and deduplicate by URL
-    seen_urls = set()
-    merged = []
+    result_sets = []
     for result_set in all_results:
         if isinstance(result_set, Exception):
             logger.warning("Engine search failed: %s", result_set)
             continue
-        for r in result_set:
-            # Normalize arxiv URLs for dedup
-            url_key = r.url.rstrip("/")
-            if url_key not in seen_urls:
-                seen_urls.add(url_key)
-                merged.append(r)
+        result_sets.append(result_set)
 
-    return merged
+    # Interleave engines rank by rank so ties keep each engine's own order
+    # instead of favouring whichever engine was listed first. Of duplicate
+    # copies, keep the one with the longer abstract (Semantic Scholar often
+    # has none) at the first copy's rank.
+    position: Dict[str, int] = {}
+    merged: List[EngineResult] = []
+    for rank_group in itertools.zip_longest(*result_sets):
+        for r in rank_group:
+            if r is None:
+                continue
+            key = _dedup_key(r)
+            if key not in position:
+                position[key] = len(merged)
+                merged.append(r)
+            elif len(r.content) > len(merged[position[key]].content):
+                merged[position[key]] = r
+    if not merged:
+        return []
+
+    patterns = term_patterns(query_terms(query))
+    lexical = [lexical_relevance(patterns, r.title, r.content) for r in merged]
+    semantic = await _semantic_scores(embed, query, merged) if embed else None
+    # Scored copies: engines may hand out cached objects (RSSEngine does),
+    # which one query's score must not overwrite for another caller.
+    ranked = [
+        dataclasses.replace(
+            r,
+            score=lexical[i] if semantic is None
+            else _SEMANTIC_WEIGHT * semantic[i] + _LEXICAL_WEIGHT * lexical[i],
+        )
+        for i, r in enumerate(merged)
+    ]
+    ranked.sort(key=lambda r: -r.score)  # stable: ties keep interleaved order
+    return ranked[:max_results] if trim else ranked

@@ -51,13 +51,15 @@ async def test_research_idea_per_query_budget_floored_at_one(monkeypatch):
     pipe = ResearchPipeline.__new__(ResearchPipeline)
     pipe.knowledge = _Knowledge()
     pipe.digest = SimpleNamespace(record=lambda **k: None)
+    pipe.relevance = SimpleNamespace(embed=None)
     pipe._url_index = {}
 
     stats = await pipe.research_idea("idea_x", max_papers=10)
 
     assert "error" not in stats
-    # naive 10 // 11 == 0; must be floored to 1 for every query.
-    assert captured == [1] * 11
+    # naive 10 // 11 == 0 per query; every query must still be searched for
+    # papers.
+    assert captured == [10] * 11
 
 
 def test_strike_removes_all_url_index_aliases(tmp_path):
