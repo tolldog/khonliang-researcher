@@ -64,7 +64,8 @@ from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
 from researcher.relevance import RelevanceScorer
 from researcher.roles import (
-    SummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx, parse_summarizer_models,
+    SummarizerRole, SectionSummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx,
+    parse_summarizer_models,
 )
 from researcher.batches import BatchStore
 from researcher.distill_lock import DistillLockStore
@@ -133,6 +134,11 @@ class DistillResult:
     summary: Optional[Dict[str, Any]] = None
     triples: List[Dict[str, Any]] = field(default_factory=list)
     assessments: Dict[str, Any] = field(default_factory=dict)
+    # Set when the paper was summarized as a tree (researcher/summary_tree.py):
+    # ``summary_tree`` goes to the summary entry's metadata and
+    # ``passage_summaries`` onto the paper's passages.
+    summary_tree: Optional[Dict[str, Any]] = None
+    passage_summaries: Dict[str, str] = field(default_factory=dict)
     success: bool = False
     # True when distill was a no-op because a live owner already holds the lock
     # — a skip, NOT a failure (must not count against a worker's retry budget).
@@ -510,6 +516,7 @@ class ResearchPipeline:
         self.summarizer = SummarizerRole(
             pool, domain_rules=domain_rules_text, models=self.config.get("models"),
         )
+        self.section_summarizer = SectionSummarizerRole(pool, domain_rules=domain_rules_text)
         self.extractor = ExtractorRole(pool, domain_rules=domain_rules_text)
         self.assessor = AssessorRole(pool, domain_rules=domain_rules_text)
         self.idea_parser = IdeaParserRole(pool)
@@ -1450,8 +1457,16 @@ class ResearchPipeline:
             return result
 
         try:
-            # Step 1: Summarize (must complete before extraction/assessment)
-            summary_resp = await self.summarizer.handle(entry.content)
+            # Step 1: Summarize (must complete before extraction/assessment).
+            # A paper one call can't read whole is summarized as a tree
+            # over its passages; the summarizer then reads the top level.
+            tree = await self._summary_tree(entry)
+            if tree is None:
+                summary_resp = await self.summarizer.handle(entry.content)
+            else:
+                summary_resp = await self.summarizer.handle(
+                    tree.reduce_input, context={"sections": True}
+                )
             if not summary_resp.get("success"):
                 if "http_status" in summary_resp:
                     result.error = (
@@ -1468,6 +1483,15 @@ class ResearchPipeline:
                 )
                 return result
             result.summary = summary_resp["summary"]
+            if tree is not None:
+                from researcher.summary_tree import split_citations
+
+                citations = (
+                    split_citations(result.summary, tree.labels)
+                    if isinstance(result.summary, dict) else {}
+                )
+                result.summary_tree = tree.metadata(citations)
+                result.passage_summaries = tree.passage_summaries()
 
             # Step 2: Extract triples + assess the relevant projects, at
             # most ``distill_llm_concurrency`` LLM calls at a time (all of
@@ -1587,10 +1611,48 @@ class ResearchPipeline:
                 removed += 1
         return removed
 
+    async def _summary_tree(self, entry: KnowledgeEntry):
+        """The paper's summary tree, or None when one summarizer call reads
+        it whole (or it has no passages to build one from)."""
+        passages = getattr(self, "passages", None)
+        section = getattr(self, "section_summarizer", None)
+        if passages is None or section is None:
+            return None
+        content_length = len(entry.content or "")
+        stored = passages.get_passages(entry.id)
+        if len(stored) < 2 or content_length <= self.summarizer.input_chars(content_length):
+            return None
+        from researcher.summary_tree import build_summary_tree
+
+        return await build_summary_tree(
+            stored,
+            section,
+            reduce_chars=self.summarizer.input_chars(content_length, sections=True),
+            slots=self._distill_llm_slots(),
+        )
+
+    def _set_passage_summaries(self, entry_id: str, summaries: Dict[str, str]) -> None:
+        """Make ``summaries`` the paper's passage summaries; clears the rest."""
+        passages = getattr(self, "passages", None)
+        if passages is None:
+            return
+        for p in passages.get_passages(entry_id):
+            want = summaries.get(p.passage_id)
+            if p.summary != want:
+                passages.set_summary(p.passage_id, want)
+
     def _store_distillation(self, entry: KnowledgeEntry, result: DistillResult):
         """Persist distillation results to knowledge + triple stores."""
+        self._set_passage_summaries(entry.id, result.passage_summaries)
         # Store summary as Tier 3
         if result.summary:
+            metadata = {
+                "parent_id": entry.id,
+                "url": entry.metadata.get("url", ""),
+                "assessments": result.assessments,
+            }
+            if result.summary_tree is not None:
+                metadata["summary_tree"] = result.summary_tree
             summary_entry = KnowledgeEntry(
                 id=f"{entry.id}_summary",
                 tier=Tier.DERIVED,
@@ -1600,11 +1662,7 @@ class ResearchPipeline:
                 scope="research",
                 tags=["summary"],
                 status=EntryStatus.DISTILLED,
-                metadata={
-                    "parent_id": entry.id,
-                    "url": entry.metadata.get("url", ""),
-                    "assessments": result.assessments,
-                },
+                metadata=metadata,
             )
             self.knowledge.add(summary_entry)
 
@@ -1891,6 +1949,7 @@ class ResearchPipeline:
         if self.knowledge.get(summary_id):
             self.knowledge.remove(summary_id)
             removed["summary"] = 1
+        self._set_passage_summaries(entry_id, {})
         # Find exactly this paper's triples via a READ-ONLY query on the
         # triple_sources side-table. TripleStore.get() is NOT read-only — it bumps
         # access_count and commits per row — so scanning it here would rewrite the
@@ -4218,6 +4277,10 @@ def create_pipeline(
     _models_cfg = config.get("models", {})
     role_model_map = {
         "summarizer": _models_cfg.get("summarizer", "qwen2.5:7b"),
+        # Summary-tree section calls (researcher/summary_tree.py).
+        "section_summarizer": _models_cfg.get(
+            "section_summarizer", _models_cfg.get("summarizer", "qwen2.5:7b")
+        ),
         "extractor": _models_cfg.get("extractor", "llama3.2:3b"),
         "assessor": _models_cfg.get("assessor", "llama3.2:3b"),
         "idea_parser": _models_cfg.get("idea_parser", "llama3.2:3b"),
