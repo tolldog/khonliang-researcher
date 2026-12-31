@@ -24,7 +24,7 @@ from typing import Literal
 
 import aiohttp
 import fitz
-from PIL import Image, ImageOps
+from PIL import Image, ImageChops, ImageOps
 from pymupdf import mupdf
 
 Mode = Literal["text", "table", "formula"]
@@ -34,7 +34,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "2"
+PROMPT_VERSION = "3"
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
 _MAX_PIXELS = 40_000_000
@@ -119,22 +119,61 @@ def _runs(values: list[int], *, ink: bool = True) -> list[tuple[int, int]]:
     return runs
 
 
-def _remove_grid(mask: Image.Image) -> bool:
-    """Remove table ruling from a private mask, leaving model crops unchanged."""
+_RULE_SLOPES = tuple(math.tan(math.radians(a)) for a in (0, -0.5, 0.5, -1, 1, -1.5, 1.5))
+
+
+def _horizontal_rules(mask: Image.Image) -> Image.Image | None:
+    """Find long, thin runs along near-horizontal directions."""
     width, height = mask.size
-    # A ruling spans most of the content; ordinary characters, long ascenders,
-    # and underlines alone do not form a two-axis grid.
-    columns = mask.resize((width, 1), Image.Resampling.BOX)
-    rows = mask.resize((1, height), Image.Resampling.BOX)
-    xs = _runs([value >= 179 for value in columns.tobytes()])
-    ys = _runs([value >= 179 for value in rows.tobytes()])
-    if len(xs) < 2 or len(ys) < 2:
-        return False
-    for left, right in xs:
-        mask.paste(0, (left, 0, right, height))
-    for top, bottom in ys:
-        mask.paste(0, (0, top, width, bottom))
-    return True
+    minimum_run = max(72, math.ceil(0.24 * width))
+    if minimum_run > width:
+        return None
+    long_run = re.compile(rb"\xff{%d,}" % minimum_run)
+    rules = None
+    for slope in _RULE_SLOPES:
+        pad = math.ceil(abs(slope) * width)
+        straight = mask
+        if pad:
+            straight = mask.transform(
+                (width, height + 2 * pad), Image.Transform.AFFINE, (1, 0, 0, slope, 1, -pad),
+            )
+        data = straight.tobytes()
+        found = None
+        for y in range(straight.height):
+            start = y * width
+            for run in long_run.finditer(data, start, start + width):
+                a, b = run.span()
+                # A broad ink stroke or solid graphic isn't a rule. Sample
+                # parallel rows on both sides, allowing glyph intersections.
+                if any(
+                    0 <= y + offset < straight.height
+                    and data.count(b"\xff", a + offset * width, b + offset * width) * 2 >= b - a
+                    for offset in (-4, 4)
+                ):
+                    continue
+                if found is None:
+                    found = Image.new("L", straight.size)
+                # Include one adjacent pixel for a resampled or slightly
+                # off-angle rule that straddles two preview rows.
+                found.paste(255, (a - start, max(0, y - 1), b - start, min(straight.height, y + 2)))
+        if found is not None:
+            if pad:
+                found = found.transform(
+                    mask.size, Image.Transform.AFFINE, (1, 0, 0, -slope, 1, pad),
+                )
+            rules = found if rules is None else ImageChops.lighter(rules, found)
+    return rules
+
+
+def _without_rules(mask: Image.Image) -> tuple[Image.Image, bool]:
+    """Remove local ruling on either axis from the classification mask only."""
+    horizontal = _horizontal_rules(mask)
+    vertical = _horizontal_rules(mask.transpose(Image.Transpose.TRANSPOSE))
+    if horizontal is not None:
+        mask = ImageChops.subtract(mask, horizontal)
+    if vertical is not None:
+        mask = ImageChops.subtract(mask, vertical.transpose(Image.Transpose.TRANSPOSE))
+    return mask, horizontal is not None or vertical is not None
 
 
 def _script_hint(masks: list[Image.Image]) -> str:
@@ -144,10 +183,12 @@ def _script_hint(masks: list[Image.Image]) -> str:
     not a handwriting detector (e.g. neat penmanship can resemble type).
     """
     lines = []
-    ruled = False
+    ruled = remaining_ink = False
     for mask in masks:
-        ruled |= _remove_grid(mask)
+        mask, has_rules = _without_rules(mask)
+        ruled |= has_rules
         _, ys = mask.getprojection()
+        remaining_ink |= any(ys)
         for top, bottom in _runs(ys):
             if bottom - top >= 3:
                 xs, _ = mask.crop((0, top, mask.width, bottom)).getprojection()
@@ -155,7 +196,7 @@ def _script_hint(masks: list[Image.Image]) -> str:
                 if glyphs and glyphs[-1][1] - glyphs[0][0] >= 25:
                     lines.append((bottom - top, glyphs))
     if not lines:
-        return "handwritten" if any(mask.getbbox() for mask in masks) else "printed"
+        return "handwritten" if remaining_ink else "printed"
     height = median(height for height, _ in lines)
     if height > 45 or sum(abs(h - height) > height * 0.35 for h, _ in lines) > len(lines) / 3:
         return "handwritten"
@@ -398,18 +439,20 @@ class OCR:
                         text = await self._generate(session, encoded, mode)
                         _join_tiles(parts, text, overlaps and previous_tile_has_text)
                         previous_tile_has_text = bool(text)
-                if not parts:
-                    raise OCRError("OCR backend returned empty text for every region of a nonblank page")
-            needs_review = script == "handwritten"
+            review_reason = None
+            if not parts:
+                review_reason = "No text recognized; verify against the source image."
+            elif script == "handwritten":
+                review_reason = "Irregular or indeterminate line geometry; verify against the source image."
             record = {
                 "text": "\n\n".join(parts), "model": self.model,
                 "tag": self.model.rsplit(":", 1)[-1] if ":" in self.model else "latest",
                 "page_size": size, "seconds": round(time.monotonic() - started, 3),
                 "created_at": datetime.now(timezone.utc).isoformat(), "script_hint": script,
-                "needs_review": needs_review,
+                "needs_review": review_reason is not None,
             }
-            if needs_review:
-                record["review_reason"] = "Irregular or indeterminate line geometry; verify against the source image."
+            if review_reason is not None:
+                record["review_reason"] = review_reason
             await asyncio.to_thread(self._save_page, entry, record)
         return key, record, False
 

@@ -12,7 +12,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR, OCRError
+from researcher.ocr import OCR
 
 
 class Reply:
@@ -75,14 +75,16 @@ def backend(monkeypatch):
     return FakeOllama(monkeypatch)
 
 
-def page_image(*, irregular=False, layout=False, ruled=False):
+def page_image(*, irregular=False, layout=False, ruling=""):
     canvas = Image.new("L", (600, 560), "white")
     draw = ImageDraw.Draw(canvas)
-    if ruled:
+    if ruling:
+        rules = (150, 245, 340, 435) if ruling == "partial" else (25, 200, 365, 530)
         for x in (15, 250, 400, 585):
-            draw.line((x, 25, x, 530), fill=0, width=3)
-        for y in (25, 200, 365, 530):
-            draw.line((15, y, 585, y), fill=0, width=3)
+            draw.line((x, rules[0], x, rules[-1]), fill=0, width=3)
+        if ruling != "columns":
+            for y in rules:
+                draw.line((15, y, 585, y), fill=0, width=3)
     if irregular:
         draw.line([(22, 80), (65, 146), (96, 88), (130, 162), (222, 104)], fill=0, width=9)
     elif layout:
@@ -91,8 +93,9 @@ def page_image(*, irregular=False, layout=False, ruled=False):
         for y in range(133, 330, 27):
             draw.rectangle((34, y, 219, y + 10), fill=0)
             draw.rectangle((332, y, 550, y + 10), fill=0)
-    elif ruled:
-        for y in (62, 231, 401):
+    elif ruling:
+        baselines = (48, 170, 265, 360, 437) if ruling == "partial" else (62, 231, 401)
+        for y in baselines:
             for x in (38, 51, 61, 77, 86, 110, 281, 292, 306, 459, 475, 490, 499):
                 draw.rectangle((x, y, x + 6, y + 11), fill=0)
     else:
@@ -100,6 +103,8 @@ def page_image(*, irregular=False, layout=False, ruled=False):
         for y in (75, 90, 105):
             for x in range(58, 180, 11):
                 draw.rectangle((x, y, x + 6, y + 11), fill=0)
+    if ruling == "skewed":
+        canvas = canvas.rotate(1, resample=Image.Resampling.BILINEAR, fillcolor="white")
     buf = io.BytesIO()
     canvas.save(buf, "PNG")
     return buf.getvalue()
@@ -142,13 +147,9 @@ async def test_page_skill_preserves_heading_and_column_order(tmp_path, backend):
 
 
 @pytest.mark.asyncio
-async def test_empty_tile_does_not_discard_page_but_empty_page_is_retryable(tmp_path, backend):
+async def test_empty_tile_does_not_discard_other_transcribed_tiles(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     data = base64.b64encode(page_image(layout=True)).decode()
-    backend.answer = lambda image: ""
-    with pytest.raises(OCRError, match="empty text for every region"):
-        await service.ocr_page(image_base64=data)
-
     backend.answer = lambda image: "County Register" if image.height < 100 else (
         "" if image.width < 220 else "Right column entry"
     )
@@ -162,13 +163,58 @@ async def test_empty_tile_does_not_discard_page_but_empty_page_is_retryable(tmp_
 async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, mode):
     service = OCR(cache_dir=tmp_path / "cache")
     printed = await service.ocr_page(
-        image_base64=base64.b64encode(page_image(ruled=True)).decode(), mode=mode,
+        image_base64=base64.b64encode(page_image(ruling="full")).decode(), mode=mode,
     )
     handwritten = await service.ocr_page(
-        image_base64=base64.b64encode(page_image(ruled=True, irregular=True)).decode(), mode=mode,
+        image_base64=base64.b64encode(page_image(ruling="full", irregular=True)).decode(), mode=mode,
     )
     assert printed["script_hint"] == "printed" and not printed["needs_review"]
     assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ruling", ["skewed", "partial", "columns"])
+async def test_non_full_axis_aligned_rules_do_not_hide_printed_text(tmp_path, backend, ruling):
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(
+        image_base64=base64.b64encode(page_image(ruling=ruling)).decode(), mode="table",
+    )
+    assert result["script_hint"] == "printed" and not result["needs_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("ruled_blank", [False, True])
+async def test_document_records_and_caches_textless_middle_page(tmp_path, backend, ruled_blank):
+    pdf = tmp_path / "three_pages.pdf"
+    image = page_image()
+    with fitz.open() as doc:
+        first = doc.new_page(width=400, height=400)
+        first.insert_image(first.rect, stream=image)
+        middle = doc.new_page(width=400, height=400)
+        if ruled_blank:
+            for x in (20, 140, 260, 380):
+                middle.draw_line((x, 50), (x, 350), width=1.5)
+            for y in (50, 150, 250, 350):
+                middle.draw_line((20, y), (380, y), width=1.5)
+        last = doc.new_page(width=400, height=400)
+        last.insert_image(fitz.Rect(10, 10, 390, 390), stream=image)
+        doc.save(pdf)
+
+    backend.answer = lambda tile: "" if tile.height > 200 else "Recognized original text"
+    service = OCR(cache_dir=tmp_path / "cache", allowed_roots=[tmp_path])
+    summary = await service.ocr_document(path=pdf)
+    records = [json.loads(line) for line in Path(summary["sidecar_path"]).read_text().splitlines()]
+    assert [row["page_no"] for row in records] == [1, 2, 3]
+    assert [row["text"] for row in records] == ["Recognized original text", "", "Recognized original text"]
+    assert summary["needs_review_pages"] == [2]
+    assert records[1]["needs_review"] and "No text recognized" in records[1]["review_reason"]
+    assert len(backend.calls) == 2 + ruled_blank
+
+    page = await service.ocr_page(path=pdf, page_no=2)
+    assert page["cached"] and {k: v for k, v in page.items() if k != "cached"} == records[1]
+    repeated = await service.ocr_document(path=pdf)
+    assert repeated["cached_pages"] == 3 and repeated["sidecar_path"] == summary["sidecar_path"]
+    assert len(backend.calls) == 2 + ruled_blank
 
 
 @pytest.mark.asyncio

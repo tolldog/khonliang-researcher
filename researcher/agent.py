@@ -630,7 +630,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "ocr_page",
                 "Transcribe one page to Markdown. For PDFs pass path and 1-based "
                 "page_no; for images pass path or raw image_base64, without page_no. "
-                "needs_review applies to the whole page, not a crop. The cache key "
+                "needs_review applies to the whole page, not a crop; textless pages are flagged. The cache key "
                 "combines the image SHA-256, Ollama model name/tag, mode and prompt/layout version.",
                 {
                     "path": {"type": "string"},
@@ -645,7 +645,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "Returns a summary and JSONL sidecar_path; 1-based page_no and needs_review "
                 "are per page, not per crop. Each page cache key combines the image SHA-256, "
                 "Ollama model name/tag, mode and prompt/layout version; the sidecar key uses "
-                "the ordered page keys.",
+                "the ordered page keys. Textless pages remain in the sidecar with needs_review set.",
                 {
                     "path": {"type": "string", "required": True},
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},

@@ -128,7 +128,9 @@ require review or individual crops.
 `script_hint` (`printed`, `typed`, or `handwritten`) uses line geometry and
 glyph spacing. It is a triage hint, not a reliable handwriting classifier.
 Handwritten or uncertain pages receive `needs_review: true` with a reason,
-and ingested text retains a review note. Always check historical handwriting
+and ingested text retains a review note. Pages with no recognized text are
+cached with `text: ""` and `needs_review: true`; a document sidecar still
+includes them in page order. Always check historical handwriting
 against the scan before relying on it, even if the heuristic didn't flag it.
 
 **Privacy:** With the default loopback dispatcher URL and the locally hosted
