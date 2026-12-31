@@ -250,6 +250,71 @@ async def test_document_natural_order_page_cap_and_content_cache(tmp_path, backe
 
 
 @pytest.mark.asyncio
+async def test_document_pages_a_long_pdf_and_reuses_page_cache(tmp_path, backend):
+    pdf = tmp_path / "long.pdf"
+    image = page_image()
+    with fitz.open() as doc:
+        # Identical pages deliberately give the first two chunks the same
+        # ordered image keys; the chunks must still store different page numbers.
+        xref = 0
+        for _ in range(45):
+            page = doc.new_page(width=300, height=280)
+            if xref:
+                page.insert_image(page.rect, xref=xref)
+            else:
+                xref = page.insert_image(page.rect, stream=image)
+        doc.save(pdf)
+
+    service = OCR(cache_dir=tmp_path / "cache", allowed_roots=[tmp_path], max_pages=20, dpi=72)
+    handle = make_agent(service)._handlers["ocr_document"]
+    args = {"path": str(pdf)}
+    sidecars = []
+    for start, end, next_page, cached in ((1, 20, 21, 19), (21, 40, 41, 20), (41, 45, None, 5)):
+        summary = await handle(args)
+        assert (summary["start_page"], summary["end_page"], summary["next_start_page"]) == (
+            start, end, next_page,
+        )
+        assert summary["truncated"] is (next_page is not None)
+        assert summary["total_pages"] == 45 and summary["processed_pages"] == end - start + 1
+        assert summary["cached_pages"] == cached
+        sidecar = Path(summary["sidecar_path"])
+        records = [json.loads(line) for line in sidecar.read_text().splitlines()]
+        assert [row["page_no"] for row in records] == list(range(start, end + 1))
+        assert all(row["text"] == "Recognized original text" for row in records)
+        sidecars.append(sidecar)
+        args = {**args, "start_page": summary["next_start_page"]}
+
+    assert len(set(sidecars)) == 3
+    repeated = await handle({"path": str(pdf), "start_page": 21})
+    assert repeated["cached_pages"] == 20 and Path(repeated["sidecar_path"]) == sidecars[1]
+    for start in (0, -1, 46, True, "2"):
+        error = await handle({"path": str(pdf), "start_page": start})
+        assert error["error"].startswith("start_page")
+    assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_document_pages_naturally_sorted_images(tmp_path, backend):
+    images = tmp_path / "images"
+    images.mkdir()
+    regular = page_image()
+    (images / "page10.png").write_bytes(regular)
+    (images / "page2.png").write_bytes(page_image(irregular=True))
+    (images / "page1.png").write_bytes(regular)
+    service = OCR(cache_dir=tmp_path / "cache", allowed_roots=[tmp_path], max_pages=2)
+
+    first = await service.ocr_document(path=images)
+    assert first["needs_review_pages"] == [2]
+    assert first["next_start_page"] == 3 and first["truncated"]
+    last = await service.ocr_document(path=images, start_page=first["next_start_page"])
+    assert last["start_page"] == last["end_page"] == 3
+    assert last["next_start_page"] is None and not last["truncated"]
+    assert last["cached_pages"] == 1 and last["needs_review_pages"] == []
+    row = json.loads(Path(last["sidecar_path"]).read_text())
+    assert row["page_no"] == 3 and row["script_hint"] == "typed"
+
+
+@pytest.mark.asyncio
 async def test_concurrent_identical_pages_share_one_inference(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     image = base64.b64encode(page_image()).decode()

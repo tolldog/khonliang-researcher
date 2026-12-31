@@ -99,20 +99,45 @@ Call these skills on `researcher-primary`:
 | Skill | Arguments | Returns |
 | --- | --- | --- |
 | `ocr_page` | PDF: `path` and 1-based `page_no`. Image: `path` **or** `image_base64` (raw base64 PNG/JPEG/WebP/etc.), no `page_no`. Optional `mode` for either. | Markdown `text`, `page_no`, model/tag, pixel size, seconds, `script_hint`, `needs_review`, `review_reason` when flagged, and `cached` |
-| `ocr_document` | `path` to a PDF or directory of images; optional `mode`. Do not pass `page_no` or `image_base64`. | `sidecar_path` on the server, page counts, `needs_review_pages`, and `truncated` if the configured page limit was reached |
+| `ocr_document` | `path` to a PDF or directory of images; optional `mode` and 1-based `start_page` (default `1`). Do not pass `page_no` or `image_base64`. | A `sidecar_path` for the chunk, page counts, `needs_review_pages`, `start_page`, inclusive `end_page`, `next_start_page` (`null` when done), and `truncated` (more pages remain) |
 
-Image directories are read in natural filename order, without recursing.
-The JSONL sidecar has one record per page (`page_no`, `text`, `model`,
+Each call processes up to `ocr.max_pages` pages from `start_page`.
+`start_page` must be within the input's page count. Image directories are
+read in natural filename order, without recursing. Keep the input PDF or
+directory unchanged between calls so page numbering stays stable.
+The JSONL sidecar has one record per page in the chunk (`page_no`, `text`, `model`,
 `created_at`, `script_hint`, `needs_review`, optional `review_reason`, and
 page metadata). `needs_review` applies to the **whole page**, not to an OCR
-crop; `needs_review_pages` lists the corresponding 1-based page numbers.
+crop. Both `page_no` and `needs_review_pages` use absolute page numbers, not
+positions within the chunk.
 The page cache key combines the SHA-256 of the image bytes (rendered PNG
 bytes for PDFs), the exact Ollama model name/tag, `mode`, and the
-prompt/layout version. The sidecar key hashes the ordered page cache keys.
+prompt/layout version. The sidecar is keyed by the chunk's ordered page
+cache keys and starting page, so repeated images at different positions
+keep the correct page numbers.
 Repeats reuse the transcription without calling Ollama; moving a
 file doesn't invalidate it. Clear `ocr.cache_dir` to discard cached text or
 force a refresh after replacing a model under the same tag. Large document
 calls may need a longer bus request timeout.
+
+To process a whole document, follow `next_start_page` rather than guessing
+the chunk size:
+
+```python
+async def ocr_sidecars(agent, path):
+    start_page = 1
+    while start_page is not None:
+        reply = await agent.request(
+            agent_type="researcher",
+            operation="ocr_document",
+            args={"path": path, "start_page": start_page},
+        )
+        chunk = reply["result"]
+        if "error" in chunk:
+            raise RuntimeError(chunk["error"])
+        yield chunk["sidecar_path"]
+        start_page = chunk["next_start_page"]
+```
 
 The [GLM-OCR task prompts](https://github.com/zai-org/GLM-OCR/blob/main/glmocr/config.yaml)
 are `Text Recognition:` (`text`, default), `Table Recognition:` (`table`),

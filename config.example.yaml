@@ -70,7 +70,7 @@ ocr:
   model: glm-ocr:q8_0
   dpi: 150
   timeout_s: 180  # per Ollama request, including dispatcher wait and model load
-  max_pages: 20  # per document call; max sparse pages attempted per ingest
+  max_pages: 20  # per document chunk; max sparse pages attempted per ingest
   cache_dir: data/ocr
   text_threshold: 32  # native alphanumeric characters needed to skip OCR
   allowed_roots: []  # absolute directories to allow for local OCR (deny by default)

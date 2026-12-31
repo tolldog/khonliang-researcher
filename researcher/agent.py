@@ -641,14 +641,17 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             ),
             Skill(
                 "ocr_document",
-                "Pass path to a PDF or image directory in an allowed root and optionally mode. "
-                "Returns a summary and JSONL sidecar_path; 1-based page_no and needs_review "
-                "are per page, not per crop. Each page cache key combines the image SHA-256, "
-                "Ollama model name/tag, mode and prompt/layout version; the sidecar key uses "
-                "the ordered page keys. Textless pages remain in the sidecar with needs_review set.",
+                "Pass path to a PDF or image directory in an allowed root, optionally mode "
+                "and 1-based start_page (default 1). Processes up to ocr.max_pages per call. "
+                "Returns start_page, inclusive end_page, next_start_page (null when done), "
+                "truncated (more pages remain), and a JSONL sidecar_path for the chunk. "
+                "Records use absolute page_no and per-page needs_review, including textless pages. "
+                "Page cache keys use image SHA-256, model name/tag, mode and prompt/layout version; "
+                "the sidecar is keyed by ordered page keys and start_page.",
                 {
                     "path": {"type": "string", "required": True},
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
+                    "start_page": {"type": "integer", "minimum": 1, "default": 1},
                 },
             ),
             Skill(
@@ -943,7 +946,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         if not isinstance(mode, str):
             return {"error": "mode must be a string"}
         try:
-            return await ocr.ocr_document(path=path, mode=mode)
+            return await ocr.ocr_document(path=path, mode=mode, start_page=args.get("start_page", 1))
         except (ValueError, OCRError, PermissionError) as exc:
             return {"error": str(exc)}
         except (OSError, RuntimeError) as exc:
