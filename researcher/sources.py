@@ -24,6 +24,7 @@ from typing import Any, Iterable, Optional
 from urllib.parse import urlparse
 
 from researcher.fetcher import FetchResult, extract_arxiv_id, fetch_arxiv, fetch_url
+from researcher.ocr import OCR
 
 logger = logging.getLogger(__name__)
 
@@ -44,7 +45,9 @@ class SourceAdapter:
     def match(self, url: str) -> Optional[SourceMatch]:
         raise NotImplementedError
 
-    async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
+    async def fetch(
+        self, match: SourceMatch, *, readability_fallback: Any = None, ocr: OCR | None = None,
+    ) -> FetchResult:
         raise NotImplementedError
 
 
@@ -64,8 +67,10 @@ class ArxivSource(SourceAdapter):
         arxiv_id = extract_arxiv_id(url)
         return self.for_id(arxiv_id) if arxiv_id else None
 
-    async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
-        return await fetch_arxiv(match.target)
+    async def fetch(
+        self, match: SourceMatch, *, readability_fallback: Any = None, ocr: OCR | None = None,
+    ) -> FetchResult:
+        return await fetch_arxiv(match.target, **({"ocr": ocr} if ocr is not None else {}))
 
 
 _HF_HOSTS = frozenset({"huggingface.co", "www.huggingface.co", "hf.co"})
@@ -107,8 +112,10 @@ class HuggingFacePaperSource(SourceAdapter):
             return None
         return SourceMatch(self, self._arxiv.for_id(arxiv_id).canonical_url, arxiv_id)
 
-    async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
-        return await self._arxiv.fetch(match)
+    async def fetch(
+        self, match: SourceMatch, *, readability_fallback: Any = None, ocr: OCR | None = None,
+    ) -> FetchResult:
+        return await self._arxiv.fetch(match, ocr=ocr)
 
 
 class HuggingFaceCardSource(SourceAdapter):
@@ -129,16 +136,19 @@ class HuggingFaceCardSource(SourceAdapter):
         repo_url = f"https://huggingface.co{prefix}/{owner}/{repo}"
         return SourceMatch(self, repo_url, f"{repo_url}/raw/{rev or 'main'}/README.md")
 
-    async def fetch(self, match: SourceMatch, *, readability_fallback: Any = None) -> FetchResult:
+    async def fetch(
+        self, match: SourceMatch, *, readability_fallback: Any = None, ocr: OCR | None = None,
+    ) -> FetchResult:
+        fetch_options = {"ocr": ocr} if ocr is not None else {}
         try:
-            result = await fetch_url(match.target, readability_fallback=readability_fallback)
+            result = await fetch_url(match.target, readability_fallback=readability_fallback, **fetch_options)
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - no README / gated / other branch
             logger.info(
                 "No README at %s (%s); fetching the repo page", match.target, type(exc).__name__,
             )
-            return await fetch_url(match.canonical_url, readability_fallback=readability_fallback)
+            return await fetch_url(match.canonical_url, readability_fallback=readability_fallback, **fetch_options)
         result.url = match.canonical_url
         result.metadata = {**result.metadata, "source": "huggingface", "readme_url": match.target}
         if not result.title or result.title == "README":

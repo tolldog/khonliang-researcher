@@ -83,6 +83,68 @@ concept_path(start="multi-agent review", end="code review")
 project_landscape(project="developer", detail="brief")
 ```
 
+## OCR for scanned records
+
+Set `ocr.enabled: true` and add the directories containing scans to
+`ocr.allowed_roots` (empty denies all local OCR paths). See `config.example.yaml`
+for the model, DPI, per-request timeout, page limit, cache directory, and
+native-text threshold. PDF ingest keeps native text where a page has at least
+32 alphanumeric characters by default. Sparse pages and local images use OCR;
+a failed or disabled OCR request leaves the native PDF text intact and logs a
+warning. Local PDFs outside the allowed roots get native extraction only.
+The ingest record lists OCR pages in `metadata.ocr_pages`.
+
+Call these skills on `researcher-primary`:
+
+| Skill | Arguments | Returns |
+| --- | --- | --- |
+| `ocr_page` | `path` **or** `image_base64` (raw base64 PNG/JPEG/WebP/etc.); `page_no` is required for PDFs and is 1-based; optional `mode` | Markdown `text`, page number, model/tag, pixel size, seconds, `script_hint`, review flag/reason, and `cached` |
+| `ocr_document` | `path` to a PDF or directory of images; optional `mode` | `sidecar_path` on the server, page counts, `needs_review_pages`, and `truncated` if the configured page limit was reached |
+
+Image directories are read in natural filename order, without recursing.
+The JSONL sidecar has one record per page (`page_no`, `text`, `model`,
+`created_at`, `script_hint`, review flag/reason and page metadata). The cache
+uses the rendered image bytes, model tag, task, and prompt/layout version as
+its key. Repeats reuse the transcription without calling Ollama; moving a
+file doesn't invalidate it. Clear `ocr.cache_dir` to discard cached text or
+force a refresh after replacing a model under the same tag. Large document
+calls may need a longer bus request timeout.
+
+The [GLM-OCR task prompts](https://github.com/zai-org/GLM-OCR/blob/main/glmocr/config.yaml)
+are `Text Recognition:` (`text`, default), `Table Recognition:` (`table`),
+and `Formula Recognition:` (`formula`). The default uses the trained text
+prompt at temperature zero. Since a full-page call can omit the heading, a
+small first block set off by whitespace is read separately. A clear center
+gutter yields left-column-then-right-column order. Tall regions split at
+nearby whitespace, or into bands with 12.5% overlap when no gap is available;
+exact shared lines at a seam are deduplicated. Explicit tables and formulas
+keep their full width. Closely packed headings or complex layouts may still
+require review or individual crops.
+
+`script_hint` (`printed`, `typed`, or `handwritten`) uses line geometry and
+glyph spacing. It is a triage hint, not a reliable handwriting classifier.
+Handwritten or uncertain pages receive `needs_review: true` with a reason,
+and ingested text retains a review note. Always check historical handwriting
+against the scan before relying on it, even if the heuristic didn't flag it.
+
+**Privacy:** With the default loopback dispatcher URL and the locally hosted
+`glm-ocr:q8_0` route, OCR stays on tolltop-ai. There is no cloud or direct
+Ollama fallback; the dispatcher schedules OCR alongside the judge models.
+Use only a trusted local dispatcher route. Treat the local cache and the
+ingested text as sensitive. Base64 skill arguments travel through the bus;
+prefer allowed local paths for private scans.
+
+Run the live evaluation on tolltop-ai with the dispatcher active:
+
+```sh
+.venv/bin/python scripts/ocr_eval.py --config config.yaml
+```
+
+It generates synthetic pages, uses a fresh cache, and reports character error
+rate (CER): printed and typed must each be below 3%; ledger and script are
+report-only. Add `--script-font /path/to/cursive.ttf` if no suitable local
+font is found, and `--show-text` for the reference and transcription.
+
 ## Repository Boundaries
 
 - `khonliang-researcher`: application logic for ingestion, distillation, concept exploration, and researcher agent skills

@@ -39,6 +39,7 @@ from researcher.fetcher import (
     safe_url_ref,
 )
 from researcher.ingest_watcher import IngestWatcherStore
+from researcher.ocr import OCR, fetch_options
 from researcher.open_access import (
     OpenCopy,
     extract_doi,
@@ -471,6 +472,7 @@ class ResearchPipeline:
         self.digest = digest
         self.pool = pool
         self.config = config or {}
+        self.ocr = OCR.from_config(self.config)
         self.event_publisher: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
         # Per-paper distill ownership locks, in the shared knowledge DB so all
         # drainers (embedded worker + on-demand start_distillation + standalone
@@ -540,7 +542,7 @@ class ResearchPipeline:
         # config through so worker-mode URL ingestion matches ingest_paper.
         self.research_pool = ResearchPool()
         self.research_pool.register(
-            PaperFetcher(readability_fallback=_readability_fallback_cfg(self.config))
+            PaperFetcher(readability_fallback=_readability_fallback_cfg(self.config), ocr=self.ocr)
         )
 
         parser_client = pool.get_client("extractor")
@@ -698,7 +700,7 @@ class ResearchPipeline:
         if not pdf_url or len(result.content.split()) >= _LANDING_PAGE_MAX_WORDS:
             return result
         try:
-            pdf = await fetch_url(pdf_url, readability_fallback=readability)
+            pdf = await fetch_url(pdf_url, readability_fallback=readability, **fetch_options(self))
         except asyncio.CancelledError:
             raise
         except Exception as exc:  # noqa: BLE001 - keep the landing page
@@ -713,7 +715,7 @@ class ResearchPipeline:
         pdf.title = result.title or pdf.title
         pdf.metadata = {
             **result.metadata,
-            "content_type": pdf.metadata.get("content_type", ""),
+            **pdf.metadata,
             "pdf_url": pdf_url,
             "landing_url": result.url,
         }
@@ -738,6 +740,7 @@ class ResearchPipeline:
         # config / fetcher block may be absent (__new__ test pipes) or
         # malformed (`fetcher: null`, a bare string); the helpers fail-close.
         readability = _readability_fallback_cfg(config)
+        ocr_options = fetch_options(self)
         # DOI first: extract_arxiv_id matches any NNNN.NNNNN run, so it would
         # misread a DOI such as 10.1109/ISCA59077.2024.00078 as arXiv 9077.2024.
         doi = extract_doi(url)
@@ -767,7 +770,7 @@ class ResearchPipeline:
             if known:
                 return known
             try:
-                result = await source.adapter.fetch(source, readability_fallback=readability)
+                result = await source.adapter.fetch(source, readability_fallback=readability, **ocr_options)
             except asyncio.CancelledError:
                 raise
             except Exception as exc:  # noqa: BLE001 - DOI input: try the publisher page
@@ -782,7 +785,7 @@ class ResearchPipeline:
             direct_url = doi_url if doi_url and not is_http_url(url) else url
             if open_copy and open_copy.url:
                 try:
-                    result = await fetch_url(open_copy.url, readability_fallback=readability)
+                    result = await fetch_url(open_copy.url, readability_fallback=readability, **ocr_options)
                 except asyncio.CancelledError:
                     raise
                 except Exception as exc:  # noqa: BLE001 - fall back to the publisher page
@@ -792,7 +795,7 @@ class ResearchPipeline:
                     )
             if result is None:
                 try:
-                    result = await fetch_url(direct_url, readability_fallback=readability)
+                    result = await fetch_url(direct_url, readability_fallback=readability, **ocr_options)
                 except FetchBlockedError as blocked:
                     page_doi, page_arxiv = extract_page_identifiers(blocked.page_html)
                     if not _recovered and (page_arxiv or (page_doi and page_doi != doi)):
@@ -1004,7 +1007,7 @@ class ResearchPipeline:
         fmt = _detect_format("", content_type)
         if fmt == ContentFormat.PDF:
             fmt = ContentFormat.TEXT
-        extracted_title, content = _convert(b"", body, fmt)
+        extracted_title, content = _convert(body, fmt)
         if not content.strip():
             logger.warning("Body for %s had no extractable text", safe_ref)
             return None

@@ -39,6 +39,7 @@ from researcher.ingest_jobs import (
     run_ingest_job,
 )
 from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
+from researcher.ocr import OCRError, fetch_options
 
 logger = logging.getLogger(__name__)
 
@@ -626,6 +627,27 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 since="0.4.0",
             ),
             Skill(
+                "ocr_page",
+                "Transcribe one image or 1-based PDF page to Markdown; returns "
+                "model, dimensions, script_hint and a handwriting review flag. "
+                "Provide exactly one of path or image_base64.",
+                {
+                    "path": {"type": "string"},
+                    "image_base64": {"type": "string"},
+                    "page_no": {"type": "integer"},
+                    "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
+                },
+            ),
+            Skill(
+                "ocr_document",
+                "Transcribe a PDF or image directory from an allowed local root. "
+                "Returns a summary and a cached JSONL sidecar path.",
+                {
+                    "path": {"type": "string", "required": True},
+                    "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
+                },
+            ),
+            Skill(
                 "ingest_file_async",
                 "Schedule a local-file ingest as a background job. "
                 "Returns {job_id, accepted_at} immediately; progress "
@@ -887,6 +909,41 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         registry = await _get_ingest_registry(self)
         stopped = await registry.stop(watcher_id)
         return {"watcher_id": watcher_id, "stopped": stopped}
+
+    async def handle_ocr_page(self, args):
+        ocr = getattr(pipeline, "ocr", None)
+        if ocr is None:
+            return {"error": "OCR is disabled"}
+        path, image = args.get("path"), args.get("image_base64")
+        mode = args.get("mode", "text")
+        if path is not None and (not isinstance(path, str) or not path.strip()):
+            return {"error": "path must be a non-empty string"}
+        if image is not None and (not isinstance(image, str) or not image):
+            return {"error": "image_base64 must be a non-empty string"}
+        if not isinstance(mode, str):
+            return {"error": "mode must be a string"}
+        try:
+            return await ocr.ocr_page(path=path, image_base64=image, page_no=args.get("page_no"), mode=mode)
+        except (ValueError, OCRError, PermissionError) as exc:
+            return {"error": str(exc)}
+        except (OSError, RuntimeError) as exc:
+            return {"error": f"OCR input could not be read ({type(exc).__name__})"}
+
+    async def handle_ocr_document(self, args):
+        ocr = getattr(pipeline, "ocr", None)
+        if ocr is None:
+            return {"error": "OCR is disabled"}
+        path, mode = args.get("path"), args.get("mode", "text")
+        if not isinstance(path, str) or not path.strip():
+            return {"error": "path must be a non-empty string"}
+        if not isinstance(mode, str):
+            return {"error": "mode must be a string"}
+        try:
+            return await ocr.ocr_document(path=path, mode=mode)
+        except (ValueError, OCRError, PermissionError) as exc:
+            return {"error": str(exc)}
+        except (OSError, RuntimeError) as exc:
+            return {"error": f"OCR input could not be read ({type(exc).__name__})"}
 
     async def handle_stage_payload(self, args):
         return await stage_payload(self, args)
@@ -1238,7 +1295,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         async def work(progress):
             from researcher.fetcher import fetch_file
             await progress("distilling", progress_pct=20)
-            result = await fetch_file(path)
+            result = await fetch_file(path, **fetch_options(pipeline))
             if not result.content.strip():
                 # Empty extracted text means there is no entry_id to
                 # hand back. ``run_ingest_job`` would otherwise mark
@@ -1622,6 +1679,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     agent._handlers["list_ingest_watchers"] = MethodType(handle_list_ingest_watchers, agent)
     agent._handlers["stop_ingest_watcher"] = MethodType(handle_stop_ingest_watcher, agent)
     agent._handlers["stage_payload"] = MethodType(handle_stage_payload, agent)
+    agent._handlers["ocr_page"] = MethodType(handle_ocr_page, agent)
+    agent._handlers["ocr_document"] = MethodType(handle_ocr_document, agent)
     agent._handlers["ingest_from_artifact"] = MethodType(handle_ingest_from_artifact, agent)
     agent._handlers["ask_librarian"] = MethodType(handle_ask_librarian, agent)
     agent._handlers["ingest_url_with_body"] = MethodType(handle_ingest_url_with_body, agent)

@@ -25,6 +25,7 @@ import sys
 import click
 
 from researcher.pipeline import create_pipeline
+from researcher.ocr import fetch_options
 
 
 def _run(coro):
@@ -115,7 +116,7 @@ def fetch_list(ctx, url, auto_fetch, max_papers):
 @click.argument("path")
 @click.pass_context
 def ingest_file(ctx, path):
-    """Ingest a local file (PDF, HTML, Markdown, or text)."""
+    """Ingest a local file (PDF, image, HTML, Markdown, or text)."""
     from researcher.fetcher import fetch_file
 
     pipeline = _get_pipeline(ctx)
@@ -124,7 +125,7 @@ def ingest_file(ctx, path):
         import hashlib
         from khonliang.knowledge.store import KnowledgeEntry, Tier, EntryStatus
 
-        result = await fetch_file(path)
+        result = await fetch_file(path, **fetch_options(pipeline))
         if not result.content.strip():
             click.echo(f"No text content extracted from: {path}", err=True)
             sys.exit(1)
