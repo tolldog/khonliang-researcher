@@ -124,6 +124,11 @@ To process a whole document, follow `next_start_page` rather than guessing
 the chunk size:
 
 ```python
+# The default bus request timeout (30 s) is far too short: each chunk makes
+# one GPU call per page, each allowed up to ocr.timeout_s (180 s by default).
+CHUNK_TIMEOUT_S = 20 * 180  # ocr.max_pages * ocr.timeout_s
+
+
 async def ocr_sidecars(agent, path):
     start_page = 1
     while start_page is not None:
@@ -131,6 +136,7 @@ async def ocr_sidecars(agent, path):
             agent_type="researcher",
             operation="ocr_document",
             args={"path": path, "start_page": start_page},
+            timeout=CHUNK_TIMEOUT_S,
         )
         chunk = reply["result"]
         if "error" in chunk:
