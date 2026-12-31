@@ -494,34 +494,49 @@ class OCR:
         _, result, _ = await self._recognize(image, "text")
         return result
 
-    def _document_sources(self, path: str | Path) -> tuple[Path, list[Path] | None, int]:
+    def _document_sources(self, path: str | Path, start_page: int) -> tuple[Path, list[Path] | None, int]:
         source = self.resolve_input(path)
+        pages = None
         if source.is_dir():
             pages = sorted((p for p in source.iterdir() if p.suffix.lower() in IMAGE_SUFFIXES),
                            key=lambda p: ([int(s) if s.isdecimal() else s.casefold()
                                            for s in re.split(r"(\d+)", p.name)], p.name))
-            return source, [self._input_file(page) for page in pages[:self.max_pages]], len(pages)
-        if source.suffix.lower() != ".pdf" or not source.is_file():
+            total = len(pages)
+        elif source.suffix.lower() == ".pdf" and source.is_file():
+            total = _pdf_count(source)
+        else:
             raise ValueError("ocr_document requires a PDF or a directory of images")
-        return source, None, _pdf_count(source)
-
-    async def ocr_document(self, *, path: str | Path, mode: Mode = "text") -> dict:
-        """Write a content-addressed JSONL sidecar in page order."""
-        _mode(mode)
-        pdf, images, total = await asyncio.to_thread(self._document_sources, path)
         if not total:
             raise ValueError("OCR document has no pages")
+        if start_page > total:
+            raise ValueError(f"start_page must be between 1 and {total}")
+        if pages is not None:
+            start = start_page - 1
+            pages = [self._input_file(pages[i]) for i in range(start, min(total, start + self.max_pages))]
+        return source, pages, total
+
+    async def ocr_document(self, *, path: str | Path, mode: Mode = "text", start_page: int = 1) -> dict:
+        """Write a JSONL sidecar for a chunk starting at a 1-based page."""
+        _mode(mode)
+        if type(start_page) is not int or start_page < 1:
+            raise ValueError("start_page must be a positive integer")
+        pdf, images, total = await asyncio.to_thread(self._document_sources, path, start_page)
+        end_page = min(total, start_page + self.max_pages - 1)
         rows, keys, cached_pages = [], [], 0
-        for page_no in range(1, min(total, self.max_pages) + 1):
+        for page_no in range(start_page, end_page + 1):
             if images is None:
                 image = await asyncio.to_thread(_render_pdf, pdf, page_no, self.dpi)
             else:
-                image = await asyncio.to_thread(images[page_no - 1].read_bytes)
+                image = await asyncio.to_thread(images[page_no - start_page].read_bytes)
             key, record, cached = await self._recognize(image, mode)
             keys.append(key)
             rows.append({"page_no": page_no, **record})
             cached_pages += cached
         document_key = hashlib.sha256("\n".join(keys).encode()).hexdigest()
+        # Chunks with identical images can have different absolute page
+        # numbers. Keep the existing filename for chunks starting at page 1.
+        if start_page != 1:
+            document_key = f"{document_key}-{start_page}"
         sidecar = self.cache_dir / "documents" / f"{document_key}.jsonl"
 
         def write_sidecar() -> None:
@@ -531,7 +546,9 @@ class OCR:
         await asyncio.to_thread(write_sidecar)
         return {"sidecar_path": str(sidecar), "total_pages": total, "processed_pages": len(rows),
                 "cached_pages": cached_pages, "needs_review_pages": [r["page_no"] for r in rows if r["needs_review"]],
-                "truncated": len(rows) < total}
+                "start_page": start_page, "end_page": end_page,
+                "next_start_page": end_page + 1 if end_page < total else None,
+                "truncated": end_page < total}
 
 
 def fetch_options(pipeline) -> dict:
