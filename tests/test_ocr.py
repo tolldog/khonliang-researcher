@@ -8,10 +8,11 @@ from types import MethodType, SimpleNamespace
 import fitz
 import pytest
 from PIL import Image, ImageDraw
+from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR
+from researcher.ocr import OCR, OCRError
 
 
 class Reply:
@@ -74,9 +75,14 @@ def backend(monkeypatch):
     return FakeOllama(monkeypatch)
 
 
-def page_image(*, irregular=False, layout=False):
+def page_image(*, irregular=False, layout=False, ruled=False):
     canvas = Image.new("L", (600, 560), "white")
     draw = ImageDraw.Draw(canvas)
+    if ruled:
+        for x in (15, 250, 400, 585):
+            draw.line((x, 25, x, 530), fill=0, width=3)
+        for y in (25, 200, 365, 530):
+            draw.line((15, y, 585, y), fill=0, width=3)
     if irregular:
         draw.line([(22, 80), (65, 146), (96, 88), (130, 162), (222, 104)], fill=0, width=9)
     elif layout:
@@ -85,8 +91,13 @@ def page_image(*, irregular=False, layout=False):
         for y in range(133, 330, 27):
             draw.rectangle((34, y, 219, y + 10), fill=0)
             draw.rectangle((332, y, 550, y + 10), fill=0)
+    elif ruled:
+        for y in (62, 231, 401):
+            for x in (38, 51, 61, 77, 86, 110, 281, 292, 306, 459, 475, 490, 499):
+                draw.rectangle((x, y, x + 6, y + 11), fill=0)
     else:
-        for y in (75, 95, 115):
+        # Three lines at one pitch, with small, regular line spacing.
+        for y in (75, 90, 105):
             for x in range(58, 180, 11):
                 draw.rectangle((x, y, x + 6, y + 11), fill=0)
     buf = io.BytesIO()
@@ -128,6 +139,36 @@ async def test_page_skill_preserves_heading_and_column_order(tmp_path, backend):
     assert result["page_size"] == {"width": 600, "height": 560, "unit": "px"}
     assert {"ocr_page", "ocr_document"} <= {skill.name for skill in agent.register_skills()}
     assert {mode for _, mode, _ in backend.calls} == {"Text Recognition:"}
+
+
+@pytest.mark.asyncio
+async def test_empty_tile_does_not_discard_page_but_empty_page_is_retryable(tmp_path, backend):
+    service = OCR(cache_dir=tmp_path / "cache")
+    data = base64.b64encode(page_image(layout=True)).decode()
+    backend.answer = lambda image: ""
+    with pytest.raises(OCRError, match="empty text for every region"):
+        await service.ocr_page(image_base64=data)
+
+    backend.answer = lambda image: "County Register" if image.height < 100 else (
+        "" if image.width < 220 else "Right column entry"
+    )
+    result = await service.ocr_page(image_base64=data)
+    assert not result["cached"]
+    assert result["text"] == "County Register\n\nRight column entry"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["text", "table"])
+async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, mode):
+    service = OCR(cache_dir=tmp_path / "cache")
+    printed = await service.ocr_page(
+        image_base64=base64.b64encode(page_image(ruled=True)).decode(), mode=mode,
+    )
+    handwritten = await service.ocr_page(
+        image_base64=base64.b64encode(page_image(ruled=True, irregular=True)).decode(), mode=mode,
+    )
+    assert printed["script_hint"] == "printed" and not printed["needs_review"]
+    assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
 
 
 @pytest.mark.asyncio
@@ -233,7 +274,9 @@ async def test_web_scanned_pdf_uses_ocr_before_no_content_rejection(tmp_path, ba
     service = OCR(cache_dir=tmp_path / "cache")
     result = await fetch_url(url, ocr=service)
     assert result.content == "Recognized original text"
-    assert result.metadata["ocr_pages"][0]["script_hint"] == "typed"
+    page, = result.metadata["ocr_pages"]
+    assert page["source"] == "ocr" and page["page_no"] == 1
+    assert len(backend.calls) == 1
 
 
 @pytest.mark.asyncio
@@ -252,6 +295,31 @@ async def test_existing_pdf_fallback_logs_and_keeps_sparse_native_text(tmp_path,
     backend.status = 200
     recovered = await fetch_file(str(pdf), ocr=service)
     assert "Recognized original text" in recovered.content  # failed requests weren't cached
+
+
+@pytest.mark.asyncio
+async def test_native_render_exception_surfaces_on_skills_and_falls_back_for_ingest(
+    tmp_path, backend, monkeypatch, caplog,
+):
+    class NativeRenderError(Exception):
+        """Stand-in for the native exception, not a RuntimeError subclass."""
+
+    def broken_pixmap(*args, **kwargs):
+        raise NativeRenderError("internal backend detail")
+
+    pdf = tmp_path / "broken-render.pdf"
+    write_pdf(pdf)
+    monkeypatch.setattr(mupdf, "FzErrorBase", NativeRenderError)
+    monkeypatch.setattr(fitz.Page, "get_pixmap", broken_pixmap)
+    service = OCR(cache_dir=tmp_path / "cache", allowed_roots=[tmp_path])
+    agent = make_agent(service)
+    page = await agent._handlers["ocr_page"]({"path": str(pdf), "page_no": 1})
+    document = await agent._handlers["ocr_document"]({"path": str(pdf)})
+    assert page == document == {"error": "Could not render PDF page 1 (NativeRenderError)"}
+    result = await fetch_file(str(pdf), ocr=service)
+    assert result.content.strip() == "17"
+    assert "OCR failed for PDF page 1" in caplog.text
+    assert not backend.calls
 
 
 @pytest.mark.asyncio

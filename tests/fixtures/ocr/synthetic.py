@@ -114,7 +114,7 @@ def make_samples(folder: Path, script_font: Path | None = None) -> list[Sample]:
         )
         with fitz.open() as doc:
             page = doc.new_page(width=612, height=792)
-            page.insert_font(fontname="Hand", fontfile=script_font)
+            page.insert_font(fontname="Hand", fontfile=str(script_font))
             for i, note in enumerate(notes):
                 start = fitz.Point(65 + (i % 2) * 11, 125 + i * 41)
                 page.insert_text(start, note, fontname="Hand", fontsize=19 + i % 3,

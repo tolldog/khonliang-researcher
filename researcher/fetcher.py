@@ -889,10 +889,21 @@ def _read_local_pdf(path: Path, ocr: OCR | None) -> tuple[bytes, OCR | None]:
     return path.read_bytes(), ocr
 
 
+def _resolve_existing_file(path: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.exists():
+        raise FileNotFoundError(f"File not found: {path}")
+    return resolved
+
+
+def _read_local_text(path: Path, fmt: ContentFormat) -> tuple[str, str]:
+    return _convert(path.read_text(errors="replace"), fmt)
+
+
 async def fetch_file(path: str, *, ocr: OCR | None = None) -> FetchResult:
     """Read a local file (PDF, image, Markdown, text, HTML) off the event loop."""
     p = Path(path)
-    resolved = await asyncio.to_thread(p.resolve)
+    resolved = await asyncio.to_thread(_resolve_existing_file, p)
     metadata = {"source": "file", "path": str(resolved)}
     fmt = _detect_format(path, "")
     title = ""
@@ -914,8 +925,7 @@ async def fetch_file(path: str, *, ocr: OCR | None = None) -> FetchResult:
                 if content:
                     metadata["ocr_pages"] = [_ocr_provenance(1, result)]
     else:
-        text = await asyncio.to_thread(p.read_text, errors="replace")
-        title, content = _convert(text, fmt)
+        title, content = await asyncio.to_thread(_read_local_text, resolved, fmt)
 
     return FetchResult(
         url=f"file://{resolved}", title=title or p.stem, content=content,

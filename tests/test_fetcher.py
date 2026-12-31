@@ -1,4 +1,5 @@
 import asyncio
+import threading
 
 import pytest
 
@@ -20,21 +21,37 @@ LINKEDIN_INTERSTITIAL = """
 
 
 @pytest.mark.asyncio
-async def test_fetch_file_reads_local_file_off_the_loop(tmp_path):
-    # fetch_file now runs the blocking read+convert via asyncio.to_thread
-    # (fr_researcher_e32d9bb7); the end-to-end result must be unchanged.
-    f = tmp_path / "note.md"
-    f.write_text("# Title\n\nthe body text")
+async def test_fetch_file_reads_local_file_off_the_loop(tmp_path, monkeypatch):
+    f = tmp_path / "note.html"
+    f.write_text("<title>Title</title><article>the body text</article>")
+    loop_thread = threading.get_ident()
+    read_threads = []
+    read_text, convert = type(f).read_text, fetcher._convert
+
+    def track_read(path, *args, **kwargs):
+        if path == f.resolve():
+            read_threads.append(threading.get_ident())
+        return read_text(path, *args, **kwargs)
+
+    def track_convert(text, fmt):
+        assert read_threads == [threading.get_ident()]
+        assert threading.get_ident() != loop_thread
+        return convert(text, fmt)
+
+    monkeypatch.setattr(type(f), "read_text", track_read)
+    monkeypatch.setattr(fetcher, "_convert", track_convert)
     result = await fetcher.fetch_file(str(f))
-    assert result.format == ContentFormat.MARKDOWN
-    assert "the body text" in result.content
+    assert result.format == ContentFormat.HTML
+    assert result.title == "Title"
+    assert result.content == "the body text"
     assert result.url.startswith("file://")
 
 
 @pytest.mark.asyncio
-async def test_fetch_file_missing_raises_filenotfound(tmp_path):
-    with pytest.raises(FileNotFoundError):
-        await fetcher.fetch_file(str(tmp_path / "nope.md"))
+@pytest.mark.parametrize("name", ["nope.md", "nope.png", "nope.pdf"])
+async def test_fetch_file_missing_raises_filenotfound(tmp_path, name):
+    with pytest.raises(FileNotFoundError, match=f"File not found: .*{name}"):
+        await fetcher.fetch_file(str(tmp_path / name))
 
 
 def test_detect_format_pdf_url_served_as_html_is_html():

@@ -25,6 +25,7 @@ from typing import Literal
 import aiohttp
 import fitz
 from PIL import Image, ImageOps
+from pymupdf import mupdf
 
 Mode = Literal["text", "table", "formula"]
 PROMPTS = {
@@ -33,7 +34,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "1"
+PROMPT_VERSION = "2"
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
 _MAX_PIXELS = 40_000_000
@@ -81,10 +82,13 @@ def _render(page: fitz.Page, dpi: int) -> bytes:
 
 
 def _render_pdf(source: bytes | Path, page_no: int, dpi: int) -> bytes:
-    with PDF_LOCK, _open_pdf(source) as doc:
-        if page_no > len(doc):
-            raise ValueError(f"page_no exceeds the PDF's {len(doc)} pages")
-        return _render(doc[page_no - 1], dpi)
+    try:
+        with PDF_LOCK, _open_pdf(source) as doc:
+            if page_no > len(doc):
+                raise ValueError(f"page_no exceeds the PDF's {len(doc)} pages")
+            return _render(doc[page_no - 1], dpi)
+    except (mupdf.FzErrorBase, fitz.FileDataError) as exc:
+        raise OCRError(f"Could not render PDF page {page_no} ({type(exc).__name__})") from None
 
 
 def _open_pdf(source: bytes | Path) -> fitz.Document:
@@ -92,8 +96,11 @@ def _open_pdf(source: bytes | Path) -> fitz.Document:
 
 
 def _pdf_count(path: Path) -> int:
-    with PDF_LOCK, _open_pdf(path) as doc:
-        return len(doc)
+    try:
+        with PDF_LOCK, _open_pdf(path) as doc:
+            return len(doc)
+    except (mupdf.FzErrorBase, fitz.FileDataError) as exc:
+        raise OCRError(f"Could not open PDF for OCR ({type(exc).__name__})") from None
 
 
 def _runs(values: list[int], *, ink: bool = True) -> list[tuple[int, int]]:
@@ -112,6 +119,24 @@ def _runs(values: list[int], *, ink: bool = True) -> list[tuple[int, int]]:
     return runs
 
 
+def _remove_grid(mask: Image.Image) -> bool:
+    """Remove table ruling from a private mask, leaving model crops unchanged."""
+    width, height = mask.size
+    # A ruling spans most of the content; ordinary characters, long ascenders,
+    # and underlines alone do not form a two-axis grid.
+    columns = mask.resize((width, 1), Image.Resampling.BOX)
+    rows = mask.resize((1, height), Image.Resampling.BOX)
+    xs = _runs([value >= 179 for value in columns.tobytes()])
+    ys = _runs([value >= 179 for value in rows.tobytes()])
+    if len(xs) < 2 or len(ys) < 2:
+        return False
+    for left, right in xs:
+        mask.paste(0, (left, 0, right, height))
+    for top, bottom in ys:
+        mask.paste(0, (0, top, width, bottom))
+    return True
+
+
 def _script_hint(masks: list[Image.Image]) -> str:
     """Use baseline regularity and recurring glyph pitch, not model prose.
 
@@ -119,7 +144,9 @@ def _script_hint(masks: list[Image.Image]) -> str:
     not a handwriting detector (e.g. neat penmanship can resemble type).
     """
     lines = []
+    ruled = False
     for mask in masks:
+        ruled |= _remove_grid(mask)
         _, ys = mask.getprojection()
         for top, bottom in _runs(ys):
             if bottom - top >= 3:
@@ -136,7 +163,7 @@ def _script_hint(masks: list[Image.Image]) -> str:
     for _, glyphs in lines:
         starts.extend(b[0] - a[0] for a, b in zip(glyphs, glyphs[1:]))
     pitches = [gap for gap in starts if height * 0.45 <= gap <= height * 1.2]
-    if len(pitches) >= 8:
+    if not ruled and len(pitches) >= 8:
         pitch = median(pitches)
         if sum(abs(gap - pitch) <= max(1, pitch * 0.12) for gap in pitches) / len(pitches) >= 0.82:
             return "typed"
@@ -180,9 +207,17 @@ def _tiles(data: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
         _, ys = mask.getprojection()
         # Recognize a small, isolated first block separately, before the body.
         # GLM-OCR can omit titles when given a single crop of title + body.
-        heading_gap = next(((a, b) for a, b in _runs(ys, ink=False)
-                            if top < a <= top + 0.12 * ink_width and b < bottom
-                            and b - a >= max(5, 0.017 * ink_width)), None)
+        gaps = [(a, b) for a, b in _runs(ys, ink=False) if top < a and b < bottom and b - a >= 3]
+        heading_gap = None
+        for i, (a, b) in enumerate(gaps):
+            if a > top + 0.12 * ink_width:
+                break
+            if b - a < max(5, 0.017 * ink_width, 0.65 * (a - top)):
+                continue
+            following = gaps[i + 1:]
+            if not following or b - a >= 1.5 * median(end - start for start, end in following):
+                heading_gap = a, b
+                break
         if heading_gap:
             a, body_top = heading_gap
             heading = left, top, right, a
@@ -195,7 +230,8 @@ def _tiles(data: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
         gutter = max(((a, b) for a, b in _runs(xs, ink=False)
                       if a >= 0.30 * ink_width and b <= 0.70 * ink_width),
                      key=lambda run: run[1] - run[0], default=None)
-        if gutter and gutter[1] - gutter[0] >= 0.025 * ink_width:
+        # Repeated glyph spacing in a narrow monospaced form isn't a gutter.
+        if gutter and gutter[1] - gutter[0] >= max(0.025 * ink_width, 0.018 * width):
             a, b = gutter
             regions = [(left, body_top, left + a, bottom), (left + b, body_top, right, bottom)]
     script = _script_hint([mask.crop(box) for box in regions])
@@ -356,12 +392,14 @@ class OCR:
             parts: list[str] = []
             if tiles:
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+                previous_tile_has_text = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     for encoded, overlaps in tiles:
                         text = await self._generate(session, encoded, mode)
-                        if not text:
-                            raise OCRError("OCR backend returned empty text for a nonblank region")
-                        _join_tiles(parts, text, overlaps)
+                        _join_tiles(parts, text, overlaps and previous_tile_has_text)
+                        previous_tile_has_text = bool(text)
+                if not parts:
+                    raise OCRError("OCR backend returned empty text for every region of a nonblank page")
             needs_review = script == "handwritten"
             record = {
                 "text": "\n\n".join(parts), "model": self.model,

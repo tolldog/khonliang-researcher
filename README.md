@@ -98,14 +98,18 @@ Call these skills on `researcher-primary`:
 
 | Skill | Arguments | Returns |
 | --- | --- | --- |
-| `ocr_page` | `path` **or** `image_base64` (raw base64 PNG/JPEG/WebP/etc.); `page_no` is required for PDFs and is 1-based; optional `mode` | Markdown `text`, page number, model/tag, pixel size, seconds, `script_hint`, review flag/reason, and `cached` |
-| `ocr_document` | `path` to a PDF or directory of images; optional `mode` | `sidecar_path` on the server, page counts, `needs_review_pages`, and `truncated` if the configured page limit was reached |
+| `ocr_page` | PDF: `path` and 1-based `page_no`. Image: `path` **or** `image_base64` (raw base64 PNG/JPEG/WebP/etc.), no `page_no`. Optional `mode` for either. | Markdown `text`, `page_no`, model/tag, pixel size, seconds, `script_hint`, `needs_review`, `review_reason` when flagged, and `cached` |
+| `ocr_document` | `path` to a PDF or directory of images; optional `mode`. Do not pass `page_no` or `image_base64`. | `sidecar_path` on the server, page counts, `needs_review_pages`, and `truncated` if the configured page limit was reached |
 
 Image directories are read in natural filename order, without recursing.
 The JSONL sidecar has one record per page (`page_no`, `text`, `model`,
-`created_at`, `script_hint`, review flag/reason and page metadata). The cache
-uses the rendered image bytes, model tag, task, and prompt/layout version as
-its key. Repeats reuse the transcription without calling Ollama; moving a
+`created_at`, `script_hint`, `needs_review`, optional `review_reason`, and
+page metadata). `needs_review` applies to the **whole page**, not to an OCR
+crop; `needs_review_pages` lists the corresponding 1-based page numbers.
+The page cache key combines the SHA-256 of the image bytes (rendered PNG
+bytes for PDFs), the exact Ollama model name/tag, `mode`, and the
+prompt/layout version. The sidecar key hashes the ordered page cache keys.
+Repeats reuse the transcription without calling Ollama; moving a
 file doesn't invalidate it. Clear `ocr.cache_dir` to discard cached text or
 force a refresh after replacing a model under the same tag. Large document
 calls may need a longer bus request timeout.
@@ -142,8 +146,10 @@ Run the live evaluation on tolltop-ai with the dispatcher active:
 
 It generates synthetic pages, uses a fresh cache, and reports character error
 rate (CER): printed and typed must each be below 3%; ledger and script are
-report-only. Add `--script-font /path/to/cursive.ttf` if no suitable local
-font is found, and `--show-text` for the reference and transcription.
+report-only. Script pages use the bundled [Pacifico](https://github.com/googlefonts/Pacifico)
+SIL Open Font License fixture; no system script font is needed. Use
+`--script-font /path/to/cursive.ttf` to override it or `--show-text` for the
+reference and transcription.
 
 ## Repository Boundaries
 

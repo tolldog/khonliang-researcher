@@ -14,12 +14,7 @@ from researcher.ocr import OCR, OCRError
 
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "fixtures" / "ocr" / "synthetic.py"
-SCRIPT_FONTS = (
-    Path("/usr/share/fonts/truetype/dancingscript/DancingScript-Regular.ttf"),
-    Path("/usr/share/fonts/truetype/pacifico/Pacifico-Regular.ttf"),
-    Path("/usr/share/fonts/opentype/urw-base35/Z003-MediumItalic.otf"),
-    Path("/System/Library/Fonts/Supplemental/Bradley Hand Bold.ttf"),
-)
+SCRIPT_FONT = FIXTURES.parent / "pacifico" / "Pacifico-Regular.ttf"
 GATED = {"printed", "typed"}
 
 
@@ -54,8 +49,8 @@ async def evaluate(args: argparse.Namespace) -> int:
         options["url"] = args.url
     if args.model:
         options["model"] = args.model
-    font = args.script_font or next((p for p in SCRIPT_FONTS if p.is_file()), None)
-    if font is not None and not font.is_file():
+    font = args.script_font or SCRIPT_FONT
+    if not font.is_file():
         raise SystemExit(f"Script font not found: {font}")
 
     success = True
@@ -85,8 +80,6 @@ async def evaluate(args: argparse.Namespace) -> int:
                   f"review={result['needs_review']}", flush=True)
             if args.show_text:
                 print(f"Reference:\n{ref}\nOCR:\n{predicted}", flush=True)
-        if font is None:
-            print("handwriting  SKIP (no script font; pass --script-font)")
     return 0 if success else 1
 
 
