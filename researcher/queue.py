@@ -15,6 +15,7 @@ from khonliang.research.base import BaseResearcher
 from khonliang.research.models import ResearchResult, ResearchTask
 
 from researcher.fetcher import fetch_arxiv, fetch_url, extract_arxiv_id
+from researcher.ocr import OCR
 from researcher.parser import parse_paper_list
 
 logger = logging.getLogger(__name__)
@@ -27,11 +28,12 @@ class PaperFetcher(BaseResearcher):
     capabilities = ["fetch_paper"]
     max_concurrent = 5
 
-    def __init__(self, readability_fallback=None):
+    def __init__(self, readability_fallback=None, *, ocr: OCR | None = None):
         super().__init__()
         # Same opt-in readability-proxy fallback as pipeline.ingest_paper, so
         # worker-mode URL ingestion behaves consistently with server/CLI ingest.
         self._readability_fallback = readability_fallback
+        self._ocr_options = {"ocr": ocr} if ocr is not None else {}
 
     async def research(self, task: ResearchTask) -> ResearchResult:
         url = task.query
@@ -39,10 +41,10 @@ class PaperFetcher(BaseResearcher):
         # Use arxiv-specific fetcher if applicable
         arxiv_id = extract_arxiv_id(url)
         if arxiv_id:
-            result = await fetch_arxiv(url)
+            result = await fetch_arxiv(url, **self._ocr_options)
         else:
             result = await fetch_url(
-                url, readability_fallback=self._readability_fallback,
+                url, readability_fallback=self._readability_fallback, **self._ocr_options,
             )
 
         return ResearchResult(

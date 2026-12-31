@@ -21,6 +21,7 @@ from khonliang.knowledge.store import Tier, EntryStatus
 from khonliang.mcp import KhonliangMCPServer, compact_list, compact_entry, truncate, brief_or_full, format_response
 
 from researcher.pipeline import create_pipeline, ResearchPipeline
+from researcher.ocr import fetch_options
 
 logger = logging.getLogger(__name__)
 
@@ -370,14 +371,14 @@ Most tools accept detail="compact|brief|full":
 
     @mcp.tool()
     async def ingest_file(path: str) -> str:
-        """Ingest a local file (PDF, HTML, Markdown, or text).
+        """Ingest a local file (PDF, image, HTML, Markdown, or text).
 
         Reads the file, auto-detects format, extracts text, and stores it.
         Returns the entry ID for later distillation.
         """
         from researcher.fetcher import fetch_file
         try:
-            result = await fetch_file(path)
+            result = await fetch_file(path, **fetch_options(pipeline))
             if not result.content.strip():
                 return f"No text content extracted from: {path}"
 

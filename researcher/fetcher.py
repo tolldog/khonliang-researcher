@@ -17,11 +17,14 @@ import re
 import time
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Optional
 from urllib.parse import urljoin, urlparse
 
 import aiohttp
 from bs4 import BeautifulSoup
+
+from researcher.ocr import DEFAULT_TEXT_THRESHOLD, IMAGE_SUFFIXES, OCR, PDF_LOCK
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +32,7 @@ logger = logging.getLogger(__name__)
 class ContentFormat(str, Enum):
     HTML = "html"
     PDF = "pdf"
+    IMAGE = "image"
     MARKDOWN = "markdown"
     TEXT = "text"
     UNKNOWN = "unknown"
@@ -430,22 +434,69 @@ def _html_to_text(html: str) -> tuple[str, str]:
     return title, text
 
 
-def _pdf_to_text(pdf_bytes: bytes) -> tuple[str, str]:
-    """Extract text from PDF bytes. Returns (title, body_text)."""
-    import fitz  # PyMuPDF
+def _pdf_text_layers(pdf_bytes: bytes, threshold: int) -> tuple[str, list[str], list[int]]:
+    import fitz
 
-    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
-    title = doc.metadata.get("title", "") or ""
+    with PDF_LOCK, fitz.open(stream=pdf_bytes, filetype="pdf") as doc:
+        title = doc.metadata.get("title", "") or ""
+        pages = [page.get_text("text") for page in doc]
+    sparse = [i for i, text in enumerate(pages, start=1) if _below_threshold(text, threshold)]
+    return title, pages, sparse
 
-    pages = []
-    for page in doc:
-        text = page.get_text("text")
-        if text.strip():
-            pages.append(text)
-    doc.close()
 
-    body = "\n\n".join(pages)
-    body = re.sub(r"\n{3,}", "\n\n", body)
+def _below_threshold(text: str, threshold: int) -> bool:
+    for char in text:
+        if char.isalnum():
+            threshold -= 1
+            if threshold == 0:
+                return False
+    return True
+
+
+def _join_pdf_pages(pages: list[str]) -> str:
+    return re.sub(r"\n{3,}", "\n\n", "\n\n".join(text for text in pages if text.strip()))
+
+
+def _ocr_provenance(page_no: int, result: dict) -> dict:
+    info = {
+        "page_no": page_no, "source": "ocr", "model": result["model"],
+        "script_hint": result["script_hint"], "needs_review": result["needs_review"],
+    }
+    if result["needs_review"]:
+        info["review_reason"] = result["review_reason"]
+    return info
+
+
+def _ocr_text(result: dict) -> str:
+    text = result["text"]
+    if text and result["needs_review"]:
+        return f"{text}\n\n> OCR transcription: needs human review against the original image."
+    return text
+
+
+async def _pdf_to_text(pdf_bytes: bytes, ocr: OCR | None) -> tuple[str, str, dict]:
+    """Keep native text where available; replace only sparse pages with OCR."""
+    threshold = ocr.text_threshold if ocr is not None else DEFAULT_TEXT_THRESHOLD
+    title, pages, sparse = await asyncio.to_thread(_pdf_text_layers, pdf_bytes, threshold)
+    provenance = []
+    limit = min(len(sparse), ocr.max_pages) if ocr is not None else 0
+    if ocr is not None:
+        for i in sparse[:limit]:
+            try:
+                result = await ocr.ocr_pdf_bytes(pdf_bytes, i)
+            except (OSError, RuntimeError, ValueError) as exc:
+                logger.warning("OCR failed for PDF page %d (%s); keeping text layer", i, type(exc).__name__)
+                continue
+            if result["text"]:
+                pages[i - 1] = _ocr_text(result)
+                provenance.append(_ocr_provenance(i, result))
+    if len(sparse) > limit:
+        logger.warning(
+            "Keeping text layer on %d sparse PDF page(s): %s",
+            len(sparse) - limit, "OCR disabled or not allowed" if ocr is None else "OCR page limit reached",
+        )
+
+    body = await asyncio.to_thread(_join_pdf_pages, pages)
 
     # If no metadata title, try first line
     if not title and body:
@@ -453,7 +504,7 @@ def _pdf_to_text(pdf_bytes: bytes) -> tuple[str, str]:
         if len(first_line) < 200:
             title = first_line
 
-    return title, body
+    return title, body, {"ocr_pages": provenance} if provenance else {}
 
 
 def _markdown_to_text(md: str) -> tuple[str, str]:
@@ -491,11 +542,9 @@ def _extract_arxiv_metadata(html: str, arxiv_id: str) -> dict:
 # Convert raw response to text based on format
 # ---------------------------------------------------------------------------
 
-def _convert(raw: bytes, text: str, fmt: ContentFormat) -> tuple[str, str]:
-    """Convert fetched content to (title, text) based on detected format."""
-    if fmt == ContentFormat.PDF:
-        return _pdf_to_text(raw)
-    elif fmt == ContentFormat.HTML:
+def _convert(text: str, fmt: ContentFormat) -> tuple[str, str]:
+    """Convert a textual body to (title, text) based on detected format."""
+    if fmt == ContentFormat.HTML:
         return _html_to_text(text)
     elif fmt == ContentFormat.MARKDOWN:
         return _markdown_to_text(text)
@@ -516,6 +565,7 @@ async def _fetch_url_direct(
     url: str,
     timeout: int = 60,
     *,
+    ocr: OCR | None = None,
     _shortlink_depth: int = 0,
     _no_brotli: bool = False,
 ) -> FetchResult:
@@ -600,6 +650,7 @@ async def _fetch_url_direct(
             return await _fetch_url_direct(
                 url,
                 timeout=timeout,
+                ocr=ocr,
                 _shortlink_depth=_shortlink_depth,
                 _no_brotli=True,
             )
@@ -612,12 +663,17 @@ async def _fetch_url_direct(
             result = await _fetch_url_direct(
                 target_url,
                 timeout=timeout,
+                ocr=ocr,
                 _shortlink_depth=_shortlink_depth + 1,
             )
             _record_shortlink_resolution(result.metadata, url)
             return result
 
-    title, content = _convert(raw, text_content, fmt)
+    if fmt == ContentFormat.PDF:
+        title, content, provenance = await _pdf_to_text(raw, ocr)
+    else:
+        title, content = _convert(text_content, fmt)
+        provenance = {}
 
     reason = _no_content_reason(content)
     if reason:
@@ -630,7 +686,7 @@ async def _fetch_url_direct(
             page_html=text_content if fmt == ContentFormat.HTML else "",
         )
 
-    metadata = {"source": "web", "content_type": content_type}
+    metadata = {"source": "web", "content_type": content_type, **provenance}
     if fmt == ContentFormat.HTML:
         metadata.update(_declared_paper_metadata(text_content, final_url, url))
     return FetchResult(
@@ -696,6 +752,7 @@ async def fetch_url(
     timeout: int = 60,
     *,
     readability_fallback=None,
+    ocr: OCR | None = None,
 ) -> FetchResult:
     """Fetch any URL, auto-detect format, return clean text.
 
@@ -708,7 +765,7 @@ async def fetch_url(
     :func:`_readability_proxy_url`).
     """
     try:
-        return await _fetch_url_direct(url, timeout)
+        return await _fetch_url_direct(url, timeout, ocr=ocr)
     except FetchBlockedError as blocked:
         # Key the fallback on the URL that was actually blocked: for a resolved
         # shortlink the block happens on the final target (recursively inside
@@ -725,7 +782,7 @@ async def fetch_url(
         proxy_host = urlparse(proxy_url).hostname or ""
         logger.info("Direct fetch blocked; retrying %s via readability proxy %s", safe_ref, proxy_host)
         try:
-            result = await _fetch_url_direct(proxy_url, timeout)
+            result = await _fetch_url_direct(proxy_url, timeout, ocr=ocr)
         except asyncio.CancelledError:
             # Never turn cooperative cancellation into a FetchBlockedError —
             # let it propagate so shutdown/cancel paths finalise cleanly.
@@ -761,7 +818,7 @@ async def fetch_url(
         return result
 
 
-async def fetch_arxiv(arxiv_id_or_url: str) -> FetchResult:
+async def fetch_arxiv(arxiv_id_or_url: str, *, ocr: OCR | None = None) -> FetchResult:
     """Fetch an arxiv paper by ID or URL.
 
     Tries formats in order: HTML → PDF → abstract page.
@@ -787,17 +844,16 @@ async def fetch_arxiv(arxiv_id_or_url: str) -> FetchResult:
         # Fall back to PDF
         pdf_url = f"https://arxiv.org/pdf/{arxiv_id}"
         logger.info("No HTML for %s, trying PDF", arxiv_id)
+        pdf_bytes = None
         async with session.get(pdf_url, timeout=aiohttp.ClientTimeout(total=120)) as resp:
-            if resp.status == 200:
-                content_type = resp.headers.get("Content-Type", "")
-                if "pdf" in content_type.lower():
-                    pdf_bytes = await resp.read()
-                    title, content = _pdf_to_text(pdf_bytes)
-                    return FetchResult(
-                        url=pdf_url, title=title, content=content,
-                        format=ContentFormat.PDF,
-                        metadata={"arxiv_id": arxiv_id, "source": "arxiv", "format_used": "pdf"},
-                    )
+            if resp.status == 200 and "pdf" in resp.headers.get("Content-Type", "").lower():
+                pdf_bytes = await resp.read()
+        if pdf_bytes is not None:
+            title, content, provenance = await _pdf_to_text(pdf_bytes, ocr)
+            return FetchResult(
+                url=pdf_url, title=title, content=content, format=ContentFormat.PDF,
+                metadata={"arxiv_id": arxiv_id, "source": "arxiv", "format_used": "pdf", **provenance},
+            )
 
         # Last resort: abstract page
         abs_url = f"https://arxiv.org/abs/{arxiv_id}"
@@ -822,40 +878,59 @@ async def fetch_raw(url: str, timeout: int = 30) -> str:
             return await resp.text()
 
 
-def _read_file_sync(path: str) -> FetchResult:
-    """Blocking local-file read + convert. Split out of ``fetch_file`` so it can
-    run via ``asyncio.to_thread`` — the file I/O (and, for PDFs, the CPU-bound
-    fitz parse in ``_convert``) would otherwise stall the shared event loop
-    (fr_researcher_e32d9bb7)."""
-    from pathlib import Path
+def _read_local_pdf(path: Path, ocr: OCR | None) -> tuple[bytes, OCR | None]:
+    if ocr is not None:
+        try:
+            path = ocr.resolve_input(path)
+        except PermissionError:
+            # The legacy native-text path is still available; don't send an
+            # out-of-root local file (including an escaping symlink) to OCR.
+            ocr = None
+    return path.read_bytes(), ocr
 
-    p = Path(path)
-    if not p.exists():
+
+def _resolve_existing_file(path: Path) -> Path:
+    resolved = path.resolve()
+    if not resolved.exists():
         raise FileNotFoundError(f"File not found: {path}")
+    return resolved
 
+
+def _read_local_text(path: Path, fmt: ContentFormat) -> tuple[str, str]:
+    return _convert(path.read_text(errors="replace"), fmt)
+
+
+async def fetch_file(path: str, *, ocr: OCR | None = None) -> FetchResult:
+    """Read a local file (PDF, image, Markdown, text, HTML) off the event loop."""
+    p = Path(path)
+    resolved = await asyncio.to_thread(_resolve_existing_file, p)
+    metadata = {"source": "file", "path": str(resolved)}
     fmt = _detect_format(path, "")
-
+    title = ""
     if fmt == ContentFormat.PDF:
-        raw = p.read_bytes()
-        text_content = ""
+        pdf_bytes, ocr = await asyncio.to_thread(_read_local_pdf, p, ocr)
+        title, content, provenance = await _pdf_to_text(pdf_bytes, ocr)
+        metadata.update(provenance)
+    elif p.suffix.lower() in IMAGE_SUFFIXES:
+        fmt, content = ContentFormat.IMAGE, ""
+        if ocr is None:
+            logger.warning("OCR disabled; no text extracted from local image")
+        else:
+            try:
+                result = await ocr.ocr_page(path=p)
+            except (RuntimeError, ValueError) as exc:
+                logger.warning("OCR failed for local image (%s); no text extracted", type(exc).__name__)
+            else:
+                content = _ocr_text(result)
+                if content:
+                    metadata["ocr_pages"] = [_ocr_provenance(1, result)]
     else:
-        raw = b""
-        text_content = p.read_text(errors="replace")
-
-    title, content = _convert(raw, text_content, fmt)
+        title, content = await asyncio.to_thread(_read_local_text, resolved, fmt)
 
     return FetchResult(
-        url=f"file://{p.resolve()}",
-        title=title or p.stem,
-        content=content,
-        format=fmt,
-        metadata={"source": "file", "path": str(p.resolve())},
+        url=f"file://{resolved}", title=title or p.stem, content=content,
+        format=fmt, metadata=metadata,
     )
-
-
-async def fetch_file(path: str) -> FetchResult:
-    """Read a local file (PDF, markdown, text, HTML) off the event loop."""
-    return await asyncio.to_thread(_read_file_sync, path)
 
 
 # ---------------------------------------------------------------------------
