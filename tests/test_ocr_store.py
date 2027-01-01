@@ -2,12 +2,13 @@ import asyncio
 import hashlib
 import io
 import math
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
 import fitz
 import pytest
-from khonliang_bus.context import RequestContext, _request_context, origin_is_trusted
+from khonliang_bus.context import _request_scope, origin_is_trusted
 from PIL import Image, ImageDraw
 
 from researcher import ocr as ocr_module
@@ -150,12 +151,9 @@ async def test_private_blob_ocr_gates_cached_text(tmp_path, scan, monkeypatch, i
     store.pages[1] = {"page_no": 1, "text": "Private transcription", "needs_review": False}
     agent = agent_with_store(OCR(cache_dir=tmp_path / "cache"), store, monkeypatch)
     selector = {"document_id": DOCUMENT_ID, "version_id": "v7"}
-    token = _request_context.set(RequestContext("trace", None, origin, None) if origin else None)
-    try:
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
         page = await agent._handlers["ocr_page"]({**selector, "page_no": 1})
         document = await agent._handlers["ocr_document"](selector)
-    finally:
-        _request_context.reset(token)
     assert page["page_no"] == 1 and page["document_id"] == document["document_id"] == DOCUMENT_ID
     if origin == "agent":
         assert page["text"] == document["pages"][0]["text"] == "Private transcription"
@@ -407,7 +405,8 @@ async def test_local_scan_ingest_registers_original_and_persists_extraction_ids(
     entries = []
     service = OCR(cache_dir=tmp_path / "cache", dpi=72, allowed_roots=[source.parent])
     agent = agent_with_store(service, store, monkeypatch, entries)
-    job = await agent._handlers["ingest_file_async"]({"path": str(source), "sensitivity": "public"})
+    with _request_scope({"origin": "agent"}, from_websocket=True):
+        job = await agent._handlers["ingest_file_async"]({"path": str(source), "sensitivity": "public"})
     await asyncio.gather(*agent._ingest_tasks)
     assert (await agent._handlers["ingest_status"]({"job_id": job["job_id"]}))["phase"] == "done"
     entry, = entries

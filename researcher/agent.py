@@ -50,6 +50,8 @@ from researcher.self_catalog import entry_sensitivity_facets
 
 logger = logging.getLogger(__name__)
 
+_MAX_UNTRUSTED_CATALOG_CANDIDATES = 2000
+
 
 # Per-call cap for ``ingest_from_artifact``'s body fetch. Sized
 # to the bus's REST-surface ceiling (``HARD_MAX_CHARS=20000``,
@@ -298,8 +300,15 @@ async def ingest_from_artifact(
     # ``source_label``.
     source_label = source_label_override or str(artifact_meta.get("producer") or "")
 
+    metadata = artifact_meta.get("metadata") or {}
+    source_blob = metadata.get("source_blob") or metadata.get("blob_id")
+    options = {}
+    if source_blob:
+        options.update(sensitivity="private", source_blob=source_blob)
+    elif metadata.get("sensitivity") == "private" or artifact_meta.get("sensitivity") == "private":
+        options["sensitivity"] = "private"
     try:
-        idea_id = await pipeline.ingest_idea(text, source_label)
+        idea_id = await pipeline.ingest_idea(text, source_label, **options)
     except RuntimeError as exc:
         return {"error": f"ingest failed: {exc}"}
     return {
@@ -1223,7 +1232,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"count": 0, "rows": []}
         record_id = filters.get("record_id")
         result = catalog_skills.catalog_query(project, filters={"record_id": record_id} if record_id else None,
-                                              limit=-1, scope=scope)
+                                              limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES, scope=scope)
         visible = await redact_catalog_rows(result)
         rows, private_ids = [], []
         for row in visible["rows"]:
@@ -1260,14 +1269,16 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         vector = args.get("query_vector")
         if origin_is_trusted():
             return catalog_skills.catalog_search(project, query_text, limit=limit, query_vector=vector)
-        result = catalog_skills.catalog_search(project, None, limit=-1 if limit else 0, query_vector=vector)
+        result = catalog_skills.catalog_search(
+            project, None, limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES if limit else 0, query_vector=vector,
+        )
         if limit == 0:
             return result
         vector_mode = result["mode"] == "vector"
         if not vector_mode:
             if not query_text:
                 return result
-            result["rows"] = catalog_skills.catalog_query(project, limit=-1)["rows"]
+            result["rows"] = catalog_skills.catalog_query(project, limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES)["rows"]
         await redact_catalog_rows(result)
         rows = [row for row in result["rows"] if row.get("redacted") != "private"]
         if not vector_mode:
@@ -1294,8 +1305,11 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             since_ts = float(since_ts)
         except (TypeError, ValueError):
             return {"error": "since_ts must be a number"}
+        limit = int(args.get("limit", 100))
+        if not origin_is_trusted() and (limit < 0 or limit > _MAX_UNTRUSTED_CATALOG_CANDIDATES):
+            limit = _MAX_UNTRUSTED_CATALOG_CANDIDATES
         return await redact_catalog_rows(catalog_skills.list_since(
-            project_raw.strip(), since_ts, limit=args.get("limit", 100)
+            project_raw.strip(), since_ts, limit=limit
         ), bookkeeping=True)
 
     async def handle_catalog_mark_stale(self, args):
@@ -1579,6 +1593,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         sensitivity = args.get("sensitivity", "private")
         if sensitivity not in ("private", "public"):
             return {"error": "sensitivity must be private or public"}
+        if sensitivity == "public" and not origin_is_trusted():
+            return {"error": "only a trusted origin can ingest a file as public"}
 
         async def work(progress):
             from researcher.fetcher import fetch_file

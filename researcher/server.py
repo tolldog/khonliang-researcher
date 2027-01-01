@@ -381,6 +381,8 @@ Most tools accept detail="compact|brief|full":
         Ingested files are private unless explicitly marked public.
         Returns the entry ID for later distillation.
         """
+        if sensitivity == "public" and not origin_is_trusted():
+            return "Only a trusted origin can ingest a file as public."
         from researcher.fetcher import fetch_file
         try:
             options = fetch_options(pipeline)

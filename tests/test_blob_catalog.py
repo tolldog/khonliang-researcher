@@ -1,11 +1,11 @@
 import asyncio
 import base64
 import struct
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, nullcontext
 
 import aiohttp
 import pytest
-from khonliang_bus.context import RequestContext, _request_context
+from khonliang_bus.context import _request_scope
 
 from researcher.blob_catalog import BlobCatalog, BlobIndexError
 from researcher.ocr import _ollama_slot
@@ -109,12 +109,9 @@ async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index,
     assert photo_row["text"] == PHOTO_TEXT
     assert photo_row["ref"]["skill"] == "blob_catalog_citation"
     bus.store_reads.clear()
-    token = _request_context.set(RequestContext("trace", None, origin, None) if origin else None)
-    try:
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
         photo_cite = await owner.citation(**photo_row["ref"]["args"])
         ocr_cite = await owner.citation(**ocr_row["ref"]["args"])
-    finally:
-        _request_context.reset(token)
     assert (photo_cite["blob_id"], photo_cite["artifact_id"], photo_cite["version_id"]) == (BLOB, "art_photo", "v_photo")
     assert (ocr_cite["blob_id"], ocr_cite["page"]) == (BLOB, 1)
     if origin == "agent":

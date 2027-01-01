@@ -565,6 +565,13 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_untrusted_async_file_ingest_cannot_mark_public():
+    agent = _build_fake_agent(_make_pipeline())
+    result = await agent._handlers["ingest_file_async"]({"path": "/tmp/test.md", "sensitivity": "public"})
+    assert result == {"error": "only a trusted origin can ingest a file as public"}
+
+
+@pytest.mark.asyncio
 async def test_ingest_status_returns_not_found_for_unknown_job_id():
     pipeline = _make_pipeline()
     agent = _build_fake_agent(pipeline)

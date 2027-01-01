@@ -7,12 +7,13 @@ registered ``_handlers`` dict directly, without a real BaseAgent/bus.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
-from khonliang_bus.context import RequestContext, _request_context
+from khonliang_bus.context import _request_scope
 
 # khonliang-librarian-lib is an optional `[catalog]` extra (pyproject.toml),
 # not a hard dependency. Several tests here build a REAL SelfCatalog via
@@ -152,8 +153,7 @@ async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, ori
 
     agent = _build_fake_agent(pipeline, request=request)
 
-    token = _request_context.set(RequestContext("trace", None, origin, None) if origin else None)
-    try:
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
         search = await agent._handlers["catalog_search"]({"project": "archive", "query_text": "Report"})
         projection = await agent._handlers["catalog_query"]({
             "project": "archive", "jmespath_expr": "[].{id: record_id, snippet: text, title: facets.title}",
@@ -170,8 +170,6 @@ async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, ori
         since = await agent._handlers["list_since"]({"project": "archive", "since_ts": 0})
         fetch = await agent._handlers["catalog_fetch"]({"record_id": "private"})
         direct_summary = await agent._handlers["catalog_fetch"]({"record_id": "private_summary"})
-    finally:
-        _request_context.reset(token)
 
     hits = {row["record_id"]: row for row in search["rows"]}
     projected = {row["id"]: row for row in projection["rows"]}

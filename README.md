@@ -85,8 +85,8 @@ project_landscape(project="developer", detail="brief")
 
 ## Private research content
 
-Local file ingests default to `sensitivity="private"`; choose `"public"` only
-for files that can be returned to external callers. Unmarked corpus entries
+Local file ingests default to `sensitivity="private"`; only trusted origins
+may choose `"public"` for files that can be returned to external callers. Unmarked corpus entries
 are private unless they came from a web or arXiv fetch. Blob-derived content
 uses the blob's current Store sensitivity.
 
@@ -95,7 +95,8 @@ Use `catalog_query` with `filters={"record_id": "…"}` for an exact private
 identifier lookup; it returns an unranked, redacted card without the title
 or text. A title, facet, or search term cannot discover a private card.
 Corpus context and synthesis tools exclude private evidence before building
-their responses and report how many sources were withheld.
+their responses. For untrusted callers they always note that some sources
+may be withheld, regardless of the query or whether any private sources match.
 
 ## OCR for scanned records
 
