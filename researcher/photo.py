@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Annotated, Literal
 
 import aiohttp
+from khonliang_bus.context import origin_is_trusted
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
@@ -476,6 +477,10 @@ class PhotoDescriber:
         if not metadata["mime"].startswith("image/"):
             raise ValueError("describe_photo requires an image blob")
         sensitivity = metadata["sensitivity"]
+        if not origin_is_trusted() and sensitivity != "public":
+            return {"blob_id": blob_id, "sensitivity": "private", "redacted": "private",
+                    "prose": None, "description": None, "photo_format": None,
+                    "era_estimate": None, "studio": None, "inscriptions": None}
         projects = dict.fromkeys(reg["project"] for reg in metadata["registrations"])
         if not projects:
             raise ValueError("Photo has no Store registration to supply its project scope")
@@ -551,5 +556,7 @@ class PhotoDescriber:
             except (OCRError, DispatchError, ValueError) as exc:
                 results.append({"blob_id": blob_id, "status": "error", "error": str(exc)})
             else:
-                results.append({key: result[key] for key in ("blob_id", "status", "artifacts", "needs_review", "seconds")})
+                results.append(result if result.get("redacted") == "private" else {
+                    key: result[key] for key in ("blob_id", "status", "artifacts", "needs_review", "seconds")
+                })
         return {"results": results}

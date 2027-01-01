@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import fitz
 import pytest
+from khonliang_bus.context import RequestContext, _request_context, origin_is_trusted
 from PIL import Image, ImageDraw
 
 from researcher import ocr as ocr_module
@@ -52,6 +53,7 @@ class FakeStore:
         self.calls = []
         self.pages = {}
         self.version = 0
+        self.sensitivity = "public"
 
     def sections(self):
         return [
@@ -70,6 +72,10 @@ class FakeStore:
                       "sha256": self.sha256, "size": len(self.content), "url": "http://127.0.0.1/blob"}
             if "version_id" in args or "document_id" in args:
                 result["document_id"] = DOCUMENT_ID
+            result["sensitivity"] = self.sensitivity
+            if self.sensitivity == "private" and not origin_is_trusted():
+                result.update(path=None, url=None, redacted="private",
+                              error={"code": "forbidden", "message": "private blob"})
         elif operation == "blob_put":
             if "path" in args:
                 assert Path(args["path"]).read_bytes() == self.content
@@ -133,6 +139,31 @@ async def test_blob_page_verifies_and_publishes(tmp_path, scan, monkeypatch, inf
          "low_confidence_words": [], "needs_review": False, "script_hint": result["script_hint"]},
     ]})
     assert inference == ["text"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
+async def test_private_blob_ocr_gates_cached_text(tmp_path, scan, monkeypatch, inference, origin):
+    store = FakeStore(scan())
+    store.sensitivity = "private"
+    store.version = 7
+    store.pages[1] = {"page_no": 1, "text": "Private transcription", "needs_review": False}
+    agent = agent_with_store(OCR(cache_dir=tmp_path / "cache"), store, monkeypatch)
+    selector = {"document_id": DOCUMENT_ID, "version_id": "v7"}
+    token = _request_context.set(RequestContext("trace", None, origin, None) if origin else None)
+    try:
+        page = await agent._handlers["ocr_page"]({**selector, "page_no": 1})
+        document = await agent._handlers["ocr_document"](selector)
+    finally:
+        _request_context.reset(token)
+    assert page["page_no"] == 1 and page["document_id"] == document["document_id"] == DOCUMENT_ID
+    if origin == "agent":
+        assert page["text"] == document["pages"][0]["text"] == "Private transcription"
+    else:
+        assert page["redacted"] == document["redacted"] == "private"
+        assert page["text"] is None and document["pages"] is None
+        assert [op for op, _ in store.calls] == ["blob_locate", "blob_locate"]
+    assert not inference
 
 
 @pytest.mark.asyncio

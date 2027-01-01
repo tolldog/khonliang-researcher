@@ -5,6 +5,7 @@ from contextlib import asynccontextmanager
 
 import aiohttp
 import pytest
+from khonliang_bus.context import RequestContext, _request_context
 
 from researcher.blob_catalog import BlobCatalog, BlobIndexError
 from researcher.ocr import _ollama_slot
@@ -96,7 +97,8 @@ def index(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index):
+@pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
+async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index, origin):
     owner, bus = index
     await owner.sweep_project(PROJECT)
     ocr_row, = owner.catalog.search(PROJECT, "basket weaving")["rows"]
@@ -106,14 +108,23 @@ async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index)
     assert ocr_row["kind"] == "ocr_page" and photo_row["kind"] == "photo_description"
     assert photo_row["text"] == PHOTO_TEXT
     assert photo_row["ref"]["skill"] == "blob_catalog_citation"
-    photo_cite = await owner.citation(**photo_row["ref"]["args"])
-    ocr_cite = await owner.citation(**ocr_row["ref"]["args"])
-    assert (photo_cite["blob_id"], photo_cite["url"], photo_cite["artifact_id"], photo_cite["version_id"]) == (
-        BLOB, "http://localhost/view/blob", "art_photo", "v_photo",
-    )
-    assert (ocr_cite["blob_id"], ocr_cite["page"], ocr_cite["handle"]["version_id"], ocr_cite["excerpt"]) == (
-        BLOB, 1, "v_ocr_1", OCR_TEXT,
-    )
+    bus.store_reads.clear()
+    token = _request_context.set(RequestContext("trace", None, origin, None) if origin else None)
+    try:
+        photo_cite = await owner.citation(**photo_row["ref"]["args"])
+        ocr_cite = await owner.citation(**ocr_row["ref"]["args"])
+    finally:
+        _request_context.reset(token)
+    assert (photo_cite["blob_id"], photo_cite["artifact_id"], photo_cite["version_id"]) == (BLOB, "art_photo", "v_photo")
+    assert (ocr_cite["blob_id"], ocr_cite["page"]) == (BLOB, 1)
+    if origin == "agent":
+        assert photo_cite["url"] == "http://localhost/view/blob"
+        assert ocr_cite["handle"]["version_id"] == "v_ocr_1" and ocr_cite["excerpt"] == OCR_TEXT
+    else:
+        for citation in (photo_cite, ocr_cite):
+            assert citation["redacted"] == "private" and citation["url"] is None and citation["excerpt"] is None
+            assert "handle" not in citation
+        assert [name for name, _ in bus.store_reads] == ["blob_metadata", "blob_metadata"]
     bus.store_reads.clear()
     await owner.sweep_project(PROJECT)
     reads = [name for name, args in bus.store_reads if name == "artifact_get" or args.get("mode") == "section"]

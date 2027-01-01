@@ -32,8 +32,9 @@ from types import MethodType
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
+from khonliang_bus.context import origin_is_trusted
 
-from researcher.blob_catalog import BlobCatalog, BlobIndexError
+from researcher.blob_catalog import KINDS as BLOB_CARD_KINDS, BlobCatalog, BlobIndexError
 from researcher.ingest_jobs import (
     IngestJobStore,
     IngestQueueFull,
@@ -44,6 +45,7 @@ from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
 from researcher.dispatch import DispatchError
 from researcher.ocr import OCRError, OCRStore, fetch_options
 from researcher.photo import PhotoDescriber
+from researcher.self_catalog import entry_sensitivity_facets
 
 logger = logging.getLogger(__name__)
 
@@ -528,6 +530,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     original_register_skills = agent.register_skills
     ocr = getattr(pipeline, "ocr", None)
     photos = None
+    store = None
     if hasattr(agent, "request"):
         async def request_store(**kwargs):
             return await agent.request(**kwargs)
@@ -1107,20 +1110,90 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     async def handle_distill_repo_docs(self, args):
         return await distill_repo_docs_handler(self, pipeline, args)
 
+    async def blob_sensitivity(blob_id):
+        # A cached card cannot establish that a blob is still public.
+        if store is not None:
+            try:
+                blob = await store.call("blob_metadata", {"blob_id": blob_id})
+                if blob.get("sensitivity") == "public":
+                    return "public"
+            except OCRError:
+                pass
+        return "private"
+
+    def entry_facets(entry):
+        facets = entry_sensitivity_facets(entry)
+        parent_id = entry.metadata.get("parent_id")
+        if parent_id and not facets.get("source_blob") and facets["sensitivity"] != "private":
+            parent = pipeline.knowledge.get(parent_id)
+            if parent is not None:
+                return entry_sensitivity_facets(parent)
+        return facets
+
+    async def redact_catalog_rows(result):
+        if origin_is_trusted():
+            return result
+        rows = result["rows"]
+        blobs = {}
+        for row in rows:
+            facets = row["facets"]
+            # Older corpus cards do not carry provenance; check their entry.
+            if "sensitivity" not in facets and row["kind"] in ("paper", "idea"):
+                knowledge = getattr(pipeline, "knowledge", None)
+                entry = knowledge.get(row["record_id"]) if knowledge is not None else None
+                if entry is not None:
+                    facets.update(entry_facets(entry))
+            if blob_id := facets.get("source_blob"):
+                blobs[blob_id] = None
+
+        # Bound fan-out and resolve a shared blob just once for all of its pages.
+        ids = list(blobs)
+        for start in range(0, len(ids), 8):
+            batch = ids[start:start + 8]
+            blobs.update(zip(batch, await asyncio.gather(*(blob_sensitivity(key) for key in batch))))
+
+        for i, row in enumerate(rows):
+            facets = row["facets"]
+            sensitivity = blobs.get(facets.get("source_blob"), facets.get("sensitivity"))
+            if sensitivity == "private" or (sensitivity is None and row["kind"] in BLOB_CARD_KINDS):
+                safe_facets = {key: facets[key] for key in ("source_blob", "document_id", "version_id",
+                                                          "artifact_id", "page") if key in facets}
+                rows[i] = {key: row[key] for key in ("record_id", "project", "source", "kind")}
+                rows[i].update(text=None, redacted="private", facets={**safe_facets, "sensitivity": "private"})
+            elif sensitivity is not None:
+                facets["sensitivity"] = sensitivity
+        return result
+
     async def handle_catalog_query(self, args):
         if catalog_skills is None:
             return {"error": "self-catalog is disabled (no db_path configured)"}
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        return catalog_skills.catalog_query(
+        trusted = origin_is_trusted()
+        result = catalog_skills.catalog_query(
             project_raw.strip(),
             filters=args.get("filters"),
-            jmespath_expr=args.get("jmespath_expr"),
-            fields=args.get("fields"),
+            jmespath_expr=args.get("jmespath_expr") if trusted else None,
+            fields=args.get("fields") if trusted else None,
             limit=args.get("limit", 100),
             scope=args.get("scope", "project"),
         )
+        if trusted:
+            return result
+
+        # Alias/projection must not run on private text, even if it hides
+        # the sensitivity facet or returns a scalar rather than a row.
+        rows = (await redact_catalog_rows(result))["rows"]
+        if expr := args.get("jmespath_expr"):
+            import jmespath
+
+            projected = jmespath.search(expr, rows)
+            rows = [] if projected is None else projected if isinstance(projected, list) else [projected]
+        if fields := args.get("fields"):
+            rows = [{key: row[key] for key in fields if key in row} if isinstance(row, dict) else row
+                    for row in rows]
+        return {"count": len(rows), "rows": rows}
 
     async def handle_catalog_search(self, args):
         if catalog_skills is None:
@@ -1128,12 +1201,12 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        return catalog_skills.catalog_search(
+        return await redact_catalog_rows(catalog_skills.catalog_search(
             project_raw.strip(),
             args.get("query_text"),
             limit=args.get("limit", 20),
             query_vector=args.get("query_vector"),
-        )
+        ))
 
     async def handle_catalog_stats(self, args):
         if catalog_skills is None:
@@ -1153,9 +1226,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             since_ts = float(since_ts)
         except (TypeError, ValueError):
             return {"error": "since_ts must be a number"}
-        return catalog_skills.list_since(
+        return await redact_catalog_rows(catalog_skills.list_since(
             project_raw.strip(), since_ts, limit=args.get("limit", 100)
-        )
+        ))
 
     async def handle_catalog_mark_stale(self, args):
         if catalog_skills is None:
@@ -1176,6 +1249,13 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         entry = pipeline.knowledge.get(record_id)
         if entry is None:
             return {"error": "not found", "record_id": record_id}
+        if not origin_is_trusted():
+            facets = entry_facets(entry)
+            blob_id = facets.get("source_blob")
+            sensitivity = await blob_sensitivity(blob_id) if blob_id else facets["sensitivity"]
+            if sensitivity == "private":
+                return {"record_id": record_id, "title": None, "content": None, "summary": None, "url": None,
+                        "sensitivity": "private", "redacted": "private"}
         # Papers store their distilled summary under a sibling id
         # (f"{entry.id}_summary", see pipeline._store_distillation) rather
         # than on the entry itself — surface it alongside the raw entry so
