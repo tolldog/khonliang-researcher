@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import struct
 from contextlib import asynccontextmanager
@@ -6,10 +7,12 @@ import aiohttp
 import pytest
 
 from researcher.blob_catalog import BlobCatalog, BlobIndexError
+from researcher.ocr import _ollama_slot
 
 librarian_lib = pytest.importorskip("librarian_lib")
 
 BLOB = "blob_synthetic"
+OTHER_BLOB = "blob_second"
 PROJECT = "archive"
 PAGE_PATH = [{"label": "Page 1", "level": 1, "ordinal": 1}]
 OCR_TEXT = "Synthetic ledger records basket weaving"
@@ -25,19 +28,36 @@ class FakeBus:
         self.body_hash = "body_1"
         self.store_reads = []
         self.embedding_model = "nomic-embed-text"
+        self.spec_fetches = 0
+        self.spec_unavailable = False
+        self.first_unavailable = False
+        self.second_visible = False
 
     async def request(self, *, operation, args, timeout, agent_id=None, agent_type=None):
         if operation == "get_catalog_spec":
             assert agent_type == "librarian"
+            self.spec_fetches += 1
+            if self.spec_unavailable:
+                return {"result": {"error": "temporarily unavailable"}}
             return {"result": {"version": 2, "embedding_model": self.embedding_model, "embedding_dims": 2}}
         assert agent_id == "store-primary"
         self.store_reads.append((operation, args.copy()))
         if operation == "blob_search":
             assert args["project"] == PROJECT
-            return {"result": {"hits": [{"blob_id": BLOB}, {"blob_id": BLOB}] if self.linked else [],
-                               "truncated": False}}
+            hits = [{"blob_id": BLOB}, {"blob_id": BLOB}] if self.linked else []
+            if self.second_visible:
+                hits.append({"blob_id": OTHER_BLOB})
+            return {"result": {"hits": hits, "truncated": False}}
         if operation == "blob_metadata":
+            if args["blob_id"] == OTHER_BLOB:
+                return {"result": {"registrations": [{"project": PROJECT, "document_id": "doc_second"}],
+                                   "sensitivity": "private", "extractions": [], "derived": [{
+                                       "project": PROJECT, "document_id": "doc_second_photo", "kind": "photo_description",
+                                       "artifact_id": "art_second_photo", "version_id": "v_second_photo", "model": "gemma4:12b",
+                                   }]}}
             assert args["blob_id"] == BLOB
+            if self.first_unavailable:
+                return {"result": {"error": {"code": "unavailable", "message": "temporarily unavailable"}}}
             registration = {"project": PROJECT, "document_id": "doc_ocr", "title": "Synthetic ledger"}
             description = {"project": PROJECT, "document_id": "doc_photo", "kind": "photo_description",
                            "artifact_id": "art_photo", "version_id": "v_photo", "model": "gemma4:12b"}
@@ -60,6 +80,8 @@ class FakeBus:
             assert args["path"] == PAGE_PATH and args["body_hash"] == self.body_hash
             return {"result": {"body": self.page_text, "handle": handle}}
         if operation == "artifact_get":
+            if args["id"] == "art_second_photo":
+                return {"result": {"text": "A copper microscope beside a candle"}}
             assert args["id"] == "art_photo"
             return {"result": {"text": PHOTO_TEXT + "\n\n## Structured leads\n\n```json\n{}\n```\n"}}
         pytest.fail(f"Unexpected request: {operation}")
@@ -117,6 +139,20 @@ async def test_refresh_replaces_ocr_and_removes_deleted_photo_then_unlinked_blob
     assert not owner.catalog.search(PROJECT, "engravings")["rows"]
 
 
+@pytest.mark.asyncio
+async def test_failed_blob_preserves_existing_cards_and_does_not_block_next_blob(index):
+    owner, bus = index
+    await owner.sweep_project(PROJECT)
+    bus.store_reads.clear()
+    bus.first_unavailable = bus.second_visible = True
+    await owner.sweep_project(PROJECT)
+    assert owner.catalog.search(PROJECT, "basket weaving")["rows"][0]["facets"]["source_blob"] == BLOB
+    assert owner.catalog.search(PROJECT, "brass telescope")["rows"][0]["facets"]["source_blob"] == BLOB
+    assert owner.catalog.search(PROJECT, "copper microscope")["rows"][0]["facets"]["source_blob"] == OTHER_BLOB
+    metadata_reads = [args["blob_id"] for operation, args in bus.store_reads if operation == "blob_metadata"]
+    assert metadata_reads == [BLOB, OTHER_BLOB]
+
+
 @pytest.fixture
 def fake_embeddings(monkeypatch):
     requests = []
@@ -154,6 +190,46 @@ async def test_local_encoder_drains_catalog_and_returns_compatible_query_vector(
     assert set(fake_embeddings[0]) == {"search_document: " + OCR_TEXT, "search_document: " + PHOTO_TEXT}
     assert fake_embeddings[1] == ["search_query: equipment for stargazing"]
     assert await owner.fill_embeddings() == 0 and len(fake_embeddings) == 2
+
+
+@pytest.mark.asyncio
+async def test_cycle_refreshes_spec_once_and_embeds_with_cached_spec_during_outage(index, fake_embeddings):
+    owner, bus = index
+    owner.embedding_batch_size = 1
+    owner.catalog.upsert(librarian_lib.IndexRecord(
+        project="different", source="researcher-primary", record_id="before", kind="paper",
+        schema_version=1, text="Another pending catalog card",
+    ))
+    await owner._run_cycle()
+    assert bus.spec_fetches == 1 and len(fake_embeddings) == 3
+    row, = owner.catalog.query("different")["rows"]
+    assert row["spec_version"] == 2 and row["embedding_status"] == "ready"
+
+    bus.spec_unavailable = True
+    bus.second_visible = True
+    await owner._run_cycle()
+    assert bus.spec_fetches == 2 and len(fake_embeddings) == 4
+    assert owner.catalog.spec.version == 2 and not owner.catalog.pending_embeddings()
+
+
+@pytest.mark.asyncio
+async def test_interactive_queries_overtake_queued_ocr_without_preempting_current_work():
+    admitted = []
+
+    async def compete(label, priority, ready):
+        ready.set()
+        async with _ollama_slot(priority=priority):
+            admitted.append(label)
+
+    tasks = []
+    async with _ollama_slot():
+        for label, priority in [("ocr one", False), ("first query", True), ("ocr two", False), ("second query", True)]:
+            ready = asyncio.Event()
+            tasks.append(asyncio.create_task(compete(label, priority, ready)))
+            await ready.wait()
+        assert not admitted
+    await asyncio.gather(*tasks)
+    assert admitted == ["first query", "second query", "ocr one", "ocr two"]
 
 
 @pytest.mark.asyncio

@@ -50,18 +50,24 @@ _MAX_WORD_ALTERNATIVES = 5
 _TOP_LOGPROBS = _MAX_WORD_ALTERNATIVES + 1  # The chosen token is itself one of the candidates.
 _WORD = re.compile(r"\S+")
 _MAX_PIXELS = 40_000_000
-_OLLAMA_QUEUE: deque[Future] = deque()
+_OLLAMA_QUEUE: deque[tuple[Future, bool]] = deque()
 _OLLAMA_QUEUE_LOCK = threading.Lock()
 # PyMuPDF does not support simultaneous execution on different threads.
 PDF_LOCK = threading.Lock()
 
 
 @asynccontextmanager
-async def _ollama_slot():
-    """FIFO async GPU admission shared even by ingests on different event loops."""
+async def _ollama_slot(*, priority: bool = False):
+    """Shared GPU admission; interactive queries jump the queue, never the active job."""
     ready: Future = Future()
+    waiter = ready, priority
     with _OLLAMA_QUEUE_LOCK:
-        _OLLAMA_QUEUE.append(ready)
+        if priority and _OLLAMA_QUEUE:
+            # Preserve FIFO in both classes and never displace the active head.
+            index = next((i for i, (_, urgent) in enumerate(_OLLAMA_QUEUE) if i and not urgent), len(_OLLAMA_QUEUE))
+            _OLLAMA_QUEUE.insert(index, waiter)
+        else:
+            _OLLAMA_QUEUE.append(waiter)
         if len(_OLLAMA_QUEUE) == 1:
             ready.set_result(None)
     try:
@@ -70,10 +76,10 @@ async def _ollama_slot():
         yield
     finally:
         with _OLLAMA_QUEUE_LOCK:
-            first = _OLLAMA_QUEUE[0] is ready
-            _OLLAMA_QUEUE.remove(ready)
+            first = _OLLAMA_QUEUE[0] is waiter
+            _OLLAMA_QUEUE.remove(waiter)
             if first and _OLLAMA_QUEUE:
-                _OLLAMA_QUEUE[0].set_result(None)
+                _OLLAMA_QUEUE[0][0].set_result(None)
             elif not first:
                 ready.cancel()
 

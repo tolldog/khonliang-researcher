@@ -30,8 +30,6 @@ import sys
 from contextlib import suppress
 from types import MethodType
 
-import httpx
-
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
 
@@ -1206,6 +1204,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return await blob_catalog.citation(args.get("project"), args.get("record_id"))
         except (BlobIndexError, OCRError, ValueError) as exc:
             return {"error": str(exc)}
+        except KeyError:
+            return {"error": "Store or catalog citation is missing required fields"}
 
     async def handle_index_blob_catalog(self, args):
         if blob_catalog is None:
@@ -1214,6 +1214,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return await blob_catalog.refresh_blob(args.get("project"), args.get("blob_id"))
         except (BlobIndexError, OCRError, ValueError) as exc:
             return {"error": str(exc)}
+        except KeyError:
+            return {"error": "Store blob inventory or artifact is missing required fields"}
 
     async def handle_embed_catalog_query(self, args):
         if blob_catalog is None:
@@ -1222,8 +1224,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return await blob_catalog.query_vector(args.get("query_text"))
         except (BlobIndexError, OCRError, ValueError) as exc:
             return {"error": str(exc)}
-        except httpx.HTTPError:
-            return {"error": "catalog spec service is unavailable"}
+        except KeyError:
+            return {"error": "Catalog spec or embedding response is missing required fields"}
 
     async def handle_catalog_backfill(self, args):
         if catalog_skills is None:
