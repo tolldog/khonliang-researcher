@@ -2,12 +2,13 @@ import asyncio
 import base64
 import hashlib
 import io
+from contextlib import asynccontextmanager, nullcontext
 from json import dumps
 from random import Random
-from contextlib import asynccontextmanager
 
 import aiohttp
 import pytest
+from khonliang_bus.context import _request_binding, _request_scope
 from PIL import Image, ImageDraw
 
 from researcher import ocr, photo
@@ -102,7 +103,32 @@ def backend(tmp_path, monkeypatch):
         "photo_description": {"timeout_s": 40},
         "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr", "timeout_s": 10},
     })
-    return store, calls, output, tokens, service
+    with _request_scope({"origin": "agent"}, from_websocket=True):
+        yield store, calls, output, tokens, service
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
+async def test_photo_origin_gates_cached_private_description(backend, origin):
+    store, calls, _, _, service = backend
+    assert "painted backdrop" in (await service.describe_photo("blob_a"))["prose"]
+
+    token = _request_binding.set(None)
+    try:
+        with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
+            private = await service.describe_photo("blob_a")
+            store.sensitivity = "public"
+            public = await service.describe_photo("blob_a")
+    finally:
+        _request_binding.reset(token)
+
+    if origin == "agent":
+        assert private["description"]["setting"] == "painted backdrop"
+    else:
+        assert private["redacted"] == "private" and private["blob_id"] == "blob_a"
+        assert all(private[key] is None for key in ("prose", "description", "inscriptions", "studio"))
+    assert public["description"]["setting"] == "painted backdrop"
+    assert len(calls) == 2
 
 
 @pytest.mark.asyncio

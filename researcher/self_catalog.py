@@ -172,6 +172,18 @@ def pick_primary_project(
     return best_name, scores
 
 
+def entry_sensitivity_facets(entry: Any) -> dict[str, str]:
+    metadata = entry.metadata
+    blob_id = metadata.get("source_blob") or metadata.get("blob_id")
+    source = getattr(entry, "source", "") or metadata.get("url", "")
+    web_fetch = isinstance(source, str) and source.startswith(("http://", "https://", "arxiv:"))
+    marker = metadata.get("sensitivity", "public" if web_fetch and not blob_id else "private")
+    facets = {"sensitivity": "public" if marker == "public" else "private"}
+    if blob_id:
+        facets["source_blob"] = blob_id
+    return facets
+
+
 def paper_index_record(
     entry: Any,
     result: Any,
@@ -210,6 +222,7 @@ def paper_index_record(
         kind="paper",
         updated_at=time.time(),
         facets={
+            **entry_sensitivity_facets(entry),
             # "status" (not e.g. "distill_status") is the CORE_FACETS key
             # librarian_lib.SelfCatalog.stats()'s by_status breakdown and
             # any status-filtered catalog_query call actually read
@@ -261,6 +274,7 @@ def idea_index_record(entry: Any, source: str = DEFAULT_SOURCE) -> Optional[Inde
         kind="idea",
         updated_at=time.time(),
         facets={
+            **entry_sensitivity_facets(entry),
             # See paper_index_record — "status" is the contract key, not a
             # bespoke "distill_status".
             "status": "ingested",

@@ -200,6 +200,7 @@ def update_capability_status(
         metadata["target"] = target
         metadata["concept"] = concept
         metadata["capability_status"] = resolved
+        metadata.setdefault("sensitivity", "public")
         if fr_id:
             metadata["fr_id"] = fr_id
         existing.metadata = metadata
@@ -224,6 +225,7 @@ def update_capability_status(
                 "concept": concept,
                 "capability_status": status,
                 "fr_id": fr_id,
+                "sensitivity": "public",
             },
         )
         knowledge.add(entry)
@@ -1973,7 +1975,8 @@ class ResearchPipeline:
     # Idea ingestor
     # ------------------------------------------------------------------
 
-    async def ingest_idea(self, text: str, source_label: str = "") -> str:
+    async def ingest_idea(self, text: str, source_label: str = "", *, sensitivity: str = "public",
+                          source_blob: str | None = None) -> str:
         """Parse informal text into claims + queries, store as Tier 2 idea.
 
         Returns the idea entry_id.
@@ -1987,6 +1990,10 @@ class ResearchPipeline:
         # so a rerun (e.g. `idea full`) does not drop earlier research.
         previous = self.knowledge.get(entry_id)
         papers_linked = list((previous.metadata or {}).get("papers_linked") or []) if previous else []
+        if previous is not None:
+            if previous.metadata.get("sensitivity") != "public":
+                sensitivity = "private"
+            source_blob = previous.metadata.get("source_blob") or previous.metadata.get("blob_id") or source_blob
         # Backfill a real title from the body when the parser returns none —
         # otherwise blogs landed as the literal "Untitled idea"
         # (bug_khonliang-researcher_4acd9bbd). The source_label is appended as a
@@ -2027,6 +2034,8 @@ class ResearchPipeline:
             status=EntryStatus.INGESTED,
             metadata={
                 "source_type": parsed.get("source_type", "freeform"),
+                "sensitivity": sensitivity,
+                **({"source_blob": source_blob} if source_blob else {}),
                 "claims": claims,
                 "search_queries": search_queries,
                 "keywords": parsed.get("keywords", []),
@@ -3378,6 +3387,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
                     "concept": cap_name.lower(),
                     "capability_status": "exists",
                     "source": "codebase_scan",
+                    "sensitivity": "public",
                 },
             )
             self.knowledge.add(entry)
@@ -3687,6 +3697,9 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
         config_project = self.config.get("projects", {}).get(project, {})
         if owned_locally is None:
             owned_locally = self._infer_owned_locally(repo_path)
+        previous = self.knowledge.get(entry_id)
+        previous_meta = previous.metadata if previous is not None else {}
+        sensitivity = previous_meta.get("sensitivity", "public")
 
         entry = KnowledgeEntry(
             id=entry_id,
@@ -3705,6 +3718,7 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
                 "owned_locally": bool(owned_locally),
                 "upstream_url": upstream_url,
                 "license": license_name,
+                "sensitivity": sensitivity,
             },
         )
         self.knowledge.add(entry)
@@ -4028,6 +4042,32 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
     return config
 
 
+def _backfill_content_sensitivity(db_path: str) -> None:
+    """Classify legacy caller ideas and internal metadata once, at startup."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS researcher_schema_flags (name TEXT PRIMARY KEY)")
+            first_run = conn.execute(
+                "INSERT OR IGNORE INTO researcher_schema_flags VALUES ('public_corpus_metadata_v1')"
+            ).rowcount
+            if first_run:
+                conn.execute("""
+                    UPDATE knowledge SET metadata = json_set(coalesce(metadata, '{}'), '$.sensitivity', 'public')
+                    WHERE json_type(metadata, '$.sensitivity') IS NULL
+                      AND json_extract(metadata, '$.source_blob') IS NULL
+                      AND json_extract(metadata, '$.blob_id') IS NULL
+                      AND (
+                          (tier = 2 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'idea'))
+                          OR (scope = 'capability' AND source IN ('capability_tracker', 'codebase_scan'))
+                          OR (scope = 'registry' AND source = 'registry' AND id GLOB 'repo_*')
+                      )
+                """)
+    finally:
+        conn.close()
+
+
 def create_pipeline(
     config_path: str = "config.yaml", *, caller: Optional[str] = None
 ) -> ResearchPipeline:
@@ -4112,6 +4152,7 @@ def create_pipeline(
         config["feeds_opml"] = str(config_dir / feeds_opml)
 
     knowledge = KnowledgeStore(db_path)
+    _backfill_content_sensitivity(db_path)
     predicate_aliases = config.get("predicate_aliases", {})
     triples = TripleStore(db_path, predicate_aliases=predicate_aliases)
     digest = DigestStore(db_path)

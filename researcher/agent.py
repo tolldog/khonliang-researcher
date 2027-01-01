@@ -23,15 +23,18 @@ transport changes from stdio to bus HTTP.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
+import sqlite3
 import sys
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from types import MethodType
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
+from khonliang_bus.context import origin_is_trusted
 
 from researcher.blob_catalog import BlobCatalog, BlobIndexError
 from researcher.ingest_jobs import (
@@ -44,8 +47,12 @@ from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
 from researcher.dispatch import DispatchError
 from researcher.ocr import OCRError, OCRStore, fetch_options
 from researcher.photo import PhotoDescriber
+from researcher.self_catalog import entry_sensitivity_facets
 
 logger = logging.getLogger(__name__)
+
+_MAX_UNTRUSTED_RESYNC_ROWS = 2000
+_CATALOG_PAGE_SIZE = 128
 
 
 # Per-call cap for ``ingest_from_artifact``'s body fetch. Sized
@@ -295,8 +302,15 @@ async def ingest_from_artifact(
     # ``source_label``.
     source_label = source_label_override or str(artifact_meta.get("producer") or "")
 
+    metadata = artifact_meta.get("metadata") or {}
+    source_blob = metadata.get("source_blob") or metadata.get("blob_id")
+    options = {}
+    if source_blob:
+        options.update(sensitivity="private", source_blob=source_blob)
+    elif metadata.get("sensitivity") == "private" or artifact_meta.get("sensitivity") == "private":
+        options["sensitivity"] = "private"
     try:
-        idea_id = await pipeline.ingest_idea(text, source_label)
+        idea_id = await pipeline.ingest_idea(text, source_label, **options)
     except RuntimeError as exc:
         return {"error": f"ingest failed: {exc}"}
     return {
@@ -528,11 +542,13 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     original_register_skills = agent.register_skills
     ocr = getattr(pipeline, "ocr", None)
     photos = None
+    store = None
     if hasattr(agent, "request"):
         async def request_store(**kwargs):
             return await agent.request(**kwargs)
 
         store = OCRStore(request_store)
+        pipeline._origin_store = store
         if ocr is not None:
             ocr.store = store
         photos = PhotoDescriber(store, caller=getattr(agent, "agent_id", "researcher-primary"),
@@ -808,7 +824,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "embedding_status columns, updated_after/updated_before date "
                 "bounds, or facet keys. Returns {error: ...} when the "
                 "catalog is disabled (no db_path configured). "
-                "fr_researcher_bbe95f12.",
+                "For untrusted origins, only public cards match facet filters. "
+                "Private cards return unranked identifiers only on an exact record_id filter.",
                 {
                     "project": {"type": "string", "required": True},
                     "filters": {"type": "object", "default": None},
@@ -824,7 +841,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "Similarity search over researcher's SelfCatalog index-card "
                 "text (title + abstract/summary tier — never full paper "
                 "bodies). Vector search requires a query_vector AND embedded "
-                "rows; otherwise falls back to text LIKE. fr_researcher_bbe95f12.",
+                "rows; otherwise falls back to text LIKE. Untrusted origins search "
+                "only public cards; use an exact record_id catalog_query to look up a private identifier.",
                 {
                     "project": {"type": "string", "required": True},
                     "query_text": {"type": "string", "default": None},
@@ -1107,20 +1125,187 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     async def handle_distill_repo_docs(self, args):
         return await distill_repo_docs_handler(self, pipeline, args)
 
+    async def blob_sensitivity(blob_id):
+        # A cached card cannot establish that a blob is still public.
+        if store is not None:
+            try:
+                blob = await store.call("blob_metadata", {"blob_id": blob_id})
+                if blob.get("sensitivity") == "public":
+                    return "public"
+            except OCRError:
+                pass
+        return "private"
+
+    def entry_facets(entry):
+        facets = entry_sensitivity_facets(entry)
+        parent_id = entry.metadata.get("parent_id")
+        if parent_id and "sensitivity" not in entry.metadata and not facets.get("source_blob"):
+            parent = pipeline.knowledge.get(parent_id)
+            if parent is not None:
+                return entry_sensitivity_facets(parent)
+        return facets
+
+    async def redact_catalog_rows(result, *, bookkeeping=False):
+        if origin_is_trusted():
+            return result
+        rows = result["rows"]
+        blobs = {}
+        for row in rows:
+            facets = row["facets"]
+            # Older corpus cards do not carry provenance; check their entry.
+            if "sensitivity" not in facets and row["kind"] in ("paper", "idea"):
+                knowledge = getattr(pipeline, "knowledge", None)
+                entry = knowledge.get(row["record_id"]) if knowledge is not None else None
+                if entry is not None:
+                    facets.update(entry_facets(entry))
+            if blob_id := facets.get("source_blob"):
+                blobs[blob_id] = None
+
+        # Bound fan-out and resolve a shared blob just once for all of its pages.
+        ids = list(blobs)
+        for start in range(0, len(ids), 8):
+            batch = ids[start:start + 8]
+            blobs.update(zip(batch, await asyncio.gather(*(blob_sensitivity(key) for key in batch))))
+
+        for i, row in enumerate(rows):
+            facets = row["facets"]
+            sensitivity = blobs.get(facets.get("source_blob"), facets.get("sensitivity"))
+            if sensitivity != "public":
+                safe_facets = {key: facets[key] for key in ("source_blob", "document_id", "version_id",
+                                                          "artifact_id", "page") if key in facets}
+                rows[i] = {key: row[key] for key in ("record_id", "project", "source", "kind")}
+                rows[i].update(text=None, redacted="private", facets={**safe_facets, "sensitivity": "private"})
+                if bookkeeping:
+                    rows[i].update({key: row[key] for key in ("updated_at", "schema_version", "links", "mentions")})
+                    ref = row.get("ref") or {}
+                    skill, ref_args = ref.get("skill"), ref.get("args")
+                    safe_args = {"record_id": row["record_id"]}
+                    if skill == "blob_catalog_citation":
+                        safe_args["project"] = row["project"]
+                    rows[i]["ref"] = ({"skill": skill, "args": safe_args} if
+                                      skill in ("catalog_fetch", "blob_catalog_citation") and ref_args == safe_args
+                                      else None)
+            else:
+                facets["sensitivity"] = sensitivity
+        return result
+
+    @contextmanager
+    def catalog_pages(project, *, scope="project", record_id=None, vector=None):
+        from librarian_lib.catalog import _row_to_dict
+
+        if scope not in ("project", "all_projects"):
+            raise ValueError("scope must be 'project' or 'all_projects'")
+        catalog = catalog_skills.catalog
+        where = ["source = ?"]
+        params = [catalog.source]
+        if scope == "project":
+            where.append("project = ?")
+            params.append(project)
+        if record_id is not None:
+            where.append("record_id = ?")
+            params.append(record_id)
+
+        with catalog._connect() as conn:
+            projection = "*"
+            order = "updated_at DESC"
+            if vector is not None:
+                import sqlite_vec
+
+                conn.enable_load_extension(True)
+                try:
+                    sqlite_vec.load(conn)
+                finally:
+                    conn.enable_load_extension(False)
+                projection += ", vec_distance_cosine(embedding, ?) AS distance"
+                params.insert(0, vector)
+                where.extend(("embedding_status = 'ready'", "embedding IS NOT NULL"))
+                order = "distance ASC"
+            cursor = conn.execute(
+                f"SELECT {projection} FROM records WHERE {' AND '.join(where)} ORDER BY {order}, project, record_id",
+                params,
+            )
+
+            def pages():
+                while batch := cursor.fetchmany(_CATALOG_PAGE_SIZE):
+                    rows = [_row_to_dict(item) for item in batch]
+                    if vector is not None:
+                        for row, item in zip(rows, batch):
+                            row["distance"] = item["distance"]
+                    yield rows
+
+            yield pages()
+
+    def catalog_matches(row, filters):
+        columns = {"kind", "record_id", "schema_version", "embedding_status"}
+        for key, value in filters.items():
+            if key == "updated_after":
+                if row["updated_at"] <= float(value):
+                    return False
+            elif key == "updated_before":
+                if row["updated_at"] >= float(value):
+                    return False
+            elif value is None or (row.get(key) if key in columns else row["facets"].get(key)) != value:
+                return False
+        return True
+
+    def text_matches(rows, query_text):
+        terms = (query_text or "").split()
+        if not terms:
+            return []
+        # Match exactly the catalog's ASCII case folding and LIKE wildcards.
+        # Only public text reaches the predicate.
+        conn = sqlite3.connect(":memory:")
+        try:
+            return [row for row in rows if all(
+                conn.execute("SELECT ? LIKE ?", (row["text"], f"%{term}%")).fetchone()[0] for term in terms
+            )]
+        finally:
+            conn.close()
+
     async def handle_catalog_query(self, args):
         if catalog_skills is None:
             return {"error": "self-catalog is disabled (no db_path configured)"}
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        return catalog_skills.catalog_query(
-            project_raw.strip(),
-            filters=args.get("filters"),
-            jmespath_expr=args.get("jmespath_expr"),
-            fields=args.get("fields"),
-            limit=args.get("limit", 100),
-            scope=args.get("scope", "project"),
-        )
+        project = project_raw.strip()
+        filters = args.get("filters") or {}
+        limit = int(args.get("limit", 100))
+        scope = args.get("scope", "project")
+        if origin_is_trusted():
+            return catalog_skills.catalog_query(project, filters=filters,
+                                                jmespath_expr=args.get("jmespath_expr"), fields=args.get("fields"),
+                                                limit=limit, scope=scope)
+        if limit == 0:
+            return {"count": 0, "rows": []}
+        record_id = filters.get("record_id")
+        rows, private_ids = [], []
+        with catalog_pages(project, scope=scope, record_id=record_id) as pages:
+            for batch in pages:
+                await redact_catalog_rows({"rows": batch})
+                for row in batch:
+                    if row.get("redacted") == "private":
+                        if record_id == row["record_id"]:
+                            private_ids.append(row)
+                    elif catalog_matches(row, filters):
+                        rows.append(row)
+                if limit >= 0 and len(rows) >= limit:
+                    break
+        if private_ids:
+            rows.extend(private_ids)
+        if limit >= 0:
+            rows = rows[:limit]
+        # Alias/projection must not run on private text, even if it hides
+        # the sensitivity facet or returns a scalar rather than a row.
+        if expr := args.get("jmespath_expr"):
+            import jmespath
+
+            projected = jmespath.search(expr, rows)
+            rows = [] if projected is None else projected if isinstance(projected, list) else [projected]
+        if fields := args.get("fields"):
+            rows = [{key: row[key] for key in fields if key in row} if isinstance(row, dict) else row
+                    for row in rows]
+        return {"count": len(rows), "rows": rows}
 
     async def handle_catalog_search(self, args):
         if catalog_skills is None:
@@ -1128,12 +1313,37 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        return catalog_skills.catalog_search(
-            project_raw.strip(),
-            args.get("query_text"),
-            limit=args.get("limit", 20),
-            query_vector=args.get("query_vector"),
-        )
+        project = project_raw.strip()
+        query_text = args.get("query_text")
+        limit = int(args.get("limit", 20))
+        vector = args.get("query_vector")
+        if origin_is_trusted():
+            return catalog_skills.catalog_search(project, query_text, limit=limit, query_vector=vector)
+        result = catalog_skills.catalog_search(project, None, limit=0, query_vector=vector)
+        if limit == 0 or (result["mode"] != "vector" and not query_text):
+            return result
+
+        async def visible_hits(query_vector):
+            rows = []
+            with catalog_pages(project, vector=query_vector) as pages:
+                for batch in pages:
+                    await redact_catalog_rows({"rows": batch})
+                    public = [row for row in batch if row.get("redacted") != "private"]
+                    rows.extend(public if query_vector is not None else text_matches(public, query_text))
+                    if limit >= 0 and len(rows) >= limit:
+                        return rows[:limit]
+            return rows
+
+        if result["mode"] == "vector":
+            data = base64.b64decode(vector) if isinstance(vector, str) else vector
+            try:
+                rows = await visible_hits(data)
+            except (ImportError, sqlite3.Error, ValueError) as exc:
+                result.update(mode="text_fallback", vector_error=str(exc))
+                rows = await visible_hits(None) if query_text else []
+        else:
+            rows = await visible_hits(None)
+        return {**result, "rows": rows, "count": len(rows)}
 
     async def handle_catalog_stats(self, args):
         if catalog_skills is None:
@@ -1153,9 +1363,12 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             since_ts = float(since_ts)
         except (TypeError, ValueError):
             return {"error": "since_ts must be a number"}
-        return catalog_skills.list_since(
-            project_raw.strip(), since_ts, limit=args.get("limit", 100)
-        )
+        limit = int(args.get("limit", 100))
+        if not origin_is_trusted() and (limit < 0 or limit > _MAX_UNTRUSTED_RESYNC_ROWS):
+            limit = _MAX_UNTRUSTED_RESYNC_ROWS
+        return await redact_catalog_rows(catalog_skills.list_since(
+            project_raw.strip(), since_ts, limit=limit
+        ), bookkeeping=True)
 
     async def handle_catalog_mark_stale(self, args):
         if catalog_skills is None:
@@ -1176,6 +1389,13 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         entry = pipeline.knowledge.get(record_id)
         if entry is None:
             return {"error": "not found", "record_id": record_id}
+        if not origin_is_trusted():
+            facets = entry_facets(entry)
+            blob_id = facets.get("source_blob")
+            sensitivity = await blob_sensitivity(blob_id) if blob_id else facets["sensitivity"]
+            if sensitivity == "private":
+                return {"record_id": record_id, "title": None, "content": None, "summary": None, "url": None,
+                        "sensitivity": "private", "redacted": "private"}
         # Papers store their distilled summary under a sibling id
         # (f"{entry.id}_summary", see pipeline._store_distillation) rather
         # than on the entry itself — surface it alongside the raw entry so
@@ -1183,6 +1403,15 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         # catalog card actually described, not just the entry's metadata.
         summary_entry = pipeline.knowledge.get(f"{record_id}_summary")
         summary = None
+        if summary_entry is not None and not origin_is_trusted():
+            summary_facets = entry_facets(summary_entry)
+            summary_blob = summary_facets.get("source_blob")
+            if summary_blob == facets.get("source_blob") and summary_blob:
+                summary_sensitivity = sensitivity
+            else:
+                summary_sensitivity = await blob_sensitivity(summary_blob) if summary_blob else summary_facets["sensitivity"]
+            if summary_sensitivity != "public":
+                summary_entry = None
         if summary_entry is not None:
             try:
                 summary = json.loads(summary_entry.content)
@@ -1422,6 +1651,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         sensitivity = args.get("sensitivity", "private")
         if sensitivity not in ("private", "public"):
             return {"error": "sensitivity must be private or public"}
+        if sensitivity == "public" and not origin_is_trusted():
+            return {"error": "only a trusted origin can ingest a file as public"}
 
         async def work(progress):
             from researcher.fetcher import fetch_file
@@ -1462,6 +1693,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     "format": result.format.value,
                     "fetched_at": result.fetched_at,
                     **result.metadata,
+                    "sensitivity": sensitivity,
                 },
             )
             pipeline.knowledge.add(entry)
@@ -1571,7 +1803,11 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         job = await store.get(job_id)
         if job is None:
             return {"error": "not found", "job_id": job_id}
-        return job.to_status()
+        status = job.to_status()
+        if status["result"] is not None and job.skill == "ingest_file" and not origin_is_trusted():
+            if job.args.get("sensitivity") != "public":
+                status["result"].update(title=None, redacted="private")
+        return status
 
     async def start(self):
         skills = self._all_skills()

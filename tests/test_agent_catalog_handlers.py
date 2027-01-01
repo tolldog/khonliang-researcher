@@ -7,11 +7,13 @@ registered ``_handlers`` dict directly, without a real BaseAgent/bus.
 
 from __future__ import annotations
 
+from contextlib import nullcontext
 from types import MethodType, SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
 
 import pytest
+from khonliang_bus.context import _request_scope
 
 # khonliang-librarian-lib is an optional `[catalog]` extra (pyproject.toml),
 # not a hard dependency. Several tests here build a REAL SelfCatalog via
@@ -24,7 +26,7 @@ pytest.importorskip("librarian_lib")
 from researcher.self_catalog import build_self_catalog
 
 
-def _build_fake_agent(pipeline_stub: Any) -> Any:
+def _build_fake_agent(pipeline_stub: Any, *, request=None) -> Any:
     from researcher.agent import _extend_with_native_handlers
 
     agent = SimpleNamespace(
@@ -37,6 +39,8 @@ def _build_fake_agent(pipeline_stub: Any) -> Any:
         register_skills=lambda: [],
         register_collaborations=lambda: [],
     )
+    if request is not None:
+        agent.request = request
     _extend_with_native_handlers(agent, pipeline_stub)
     return agent
 
@@ -81,6 +85,7 @@ async def test_catalog_query_returns_upserted_records(tmp_path):
             schema_version=1,
             kind="paper",
             text="Title\n\nAbstract",
+            facets={"sensitivity": "public"},
         )
     )
 
@@ -105,6 +110,7 @@ async def test_catalog_search_text_fallback(tmp_path):
             schema_version=1,
             kind="paper",
             text="Consensus voting for multi-agent systems",
+            facets={"sensitivity": "public"},
         )
     )
 
@@ -112,6 +118,104 @@ async def test_catalog_search_text_fallback(tmp_path):
     result = await handler({"project": "khonliang", "query_text": "consensus"})
     assert result["mode"] == "text_fallback"
     assert result["count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_public_catalog_hits_are_not_lost_after_private_pages(tmp_path):
+    from librarian_lib import IndexRecord
+
+    pipeline, catalog = _pipeline_with_catalog(tmp_path)
+    catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id="old-public",
+                               schema_version=1, kind="paper", text="Visible result", updated_at=1,
+                               facets={"sensitivity": "public"}))
+    for i in range(2001):
+        catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id=f"private-{i}",
+                                   schema_version=1, kind="paper", text="Visible result", updated_at=i + 2,
+                                   facets={"sensitivity": "private"}))
+    agent = _build_fake_agent(pipeline)
+
+    query = await agent._handlers["catalog_query"]({"project": "archive", "limit": 1})
+    search = await agent._handlers["catalog_search"]({"project": "archive", "query_text": "Visible", "limit": 1})
+    assert [row["record_id"] for row in query["rows"]] == ["old-public"]
+    assert [row["record_id"] for row in search["rows"]] == ["old-public"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
+async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, origin):
+    from librarian_lib import IndexRecord
+
+    pipeline, catalog = _pipeline_with_catalog(tmp_path)
+    private = SimpleNamespace(title="Hidden title", content="Hidden body", status="ingested",
+                              metadata={"sensitivity": "private", "url": "hidden-url"})
+    summary = SimpleNamespace(title="Hidden summary", content='{"abstract": "hidden"}',
+                              metadata={"parent_id": "private"})
+    entries = {"private": private, "private_summary": summary}
+    pipeline.knowledge = SimpleNamespace(get=entries.get)
+
+    for record_id, kind, text, facets in (
+        ("public", "paper", "Report open to everyone", {"sensitivity": "public"}),
+        ("private", "idea", "Report with a hidden corpus title", {"title": private.title}),
+        ("unmarked", "photo_description", "Report with no marker", {}),
+        ("ocr:blob_a:1", "ocr_page", "Report with a hidden transcription",
+         {"sensitivity": "public", "title": "Hidden scan", "source_blob": "blob_a", "page": 1}),
+    ):
+        ref = ({"skill": "blob_catalog_citation", "args": {"project": "archive", "record_id": record_id}}
+               if kind == "ocr_page" else {"skill": "catalog_fetch", "args": {"record_id": record_id, "secret": "Hidden"}})
+        catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id=record_id,
+                                   schema_version=1, kind=kind, text=text, facets=facets, ref=ref,
+                                   mentions=["related-id"]))
+
+    # A public card may still be indexed when its Store registration changes.
+    async def request(**kwargs):
+        assert kwargs["operation"] == "blob_metadata" and kwargs["args"] == {"blob_id": "blob_a"}
+        return {"result": {"sensitivity": "private"}}
+
+    agent = _build_fake_agent(pipeline, request=request)
+
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
+        search = await agent._handlers["catalog_search"]({"project": "archive", "query_text": "Report"})
+        projection = await agent._handlers["catalog_query"]({
+            "project": "archive", "jmespath_expr": "[].{id: record_id, snippet: text, title: facets.title}",
+        })
+        exact = await agent._handlers["catalog_query"]({
+            "project": "archive", "filters": {"record_id": "ocr:blob_a:1", "title": "a nonmatching guess"},
+        })
+        facet_guess = await agent._handlers["catalog_query"]({
+            "project": "archive", "filters": {"title": "Hidden scan"},
+        })
+        secret_match = await agent._handlers["catalog_search"]({
+            "project": "archive", "query_text": "hidden transcription",
+        })
+        since = await agent._handlers["list_since"]({"project": "archive", "since_ts": 0})
+        fetch = await agent._handlers["catalog_fetch"]({"record_id": "private"})
+        direct_summary = await agent._handlers["catalog_fetch"]({"record_id": "private_summary"})
+
+    hits = {row["record_id"]: row for row in search["rows"]}
+    projected = {row["id"]: row for row in projection["rows"]}
+    assert hits["public"]["text"] == "Report open to everyone"
+    assert projected["public"]["snippet"] == hits["public"]["text"]
+    if origin == "agent":
+        assert hits["ocr:blob_a:1"]["text"] == "Report with a hidden transcription"
+        assert fetch["title"] == private.title and fetch["summary"] == {"abstract": "hidden"}
+        assert direct_summary["content"] == summary.content
+    else:
+        assert set(hits) == set(projected) == {"public"}
+        assert not facet_guess["rows"] and not secret_match["rows"]
+        redacted, = exact["rows"]
+        assert redacted["record_id"] == "ocr:blob_a:1" and redacted["facets"]["page"] == 1
+        assert redacted["text"] is None and redacted["redacted"] == "private"
+        assert "title" not in redacted["facets"] and "updated_at" not in redacted
+        changed = {row["record_id"]: row for row in since["rows"] if row.get("redacted") == "private"}
+        assert set(changed) == {"private", "ocr:blob_a:1", "unmarked"}
+        assert changed["private"]["ref"] is None
+        assert changed["ocr:blob_a:1"]["ref"]["args"] == {"record_id": "ocr:blob_a:1", "project": "archive"}
+        for hit in changed.values():
+            assert hit["schema_version"] == 1 and hit["updated_at"] > 0
+            assert hit["mentions"] == ["related-id"] and hit["links"] == []
+        for payload in (fetch, direct_summary):
+            assert payload["redacted"] == "private"
+            assert all(payload[key] is None for key in ("title", "content", "summary", "url"))
 
 
 @pytest.mark.asyncio
@@ -212,7 +316,7 @@ async def test_catalog_fetch_returns_entry_and_summary():
     paper = SimpleNamespace(
         title="A Paper", content="raw body", metadata={"url": "https://x"}, status="distilled",
     )
-    summary_entry = SimpleNamespace(content=_json.dumps({"abstract": "abs"}))
+    summary_entry = SimpleNamespace(content=_json.dumps({"abstract": "abs"}), metadata={"parent_id": "p1"})
     agent = _build_fake_agent(
         _pipeline_with_knowledge({"p1": paper, "p1_summary": summary_entry})
     )
@@ -226,7 +330,7 @@ async def test_catalog_fetch_returns_entry_and_summary():
 
 @pytest.mark.asyncio
 async def test_catalog_fetch_falls_back_to_content_without_summary():
-    idea = SimpleNamespace(title="An Idea", content="idea body", metadata={}, status="ingested")
+    idea = SimpleNamespace(title="An Idea", content="idea body", metadata={"sensitivity": "public"}, status="ingested")
     agent = _build_fake_agent(_pipeline_with_knowledge({"idea1": idea}))
     handler = agent._handlers["catalog_fetch"]
     result = await handler({"record_id": "idea1"})

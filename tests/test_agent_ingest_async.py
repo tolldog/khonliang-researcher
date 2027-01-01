@@ -548,7 +548,7 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     assert status["error"] is None
     result = status["result"]
     assert result["entry_id"]
-    assert result["title"] == "test.md"
+    assert result["title"] is None and result["redacted"] == "private"
     assert result["format"] == "md"
     # Phases include both distilling AND storing on the happy path.
     phases = [h["phase"] for h in status["history"]]
@@ -556,11 +556,19 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     # Pipeline knowledge store actually received an entry.
     assert len(added) == 1
     assert added[0].title == "test.md"
+    assert added[0].metadata["sensitivity"] == "private"
 
 
 # ---------------------------------------------------------------------------
 # ingest_status
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_untrusted_async_file_ingest_cannot_mark_public():
+    agent = _build_fake_agent(_make_pipeline())
+    result = await agent._handlers["ingest_file_async"]({"path": "/tmp/test.md", "sensitivity": "public"})
+    assert result == {"error": "only a trusted origin can ingest a file as public"}
 
 
 @pytest.mark.asyncio

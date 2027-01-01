@@ -29,6 +29,7 @@ from typing import Literal
 import aiohttp
 import fitz
 import httpx
+from khonliang_bus.context import origin_is_trusted
 from PIL import Image, ImageChops, ImageOps
 from pymupdf import mupdf
 
@@ -110,7 +111,8 @@ class OCRStore:
     def __init__(self, request):
         self._request = request
 
-    async def call(self, operation: str, args: dict, *, missing_ok: bool = False) -> dict | None:
+    async def call(self, operation: str, args: dict, *, missing_ok: bool = False,
+                   accept_private_denial: bool = False) -> dict | None:
         timeout = 600 if operation in {"blob_put", "doc_publish_extraction"} else 30
         try:
             reply = await self._request(agent_id="store-primary", operation=operation, args=args, timeout=timeout)
@@ -124,6 +126,8 @@ class OCRStore:
             if isinstance(error, dict):
                 if missing_ok and error.get("code") == "not_found":
                     return None
+                if accept_private_denial and error.get("code") == "forbidden" and result.get("redacted") == "private":
+                    return result
                 error = error.get("message") or error.get("code")
             raise OCRError(f"Store {operation} failed: {error}")
         return result
@@ -1262,10 +1266,22 @@ class OCR:
             await asyncio.to_thread(self._save_page, entry, record)
         return key, record, False
 
-    async def _locate_stored(self, selector: dict, *, registration_id: str | None = None) -> _StoredInput:
+    async def _locate_stored(self, selector: dict, *, registration_id: str | None = None,
+                             redact: bool = False) -> _StoredInput | dict:
         if self.store is None:
             raise OCRError("Store OCR requires the researcher bus agent")
-        location = await self.store.call("blob_locate", selector)
+        untrusted = redact and not origin_is_trusted()
+        location = await self.store.call("blob_locate", selector, accept_private_denial=untrusted)
+        if untrusted:
+            sensitivity = location.get("sensitivity")
+            if sensitivity is None:
+                # Older Store versions only report sensitivity on metadata.
+                blob = await self.store.call("blob_metadata", {"blob_id": location["blob_id"]})
+                sensitivity = blob.get("sensitivity")
+            if sensitivity != "public":
+                return {**{key: location[key] for key in ("blob_id", "document_id") if key in location},
+                        **{key: selector[key] for key in ("document_id", "version_id") if key in selector},
+                        "sensitivity": "private", "redacted": "private"}
         mime = location["mime"]
         if mime != "application/pdf" and not mime.startswith("image/"):
             raise ValueError("OCR input must be an image or PDF")
@@ -1341,7 +1357,9 @@ class OCR:
         if page_no is not None and (type(page_no) is not int or page_no < 1):
             raise ValueError("page_no must be a positive integer")
         if selector:
-            source = await self._locate_stored(selector)
+            source = await self._locate_stored(selector, redact=True)
+            if isinstance(source, dict):
+                return {**source, "page_no": page_no or 1, "text": None}
             if source.mime == "application/pdf":
                 if page_no is None:
                     raise ValueError("page_no is required for a PDF")
@@ -1403,8 +1421,11 @@ class OCR:
 
     async def _stored_document(
         self, selector: dict, mode: Mode, start_page: int, *, registration_id: str | None = None,
+        redact: bool = False,
     ) -> dict:
-        source = await self._locate_stored(selector, registration_id=registration_id)
+        source = await self._locate_stored(selector, registration_id=registration_id, redact=redact)
+        if isinstance(source, dict):
+            return {**source, "pages": None, "start_page": start_page}
         total = await asyncio.to_thread(_pdf_count, source.data) if source.mime == "application/pdf" else 1
         if not total:
             raise ValueError("OCR document has no pages")
@@ -1436,7 +1457,7 @@ class OCR:
         if type(start_page) is not int or start_page < 1:
             raise ValueError("start_page must be a positive integer")
         if selector:
-            return await self._stored_document(selector, mode, start_page)
+            return await self._stored_document(selector, mode, start_page, redact=True)
         pdf, images, total = await asyncio.to_thread(self._document_sources, path, start_page)
         end_page = min(total, start_page + self.max_pages - 1)
         rows, keys, cached_pages = [], [], 0

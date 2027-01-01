@@ -9,6 +9,7 @@ import math
 import struct
 
 import aiohttp
+from khonliang_bus.context import origin_is_trusted
 
 from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import OCRStore, _ollama_slot
@@ -328,6 +329,10 @@ class BlobCatalog:
         blob = await self.store.call("blob_metadata", {"blob_id": blob_id})
         if not any(reg["project"] == project for reg in blob["registrations"]):
             raise BlobIndexError("Source blob is no longer registered in this project")
+        if not origin_is_trusted() and blob.get("sensitivity") != "public":
+            ids = {key: facets[key] for key in ("document_id", "version_id", "artifact_id", "page") if key in facets}
+            return {"record_id": record_id, "blob_id": blob_id, "kind": record.kind, **ids,
+                    "excerpt": None, "url": None, "sensitivity": "private", "redacted": "private"}
         location = await self.store.call("blob_locate", {"blob_id": blob_id})
         if record.kind == "ocr_page":
             source = await self.store.call("artifact_excerpt", {

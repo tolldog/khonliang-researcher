@@ -38,6 +38,7 @@ def _add_paper_with_summary(pipeline, entry_id="e1"):
     pipeline.knowledge.add(KnowledgeEntry(
         id=f"{entry_id}_summary", tier=Tier.DERIVED, title=f"Summary: {URL}",
         content=f"# {URL}\n", scope="research", tags=["summary"],
+        metadata={"parent_id": entry_id},
     ))
     pipeline._url_index[URL] = entry_id
 

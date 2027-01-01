@@ -48,6 +48,7 @@ def _add(pipeline, entry_id, status):
     pipeline.knowledge.add(KnowledgeEntry(
         id=entry_id, tier=Tier.IMPORTED, title=entry_id, content="body",
         scope="research", tags=["paper"], status=status,
+        metadata={"sensitivity": "public"},
     ))
 
 

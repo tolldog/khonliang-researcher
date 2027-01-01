@@ -14,6 +14,7 @@ import unicodedata
 from pathlib import Path
 
 import httpx
+from khonliang_bus.context import bus_request_fields, bus_request_headers
 
 MODELS = ("gemma4:12b", "qwen3.5:9b")
 FIELDS = ("photo_format", "era_estimate", "inscriptions", "studio_name", "studio_city")
@@ -55,14 +56,17 @@ def run(args) -> list[dict]:
                 blob_id, expected = entry["blob_id"], entry.get("expected", {})
                 row = {"model": model, "blob_id": blob_id, "expected": expected, "unsupported_fields": None}
                 try:
-                    response = client.post(args.bus.rstrip("/") + "/v1/request", json={
+                    response = client.post(args.bus.rstrip("/") + "/v1/request", headers=bus_request_headers(), json={
                         "agent_id": "researcher-primary", "operation": "describe_photo", "timeout": args.timeout,
                         "args": {"blob_id": blob_id, "model": model, "prompt_profile": args.prompt_profile},
+                        **bus_request_fields(),
                     })
                     response.raise_for_status()
                     envelope = response.json()
                     prediction = envelope.get("result", envelope)
-                    if not isinstance(prediction, dict) or "description" not in prediction:
+                    if isinstance(prediction, dict) and prediction.get("redacted") == "private":
+                        row["error"] = "Private photo description was redacted by the bus origin gate"
+                    elif not isinstance(prediction, dict) or "description" not in prediction:
                         row["error"] = prediction.get("error", "No description returned") if isinstance(prediction, dict) else "No description returned"
                     else:
                         row.update(prediction=prediction, field_scores=field_scores(expected, prediction))
