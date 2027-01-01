@@ -282,8 +282,10 @@ check the source, especially when the overall `needs_review` flag is set.
 The result also includes `blob_id`, `model`, `prompt_version`, `status`
 (`created` or `skipped`), and linked Store `artifacts`. This preserves existing
 OCR extractions. Vision and inscription OCR run locally; the model must be in
-the `photo_description.local_models` allowlist. Enable `ocr.enabled` to
-transcribe inscriptions.
+the `photo_description.local_models` allowlist. `photo_description.box_order`
+sets the coordinate order requested from each model: `gemma4:12b` defaults to
+`yxyx`; unlisted models use `xyxy`. The result always returns `xyxy` boxes.
+Enable `ocr.enabled` to transcribe inscriptions.
 
 ## Repository Boundaries
 

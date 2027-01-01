@@ -158,6 +158,7 @@ async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
     assert not result["needs_review"] and not inscription["needs_review"]
     assert result["studio"] == {"name": "Example Studio", "city": None, "inferred": True}
     assert [request["metadata"]["role"] for request in calls] == ["describe_photo", "describe_photo_inscription"]
+    assert "[top, left, bottom, right]" in calls[0]["messages"][0]["content"]
 
     output["text_regions"][0]["kind"] = "handwriting"
     result = await service.describe_photo("blob_b")
@@ -173,12 +174,41 @@ async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
 
 @pytest.mark.asyncio
 async def test_qwen_retains_horizontal_first_box_order(backend):
-    _, _, output, _, service = backend
+    _, calls, output, _, service = backend
     output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
     result = await service.describe_photo("blob_a", model="qwen3.5:9b")
     inscription, = result["inscriptions"]
     assert inscription["box"] == [90, 320, 350, 455]
     assert inscription["text"] == "Example Studio, Testville"
+    assert "[left, top, right, bottom]" in calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_box_order_override_updates_prompt_and_bypasses_a_saved_recipe(backend, tmp_path):
+    store, calls, output, _, original = backend
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
+    old = await original.describe_photo("blob_a")
+    service = photo.PhotoDescriber(OCRStore(store.request), config={
+        "photo_description": {"timeout_s": 40, "box_order": {"gemma4:12b": "xyxy"}},
+        "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr"},
+    })
+    output["text_regions"][0]["box"] = [90, 320, 350, 455]
+    result = await service.describe_photo("blob_a")
+    assert result["status"] == "created"
+    assert result["artifacts"][0]["artifact_id"] != old["artifacts"][0]["artifact_id"]
+    assert result["inscriptions"][0]["box"] == [90, 320, 350, 455]
+    assert "[left, top, right, bottom]" in calls[-1]["messages"][0]["content"]
+
+
+def test_margin_finds_address_separate_from_the_logo():
+    image = Image.new("L", (500, 400), "white")
+    draw = ImageDraw.Draw(image)
+    for offset in (70, 345):
+        for x in range(offset, offset + 50, 9):
+            draw.rectangle((x, 366, x + 4, 373), fill=0)
+    logo, address = photo._margin_regions(image)
+    assert logo[0] <= 140 < logo[2] < 500
+    assert 500 < address[0] <= 690 < address[2]
 
 
 def test_high_entropy_photo_crop_fits_dispatcher_request_limit():
