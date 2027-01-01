@@ -15,7 +15,7 @@ import logging
 import sys
 import time
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 
 from khonliang.knowledge.store import Tier, EntryStatus
 from khonliang.mcp import KhonliangMCPServer, compact_list, compact_entry, truncate, brief_or_full, format_response
@@ -370,15 +370,19 @@ Most tools accept detail="compact|brief|full":
             return f"Error fetching {url}: {e}"
 
     @mcp.tool()
-    async def ingest_file(path: str) -> str:
+    async def ingest_file(path: str, sensitivity: Literal["private", "public"] = "private") -> str:
         """Ingest a local file (PDF, image, HTML, Markdown, or text).
 
         Reads the file, auto-detects format, extracts text, and stores it.
+        Image-only PDFs registered in Store use the given sensitivity.
         Returns the entry ID for later distillation.
         """
         from researcher.fetcher import fetch_file
         try:
-            result = await fetch_file(path, **fetch_options(pipeline))
+            options = fetch_options(pipeline)
+            if sensitivity != "private":
+                options["sensitivity"] = sensitivity
+            result = await fetch_file(path, **options)
             if not result.content.strip():
                 return f"No text content extracted from: {path}"
 

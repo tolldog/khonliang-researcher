@@ -17,6 +17,7 @@ import time
 from collections import deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from statistics import median
@@ -24,6 +25,7 @@ from typing import Literal
 
 import aiohttp
 import fitz
+import httpx
 from PIL import Image, ImageChops, ImageOps
 from pymupdf import mupdf
 
@@ -70,6 +72,37 @@ class OCRError(RuntimeError):
     """OCR could not decode or transcribe a page."""
 
 
+class OCRStore:
+    """Raw Store skill requests, with the bus and skill envelopes unwrapped."""
+
+    def __init__(self, request):
+        self._request = request
+
+    async def call(self, operation: str, args: dict, *, missing_ok: bool = False) -> dict | None:
+        try:
+            reply = await self._request(agent_id="store-primary", operation=operation, args=args)
+        except (httpx.HTTPError, ValueError) as exc:
+            raise OCRError(f"Store {operation} request failed ({type(exc).__name__})") from None
+        result = reply.get("result", reply)
+        if not isinstance(result, dict):
+            raise OCRError(f"Store {operation} returned an invalid response")
+        if "error" in result:
+            error = result["error"]
+            if isinstance(error, dict):
+                if missing_ok and error.get("code") == "not_found":
+                    return None
+                error = error.get("message") or error.get("code")
+            raise OCRError(f"Store {operation} failed: {error}")
+        return result
+
+
+@dataclass(frozen=True)
+class _StoredInput:
+    path: Path
+    mime: str
+    target: dict
+
+
 def _mode(mode: str) -> None:
     if mode not in PROMPTS:
         raise ValueError("mode must be text, table, or formula")
@@ -93,6 +126,51 @@ def _render_pdf(source: bytes | Path, page_no: int, dpi: int) -> bytes:
 
 def _open_pdf(source: bytes | Path) -> fitz.Document:
     return fitz.open(stream=source, filetype="pdf") if isinstance(source, bytes) else fitz.open(source)
+
+
+def _verified_file(path: str, expected_sha256: str) -> Path:
+    source = Path(path)
+    with source.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected_sha256:
+            raise OCRError("Store OCR input SHA-256 mismatch")
+    return source
+
+
+def _stored_page_sizes(source: _StoredInput, pages: list[int], dpi: int) -> dict[int, dict]:
+    if source.mime == "application/pdf":
+        with PDF_LOCK, _open_pdf(source.path) as doc:
+            scale = fitz.Matrix(dpi / 72, dpi / 72)
+            sizes = {page: (doc[page - 1].rect * scale).irect for page in pages}
+            return {page: {"width": rect.width, "height": rect.height, "unit": "px"}
+                    for page, rect in sizes.items()}
+    with Image.open(source.path) as image:
+        width, height = image.size
+        if image.getexif().get(274) in (5, 6, 7, 8):
+            width, height = height, width
+        return {1: {"width": width, "height": height, "unit": "px"}}
+
+
+def _store_target(path, inline, blob_id, document_id, version_id, *, page: bool) -> dict:
+    for name, value in (("blob_id", blob_id), ("document_id", document_id), ("version_id", version_id)):
+        if value is not None and (not isinstance(value, str) or not value.strip()):
+            raise ValueError(f"{name} must be a non-empty string")
+    if sum(value is not None for value in (path, inline, blob_id, document_id)) != 1:
+        inline_option = ", image_base64" if page else ""
+        raise ValueError(f"provide exactly one of path{inline_option}, blob_id or document_id")
+    selector = {key: value for key, value in (("blob_id", blob_id), ("document_id", document_id))
+                if value is not None}
+    if version_id is not None:
+        if not selector:
+            raise ValueError("version_id requires blob_id or document_id")
+        selector["version_id"] = version_id
+    return selector
+
+
+def _extraction_page(row: dict) -> dict:
+    # Triage, not a model probability. Preserve both the signal and the explanation.
+    confidence = 0.0 if not row["text"].strip() else 0.5 if row["needs_review"] else 0.9
+    return {**{key: row[key] for key in ("page_no", "text", "needs_review", "script_hint", "review_reason")
+               if key in row}, "confidence": confidence}
 
 
 def _pdf_count(path: Path) -> int:
@@ -356,6 +434,7 @@ class OCR:
         dpi: int = 150, timeout_s: float = 180, max_pages: int = 20,
         cache_dir: str | Path = "data/ocr", allowed_roots: list[str | Path] | None = None,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
+        staging_dir: str | Path = "/opt/khonliang/data/documents/researcher-staging",
     ):
         if min(dpi, timeout_s, max_pages, text_threshold) <= 0:
             raise ValueError("OCR dpi, timeout_s, max_pages and text_threshold must be positive")
@@ -372,6 +451,12 @@ class OCR:
             raise ValueError("ocr.allowed_roots must contain only absolute directories")
         self.allowed_roots = tuple(root.resolve() for root in roots)
         self.text_threshold = text_threshold
+        self.staging_dir = Path(staging_dir).expanduser().absolute()
+        self.store: OCRStore | None = None
+
+    @property
+    def tag(self) -> str:
+        return self.model.rsplit(":", 1)[-1] if ":" in self.model else "latest"
 
     @classmethod
     def from_config(cls, config: dict) -> OCR | None:
@@ -453,7 +538,7 @@ class OCR:
                 review_reason = "Too little text to judge the script; verify against the source image."
             record = {
                 "text": "\n\n".join(parts), "model": self.model,
-                "tag": self.model.rsplit(":", 1)[-1] if ":" in self.model else "latest",
+                "tag": self.tag,
                 "page_size": size, "seconds": round(time.monotonic() - started, 3),
                 "created_at": datetime.now(timezone.utc).isoformat(), "script_hint": script,
                 "needs_review": review_reason is not None,
@@ -463,16 +548,76 @@ class OCR:
             await asyncio.to_thread(self._save_page, entry, record)
         return key, record, False
 
+    async def _locate_stored(self, selector: dict, *, registration_id: str | None = None) -> _StoredInput:
+        if self.store is None:
+            raise OCRError("Store OCR requires the researcher bus agent")
+        location = await self.store.call("blob_locate", selector)
+        mime = location["mime"]
+        if mime != "application/pdf" and not mime.startswith("image/"):
+            raise ValueError("OCR input must be an image or PDF")
+        path = await asyncio.to_thread(_verified_file, location["path"], location["sha256"])
+        document_id = registration_id or selector.get("document_id") or location.get("document_id")
+        target = {"document_id": document_id} if document_id else {"blob_id": selector["blob_id"]}
+        return _StoredInput(path, mime, target)
+
+    async def _stored_pages(self, source: _StoredInput, pages: list[int], mode: Mode) -> tuple[dict, list[dict]]:
+        extractor_version = f"{self.tag}:{PROMPT_VERSION}"
+        if mode != "text":
+            extractor_version += f":{mode}"
+        args = {**source.target, "extractor": "glm-ocr", "extractor_version": extractor_version}
+        existing = await self.store.call("doc_extraction_get", {**args, "pages": pages}, missing_ok=True)
+        cached = {row["page_no"]: row for row in existing["pages"]} if existing else {}
+        sizes = await asyncio.to_thread(_stored_page_sizes, source, list(cached), self.dpi) if cached else {}
+        rows, fresh = [], []
+        for page in pages:
+            if page in cached:
+                record = {
+                    "script_hint": "indeterminate", **cached[page], "page_size": sizes[page], "seconds": 0,
+                    "model": existing.get("model") or self.model, "tag": self.tag,
+                    "created_at": existing["created_at"], "cached": True,
+                }
+            else:
+                if source.mime == "application/pdf":
+                    image = await asyncio.to_thread(_render_pdf, source.path, page, self.dpi)
+                else:
+                    image = await asyncio.to_thread(source.path.read_bytes)
+                _, result, reused_local = await self._recognize(image, mode)
+                record = {**result, "page_no": page, "cached": reused_local}
+                extraction_page = _extraction_page(record)
+                record["confidence"] = extraction_page["confidence"]
+                fresh.append(extraction_page)
+            rows.append(record)
+        published = await self.store.call(
+            "doc_publish_extraction", {**args, "model": self.model, "pages": fresh},
+        ) if fresh else existing
+        sections = {s["page_no"]: {"ordinal": s["ordinal"], "body_hash": s["body_hash"]}
+                    for s in published["sections"]}
+        for row in rows:
+            row["section"] = sections[row["page_no"]]
+        return {key: published[key] for key in ("document_id", "version_id")}, rows
+
     async def ocr_page(
         self, *, path: str | Path | None = None, image_base64: str | None = None,
+        blob_id: str | None = None, document_id: str | None = None, version_id: str | None = None,
         page_no: int | None = None, mode: Mode = "text",
     ) -> dict:
         """Return a Markdown transcription of an image or one 1-based PDF page."""
         _mode(mode)
-        if (path is None) == (image_base64 is None):
-            raise ValueError("provide exactly one of path or image_base64")
+        selector = _store_target(path, image_base64, blob_id, document_id, version_id, page=True)
         if page_no is not None and (type(page_no) is not int or page_no < 1):
             raise ValueError("page_no must be a positive integer")
+        if selector:
+            source = await self._locate_stored(selector)
+            if source.mime == "application/pdf":
+                if page_no is None:
+                    raise ValueError("page_no is required for a PDF")
+                total = await asyncio.to_thread(_pdf_count, source.path)
+                if page_no > total:
+                    raise ValueError(f"page_no exceeds the PDF's {total} pages")
+            elif page_no is not None:
+                raise ValueError("page_no is only for PDF input")
+            identity, (row,) = await self._stored_pages(source, [page_no or 1], mode)
+            return {**row, **identity}
         if path is not None:
             source = await asyncio.to_thread(self._input_file, path)
             if source.suffix.lower() == ".pdf":
@@ -522,11 +667,42 @@ class OCR:
             pages = [self._input_file(pages[i]) for i in range(start, min(total, start + self.max_pages))]
         return source, pages, total
 
-    async def ocr_document(self, *, path: str | Path, mode: Mode = "text", start_page: int = 1) -> dict:
-        """Write a JSONL sidecar for a chunk starting at a 1-based page."""
+    async def _stored_document(
+        self, selector: dict, mode: Mode, start_page: int, *, registration_id: str | None = None,
+    ) -> dict:
+        source = await self._locate_stored(selector, registration_id=registration_id)
+        total = await asyncio.to_thread(_pdf_count, source.path) if source.mime == "application/pdf" else 1
+        if not total:
+            raise ValueError("OCR document has no pages")
+        if start_page > total:
+            raise ValueError(f"start_page must be between 1 and {total}")
+        end_page = min(total, start_page + self.max_pages - 1)
+        identity, rows = await self._stored_pages(source, list(range(start_page, end_page + 1)), mode)
+        return {
+            **identity, "pages": rows, "total_pages": total, "processed_pages": len(rows),
+            "cached_pages": sum(row["cached"] for row in rows),
+            "needs_review_pages": [row["page_no"] for row in rows if row["needs_review"]],
+            "start_page": start_page, "end_page": end_page,
+            "next_start_page": end_page + 1 if end_page < total else None,
+            "truncated": end_page < total,
+        }
+
+    async def ocr_registered_pdf(self, *, blob_id: str, document_id: str) -> dict:
+        """OCR ingest's first chunk against the registration returned by blob_put."""
+        return await self._stored_document({"blob_id": blob_id}, "text", 1, registration_id=document_id)
+
+    async def ocr_document(
+        self, *, path: str | Path | None = None, blob_id: str | None = None,
+        document_id: str | None = None, version_id: str | None = None,
+        mode: Mode = "text", start_page: int = 1,
+    ) -> dict:
+        """Transcribe a chunk starting at a 1-based page and persist its results."""
         _mode(mode)
+        selector = _store_target(path, None, blob_id, document_id, version_id, page=False)
         if type(start_page) is not int or start_page < 1:
             raise ValueError("start_page must be a positive integer")
+        if selector:
+            return await self._stored_document(selector, mode, start_page)
         pdf, images, total = await asyncio.to_thread(self._document_sources, path, start_page)
         end_page = min(total, start_page + self.max_pages - 1)
         rows, keys, cached_pages = [], [], 0

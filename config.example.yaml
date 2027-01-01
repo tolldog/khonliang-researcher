@@ -74,6 +74,7 @@ ocr:
   cache_dir: data/ocr
   text_threshold: 32  # native alphanumeric characters needed to skip OCR
   allowed_roots: []  # absolute directories to allow for local OCR (deny by default)
+  staging_dir: /opt/khonliang/data/documents/researcher-staging  # authenticated PDF downloads; allow in Store
 
 predicate_aliases:
   applicable_to: applies_to
