@@ -200,8 +200,9 @@ require review or individual crops.
 
 Each tile requests token log probabilities from Ollama. Page `confidence` is
 the mean of `exp(logprob)` for returned non-whitespace tokens in the kept
-text; it excludes deduplicated overlap and is `null` when no scores are
-available. If only some tiles have scores, only those tokens contribute.
+text; it excludes outer model Markdown fences and deduplicated overlap, and
+is `null` when no scores are available. If only some tiles have scores, only
+those tokens contribute.
 This is a model score, **not** an estimate of transcription accuracy:
 confident substitutions and missing text can still require human review.
 
@@ -254,6 +255,37 @@ report-only. Script pages use the bundled [Pacifico](https://github.com/googlefo
 SIL Open Font License fixture; no system script font is needed. Use
 `--script-font /path/to/cursive.ttf` to override it or `--show-text` for the
 reference and transcription.
+
+## Describe historical photos
+
+`researcher-primary` accepts `describe_photo(blob_id, prompt_profile?, model?)`
+for a Store image. For sequential, resumable processing, use `describe_photos`
+with exactly one of `blob_ids` (a list of Store IDs) or `collection` (the value
+of the Store registration's `collection` metadata). A batch returns `results`
+with each blob's status, artifact references or error.
+
+The single-photo result has two representations:
+
+- `prose` is a Markdown **string** suitable to display or print.
+- `description` is an **object**, not a string. It contains `people_count`
+  (integer or `null`), `approximate_ages` (age-band strings), `poses` (strings),
+  `setting` (string or `null`), `objects` (strings), and `inferred: true`.
+
+Other fields include `photo_format` (format and confidence), `era_estimate`
+(year range, confidence and cues), `studio` (name/city when supported by OCR),
+and `inscriptions`. Each inscription gives its kind, optional OCR `text`,
+confidence, inferred/review flags, and a normalized `[left, top, right, bottom]`
+box on a 0–1000 scale. If no text is legible, `text` is `null` and
+`needs_review` is true. All descriptions are leads, not identities or facts;
+check the source, especially when the overall `needs_review` flag is set.
+
+The result also includes `blob_id`, `model`, `prompt_version`, `status`
+(`created` or `skipped`), and linked Store `artifacts`. This preserves existing
+OCR extractions. Vision and inscription OCR run locally; the model must be in
+the `photo_description.local_models` allowlist. `photo_description.box_order`
+sets the coordinate order requested from each model: `gemma4:12b` defaults to
+`yxyx`; unlisted models use `xyxy`. The result always returns `xyxy` boxes.
+Enable `ocr.enabled` to transcribe inscriptions.
 
 ## Repository Boundaries
 

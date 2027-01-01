@@ -16,6 +16,7 @@ import threading
 import time
 from bisect import bisect_left, bisect_right
 from collections import Counter, deque
+from collections.abc import Callable
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -38,7 +39,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "13"
+PROMPT_VERSION = "14"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -50,6 +51,12 @@ _MAX_WORD_CHARS = 64
 _MAX_WORD_ALTERNATIVES = 5
 _TOP_LOGPROBS = _MAX_WORD_ALTERNATIVES + 1  # The chosen token is itself one of the candidates.
 _WORD = re.compile(r"\S+")
+_OCR_FENCE = re.compile(
+    r"(?P<fence>`{3,}|~{3,})[ \t]*(?:[\w.+-]+)?[ \t]*\r?\n"
+    r"(?P<body>.*?)(?:\r?\n|(?<=\n))[ \t]*(?P=fence)[ \t]*",
+    re.DOTALL,
+)
+_OCR_MARKDOWN_WRAPPER = re.compile(r"<markdown>(?P<body>.*?)</markdown>", re.IGNORECASE | re.DOTALL)
 _MAX_PIXELS = 40_000_000
 _OLLAMA_QUEUE: deque[tuple[Future, bool]] = deque()
 _OLLAMA_QUEUE_LOCK = threading.Lock()
@@ -773,7 +780,8 @@ def _margin_layout(
     return None
 
 
-def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[_Tile], dict, str]:
+def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False,
+           encode: Callable[[Image.Image], str] = _encode_image) -> tuple[list[_Tile], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise OCRError("image is too large for OCR")
@@ -796,7 +804,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
         if body_mask.getbbox() is None:
             return [], size, "printed"
         image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        return [_Tile(_encode_image(image), False)], size, _script_hint([body_mask])
+        return [_Tile(encode(image), False)], size, _script_hint([body_mask])
     margin_layout = _margin_layout(preview, body_mask) if mode == "text" else None
     if margin_layout is None:
         mask, margins = body_mask, []
@@ -867,7 +875,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
         # Keep adjacent regions out of the crop, but give tight text margins.
         # Bound dense high-DPI tiles without distorting their aspect ratio.
         crop.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        tiles.append(_Tile(_encode_image(ImageOps.expand(crop, border=10, fill="white")), overlaps, margin))
+        tiles.append(_Tile(encode(ImageOps.expand(crop, border=10, fill="white")), overlaps, margin))
 
     def append_region(box: _Box, *, margin: bool = False) -> None:
         x0, y0, x1, y1 = box
@@ -893,11 +901,22 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
     return tiles, size, script
 
 
-def _tile_span(previous: str, text: str) -> tuple[int, int]:
-    """Find the kept span before calculating probabilities and page offsets."""
+def _tile_span(previous: str, text: str) -> tuple[int, int, bool]:
+    """Strip outer OCR wrappers and overlap without moving token source offsets."""
     start = len(text) - len(text.lstrip())
     end = len(text.rstrip())
-    if start < end and previous:
+    while start < end:
+        wrapper = (_OCR_FENCE.fullmatch(text, start, end)
+                   or _OCR_MARKDOWN_WRAPPER.fullmatch(text, start, end))
+        if wrapper is None:
+            break
+        start, end = wrapper.span("body")
+        while start < end and text[start].isspace():
+            start += 1
+        while start < end and text[end - 1].isspace():
+            end -= 1
+    had_text = start < end
+    if had_text and previous:
         # Remove exact shared lines only at a known crop overlap. Keep
         # original line endings so the token spans still address this text.
         left, right = previous.splitlines(), text[start:end].splitlines(keepends=True)
@@ -909,7 +928,7 @@ def _tile_span(previous: str, text: str) -> tuple[int, int]:
                 while start < end and text[start].isspace():
                     start += 1
                 break
-    return start, end
+    return start, end, had_text
 
 
 @dataclass(frozen=True, slots=True)
@@ -1202,8 +1221,7 @@ class OCR:
                     for tile in tiles:
                         text, logprobs = await self._generate(session, tile.encoded, mode)
                         previous = parts[-1] if tile.overlaps and previous_tile_has_text else ""
-                        start, end = _tile_span(previous, text)
-                        previous_tile_has_text = bool(text) and not text.isspace()
+                        start, end, previous_tile_has_text = _tile_span(previous, text)
                         if start >= end:
                             continue
                         if tile.margin and not margin_heading:
@@ -1224,7 +1242,7 @@ class OCR:
             low_word_rate = low_count / word_count if word_count else None
             review_reason = None
             if not parts:
-                review_reason = "No text recognized; verify against the source image."
+                review_reason = "No legible text recognized; verify against the source image."
             elif confidence is not None and confidence < self.review_threshold:
                 review_reason = "Low mean token confidence; verify against the source image."
             elif low_word_rate is not None and low_word_rate > self.low_word_rate_threshold:

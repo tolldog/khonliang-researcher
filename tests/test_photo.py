@@ -3,6 +3,7 @@ import base64
 import hashlib
 import io
 from json import dumps
+from random import Random
 from contextlib import asynccontextmanager
 
 import aiohttp
@@ -91,7 +92,8 @@ def backend(tmp_path, monkeypatch):
         else:
             assert json["model"] == "glm-ocr:q8_0" and json["logprobs"] and json["top_logprobs"] > 0
             assert json["timeout_s"] == 40 and session.timeout.total > json["timeout_s"]
-            result = {"text": "Example Studio, Testville", "logprobs": [{"token": "Example Studio, Testville", **tokens}]}
+            answer = tokens.get("answer", "Example Studio, Testville")
+            result = {"text": answer, "logprobs": [{"token": answer, "logprob": tokens["logprob"]}]}
         response.body = {"locality": "gpu_local", "result": result}
         yield response
 
@@ -146,15 +148,17 @@ async def test_rejects_invalid_structured_output_without_publishing(backend, fau
 @pytest.mark.asyncio
 async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
     _, calls, output, tokens, service = backend
-    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
     output["studio"] = {"name": "Example Studio", "city": "Different City"}
     result = await service.describe_photo("blob_a")
     inscription, = result["inscriptions"]
     assert inscription["text"] == "Example Studio, Testville"
+    assert inscription["box"] == [90, 320, 350, 455]
     assert inscription["confidence"] > 0.99 and inscription["inferred"]
     assert not result["needs_review"] and not inscription["needs_review"]
     assert result["studio"] == {"name": "Example Studio", "city": None, "inferred": True}
     assert [request["metadata"]["role"] for request in calls] == ["describe_photo", "describe_photo_inscription"]
+    assert "[top, left, bottom, right]" in calls[0]["messages"][0]["content"]
 
     output["text_regions"][0]["kind"] = "handwriting"
     result = await service.describe_photo("blob_b")
@@ -163,16 +167,76 @@ async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
 
     tokens["logprob"] = -0.5
     # A changed crop avoids the existing cached OCR record.
-    output["text_regions"] = [{"box": [70, 310, 360, 450], "kind": "studio_imprint"}]
+    output["text_regions"] = [{"box": [310, 70, 450, 360], "kind": "studio_imprint"}]
     result = await service.describe_photo("blob_c")
     assert result["inscriptions"][0]["confidence"] < 0.7 and result["needs_review"]
+
+
+@pytest.mark.asyncio
+async def test_qwen_retains_horizontal_first_box_order(backend):
+    _, calls, output, _, service = backend
+    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    result = await service.describe_photo("blob_a", model="qwen3.5:9b")
+    inscription, = result["inscriptions"]
+    assert inscription["box"] == [90, 320, 350, 455]
+    assert inscription["text"] == "Example Studio, Testville"
+    assert "[left, top, right, bottom]" in calls[0]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_box_order_override_updates_prompt_and_bypasses_a_saved_recipe(backend, tmp_path):
+    store, calls, output, _, original = backend
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
+    old = await original.describe_photo("blob_a")
+    service = photo.PhotoDescriber(OCRStore(store.request), config={
+        "photo_description": {"timeout_s": 40, "box_order": {"gemma4:12b": "xyxy"}},
+        "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr"},
+    })
+    output["text_regions"][0]["box"] = [90, 320, 350, 455]
+    result = await service.describe_photo("blob_a")
+    assert result["status"] == "created"
+    assert result["artifacts"][0]["artifact_id"] != old["artifacts"][0]["artifact_id"]
+    assert result["inscriptions"][0]["box"] == [90, 320, 350, 455]
+    assert "[left, top, right, bottom]" in calls[-1]["messages"][0]["content"]
+
+
+def test_margin_finds_address_separate_from_the_logo():
+    image = Image.new("L", (500, 400), "white")
+    draw = ImageDraw.Draw(image)
+    for offset in (70, 345):
+        for x in range(offset, offset + 50, 9):
+            draw.rectangle((x, 366, x + 4, 373), fill=0)
+    logo, address = photo._margin_regions(image)
+    assert logo[0] <= 140 < logo[2] < 500
+    assert 500 < address[0] <= 690 < address[2]
+
+
+def test_high_entropy_photo_crop_fits_dispatcher_request_limit():
+    width, height = 1780, 1480
+    image = Image.frombytes("RGB", (width, height), Random(17).randbytes(width * height * 3))
+    image_field = photo._encode_local_jpeg(image)
+    request = dumps({"format": photo._VISION_SCHEMA, "messages": [{"images": [image_field]}]})
+    assert len(request.encode()) < 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_empty_markdown_fence_is_not_a_photo_inscription(backend):
+    _, _, output, tokens, service = backend
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
+    tokens["answer"] = "```markdown\n\n```"
+    result = await service.describe_photo("blob_a")
+    inscription, = result["inscriptions"]
+    assert inscription["text"] is None and inscription["confidence"] is None
+    assert inscription["needs_review"] and result["needs_review"]
+    assert "No legible text" in inscription["review_reason"]
+    assert "```" not in result["prose"]
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("config", [{"enabled": False}, {"enabled": True, "allowed_roots": "invalid"}])
 async def test_disabled_or_invalid_ocr_does_not_stop_visual_description(backend, config):
     store, calls, output, _, _ = backend
-    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
     service = photo.PhotoDescriber(OCRStore(store.request), config={"ocr": config})
     result = await service.describe_photo("blob_a")
     assert result["description"]["people_count"] == 2

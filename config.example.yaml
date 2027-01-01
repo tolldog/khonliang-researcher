@@ -84,6 +84,8 @@ ocr:
 photo_description:
   model: gemma4:12b
   local_models: [gemma4:12b, qwen3.5:9b]  # exact names known to run locally
+  box_order:  # exact model names; unlisted models use xyxy
+    "gemma4:12b": yxyx
   timeout_s: 180  # per request, including dispatcher queue time
   allow_public_cloud: false  # reserved; there is no cloud transport
   public_cloud_models: []    # these names cannot be submitted to local Ollama

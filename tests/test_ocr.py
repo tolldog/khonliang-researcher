@@ -330,7 +330,7 @@ async def test_empty_tile_does_not_discard_other_transcribed_tiles(tmp_path, bac
     service = OCR(cache_dir=tmp_path / "cache")
     data = base64.b64encode(page_image(layout=True)).decode()
     backend.answer = lambda image: "County Register" if image.height < 100 else (
-        "" if image.width < 220 else "Right column entry"
+        "```markdown\n\n```" if image.width < 220 else "Right column entry"
     )
     result = await service.ocr_page(image_base64=data)
     assert not result["cached"]
@@ -519,9 +519,10 @@ async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path
     ))
     backend.replies.extend([
         Reply({
-            "response": "  Édition\nshared\n",
-            "logprobs": [_token("  ", 0.01), _token("�", 0.9, bytes=[195]), _token("�", 0.8, bytes=[137]),
-                         _token("dition", 0.95), _token("\nshared\n", 0.9)],
+            "response": "  ```markdown\nÉdition\nshared\n```",
+            "logprobs": [_token("  ```markdown\n", 0.01), _token("�", 0.9, bytes=[195]),
+                         _token("�", 0.8, bytes=[137]), _token("dition", 0.95),
+                         _token("\nshared\n", 0.9), _token("```", 0.01)],
         }),
         Reply({
             "response": " shared\n  Aster Jon\n",
@@ -604,7 +605,7 @@ async def test_document_records_and_caches_textless_middle_page(tmp_path, backen
     assert [row["page_no"] for row in records] == [1, 2, 3]
     assert [row["text"] for row in records] == ["Recognized original text", "", "Recognized original text"]
     assert summary["needs_review_pages"] == [2]
-    assert records[1]["needs_review"] and "No text recognized" in records[1]["review_reason"]
+    assert records[1]["needs_review"] and "No legible text recognized" in records[1]["review_reason"]
     assert len(backend.calls) == 2 + ruled_blank
 
     page = await service.ocr_page(path=pdf, page_no=2)
