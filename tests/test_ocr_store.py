@@ -206,9 +206,10 @@ async def test_stored_ocr_continues_and_publishes_after_a_page_error(
     entries = []
     agent = agent_with_store(service, store, monkeypatch, entries)
     render = ocr_module._render_pdf
+    fail_render = True
 
     def fail_middle_page(source, page_no, dpi):
-        if page_no == 2:
+        if fail_render and page_no == 2:
             raise OCRError("Synthetic rendering error")
         return render(source, page_no, dpi)
 
@@ -233,6 +234,40 @@ async def test_stored_ocr_continues_and_publishes_after_a_page_error(
     failed = store.pages[2]
     assert failed["text"] == "" and failed["needs_review"] and failed["confidence"] == 0.0
     assert failed["review_reason"] == "OCR failed (OCRError): Synthetic rendering error"
+
+    fail_render = False
+    retry = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
+    assert retry["version_id"] == "v2" and retry["cached_pages"] == 2
+    assert not retry["needs_review_pages"]
+    assert retry["pages"][1]["text"] == "Synthetic archive text"
+    operation, args = store.calls[-1]
+    assert operation == "doc_publish_extraction"
+    assert [page["page_no"] for page in args["pages"]] == [2]
+    assert not store.pages[2]["needs_review"]
+
+
+@pytest.mark.asyncio
+async def test_store_ocr_backend_unavailable_does_not_publish(tmp_path, scan, monkeypatch):
+    store = FakeStore(scan())
+    service = OCR(cache_dir=tmp_path / "cache", dpi=72)
+    agent = agent_with_store(service, store, monkeypatch)
+
+    class Unavailable:
+        status = 503
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        def post(self, *_, **__):
+            return self
+
+    monkeypatch.setattr(ocr_module.aiohttp, "ClientSession", lambda **_: Unavailable())
+    result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
+    assert result["error"] == "OCR backend returned HTTP 503"
+    assert [operation for operation, _ in store.calls] == ["blob_locate", "doc_extraction_get"]
 
 
 @pytest.mark.asyncio

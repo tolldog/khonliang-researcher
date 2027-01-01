@@ -73,6 +73,10 @@ class OCRError(RuntimeError):
     """OCR could not decode or transcribe a page."""
 
 
+class _OCRBackendUnavailable(OCRError):
+    """The backend failed, rather than rejecting the particular page."""
+
+
 class OCRStore:
     """Raw Store skill requests, with the bus and skill envelopes unwrapped."""
 
@@ -489,12 +493,12 @@ class OCR:
         try:
             async with session.post(self.url, json=payload, allow_redirects=False) as response:
                 if response.status != 200:
-                    raise OCRError(f"OCR backend returned HTTP {response.status}")
+                    raise _OCRBackendUnavailable(f"OCR backend returned HTTP {response.status}")
                 result = await response.json()
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            raise OCRError(f"OCR backend request failed ({type(exc).__name__})") from None
+            raise _OCRBackendUnavailable(f"OCR backend request failed ({type(exc).__name__})") from None
         if not isinstance(result, dict) or not isinstance(result.get("response"), str):
-            raise OCRError("OCR backend did not return a transcription")
+            raise _OCRBackendUnavailable("OCR backend did not return a transcription")
         if result.get("done_reason") == "length":
             raise OCRError("OCR backend truncated its transcription")
         return result["response"].strip()
@@ -572,15 +576,16 @@ class OCR:
             extractor_version += f":{mode}"
         args = {**source.target, "extractor": extractor, "extractor_version": extractor_version}
         existing = await self.store.call("doc_extraction_get", {**args, "pages": pages}, missing_ok=True)
-        cached = {row["page_no"]: row for row in existing["pages"]} if existing else {}
-        sized_pages = [page for page, row in cached.items()
-                       if not (row.get("review_reason") or "").startswith(_STORED_PAGE_ERROR)]
-        sizes = await asyncio.to_thread(_stored_page_sizes, source, sized_pages, self.dpi) if sized_pages else {}
+        cached = {
+            row["page_no"]: row for row in existing["pages"]
+            if not (row.get("review_reason") or "").startswith(_STORED_PAGE_ERROR)
+        } if existing else {}
+        sizes = await asyncio.to_thread(_stored_page_sizes, source, list(cached), self.dpi) if cached else {}
         rows, fresh = [], []
         for page in pages:
             if page in cached:
                 record = {
-                    "script_hint": "indeterminate", **cached[page], "page_size": sizes.get(page), "seconds": 0,
+                    "script_hint": "indeterminate", **cached[page], "page_size": sizes[page], "seconds": 0,
                     "model": existing.get("model") or self.model, "tag": tag,
                     "created_at": existing["created_at"], "cached": True,
                 }
@@ -592,6 +597,8 @@ class OCR:
                     )
                     _, result, reused_local = await self._recognize(image, mode)
                     record = {**result, "page_no": page, "cached": reused_local}
+                except _OCRBackendUnavailable:
+                    raise
                 except OCRError as exc:
                     record = {
                         "page_no": page, "text": "", "model": self.model, "tag": tag,

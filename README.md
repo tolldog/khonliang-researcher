@@ -127,10 +127,12 @@ OCR extraction, not necessarily the supplied source version. A `section`
 handle contains `ordinal` and `body_hash` for that extraction version.
 Store inputs do not write JSONL sidecars. Already published pages for the
 same extractor version are reused without an Ollama call; subsequent
-chunks add previously missing pages. An OCR error on one stored page
-publishes an empty transcription flagged for review and does not stop
-other pages in the chunk. The extractor name is the configured model
-name without its tag. The extractor version is
+chunks add previously missing pages. A page-specific failure (for example,
+an unreadable page or truncated OCR output) publishes an empty transcription
+flagged for review and does not stop other pages in the chunk. A later call
+retries that page. A backend error or timeout fails the call without
+publishing placeholders. The extractor name is the configured model name
+without its tag. The extractor version is
 `<model-tag>:<prompt-version>` (with `:table` or `:formula` appended for
 those modes so their cache entries do not mix with text).
 Published `confidence` is a triage heuristic, **not a model probability**:
