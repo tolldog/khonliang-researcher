@@ -115,7 +115,7 @@ Call these skills on `researcher-primary`:
 
 | Skill | Arguments | Returns |
 | --- | --- | --- |
-| `ocr_page` | Exactly one of `path`, `image_base64`, `blob_id`, or `document_id`. For a PDF, require 1-based `page_no`; omit it for an image. Optional `mode`. | Markdown `text`, `page_no`, model/tag, pixel size, seconds, `script_hint`, `needs_review`, optional `review_reason`, and `cached`. Store inputs also return `document_id`, `version_id`, and `section`. |
+| `ocr_page` | Exactly one of `path`, `image_base64`, `blob_id`, or `document_id`. For a PDF, require 1-based `page_no`; omit it for an image. Optional `mode`. | Markdown `text`, page metadata, `confidence`, `low_confidence_words`, `low_word_rate`, `script_hint`, `needs_review`, optional `review_reason`, and `cached`. Store inputs also return `document_id`, `version_id`, and `section`. |
 | `ocr_document` | Exactly one of `path` (PDF or directory of images), `blob_id`, or `document_id`. Optional `mode` and 1-based `start_page` (default `1`). | Page counts, `needs_review_pages`, `start_page`, inclusive `end_page`, `next_start_page` (`null` when done), and `truncated`. Paths return `sidecar_path`; Store inputs return `document_id`, `version_id`, and inline `pages` with a `section` handle on each page. |
 
 For either skill, `blob_id` or `document_id` can be used with an optional
@@ -130,30 +130,32 @@ same extractor version are reused without an Ollama call; subsequent
 chunks add previously missing pages. A page-specific failure (for example,
 an unreadable page or truncated OCR output) publishes an empty transcription
 flagged for review and does not stop other pages in the chunk. A later call
-retries that page. A backend error or timeout fails the call without
-publishing placeholders. The extractor name is the configured model name
-without its tag. The extractor version is
-`<model-tag>:<prompt-version>` (with `:table` or `:formula` appended for
-those modes so their cache entries do not mix with text).
-Published `confidence` is a triage heuristic, **not a model probability**:
-`0.0` for empty text, `0.5` for nonempty text flagged for review, and `0.9`
-otherwise. For pages loaded from Store, `created_at` is the extraction
+retries that page. A repeat-limit failure retries the tile once with
+`repeat_penalty: 1.1`. If the retry hits the repeat limit again or returns
+truncated text, the page is flagged for review as above. Backend errors
+and timeouts on either attempt fail the call without publishing
+placeholders. For pages loaded from Store, `created_at` is the extraction
 timestamp and `seconds` is `0` because no inference took place.
+
+The extractor name is the configured model name without its tag. The
+extractor version is `<model-tag>:<prompt-version>`, with `:table` or
+`:formula` appended for those modes. Nondefault confidence thresholds
+also produce a separate extraction version so cached review flags match
+the requested settings.
 
 Each call processes up to `ocr.max_pages` pages from `start_page`.
 `start_page` must be within the input's page count. Image directories are
 read in natural filename order, without recursing. Keep the input PDF or
 directory unchanged between calls so page numbering stays stable.
-For path inputs, the JSONL sidecar has one record per page in the chunk (`page_no`, `text`, `model`,
-`created_at`, `script_hint`, `needs_review`, optional `review_reason`, and
-page metadata). `needs_review` applies to the **whole page**, not to an OCR
-crop. Both `page_no` and `needs_review_pages` use absolute page numbers, not
-positions within the chunk.
+For path inputs, the JSONL sidecar has one record per page in the chunk, with
+the same text, confidence, and review fields as `ocr_page`. `needs_review`
+applies to the **whole page**, not to an OCR crop. Both `page_no` and
+`needs_review_pages` use absolute page numbers, not positions within the chunk.
 The page cache key combines the SHA-256 of the image bytes (rendered PNG
-bytes for PDFs), the exact Ollama model name/tag, `mode`, and the
-prompt/layout version. The sidecar is keyed by the chunk's ordered page
-cache keys and starting page, so repeated images at different positions
-keep the correct page numbers.
+bytes for PDFs), the exact Ollama model name/tag, `mode`, the
+prompt/layout version, and any nondefault confidence thresholds. The sidecar
+is keyed by the chunk's ordered page cache keys and starting page, so
+repeated images at different positions keep the correct page numbers.
 Repeats reuse the transcription without calling Ollama; moving a
 file doesn't invalidate it. Clear `ocr.cache_dir` to discard local cached
 text. Use a new model tag when replacing a model used for Store extractions;
@@ -196,15 +198,42 @@ exact shared lines at a seam are deduplicated. Explicit tables and formulas
 keep their full width. Closely packed headings or complex layouts may still
 require review or individual crops.
 
-`script_hint` (`printed`, `typed`, `handwritten`, or `indeterminate`) uses line
-geometry and glyph spacing. It is a triage hint, not a reliable handwriting
-classifier. `indeterminate` means there was too little text to judge, such as a
-single short line or isolated marks. Handwritten and indeterminate pages
-receive `needs_review: true` with a reason,
-and ingested text retains a review note. Pages with no recognized text are
-cached with `text: ""` and `needs_review: true`; a document sidecar still
-includes them in page order. Always check historical handwriting
-against the scan before relying on it, even if the heuristic didn't flag it.
+Each tile requests token log probabilities from Ollama. Page `confidence` is
+the mean of `exp(logprob)` for returned non-whitespace tokens in the kept
+text; it excludes deduplicated overlap and is `null` when no scores are
+available. If only some tiles have scores, only those tokens contribute.
+This is a model score, **not** an estimate of transcription accuracy:
+confident substitutions and missing text can still require human review.
+
+`low_confidence_words` lists the first 50 words whose lowest token
+probability is below `ocr.word_confidence_threshold` (default
+`0.60`). Entries contain `text`, minimum `prob`, and zero-based, end-exclusive
+character offsets `start` and `end` in the assembled page text. `alternatives`
+lists up to five candidate words made by substituting a token alternative
+into the original word. Word and alternative previews are capped at 64
+characters; offsets still cover the whole word.
+
+`low_word_rate` divides the count of low-confidence words, including those
+beyond the 50-item list, by all words on the page. A word here is a
+whitespace-delimited span containing a letter or digit. Store does not
+persist the rate; it is `null` when reusing a Store extraction or when
+there are no words.
+
+Pages require review if they have no text, their mean token confidence is
+below `ocr.review_threshold` (default `0.975`), their `low_word_rate`
+exceeds `ocr.low_word_rate_threshold` (default `0.03`), or their confidence
+is `null` and `script_hint` is `handwritten`. Script geometry is
+informational when a model score is available, and `indeterminate` does
+not trigger review on its own.
+
+These defaults come from a small, seven-page calibration. Blurry 1912
+print scored `0.972` (39 low-confidence words out of about 950); clean
+print scored `0.991`, `0.993`, and `0.995`. A typed 1898 deed scored
+`0.990` (two low-confidence words), and a typed will scored `0.994`.
+An 1854 handwritten deed scored `0.941` (33 low-confidence words out of
+about 550). The earlier `0.85` threshold separated none of those cases.
+Ingested text retains a note for flagged pages. Always compare critical
+text against the scan, even when no flag appears.
 
 **Privacy:** With the default loopback dispatcher URL and the locally hosted
 `glm-ocr:q8_0` route, OCR stays on tolltop-ai. There is no cloud or direct
