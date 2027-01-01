@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "8"
+PROMPT_VERSION = "9"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -414,6 +414,18 @@ def _join_notes(mask: Image.Image, boxes: list[_Box], max_gap: float) -> list[_B
     return merged
 
 
+def _horizontal_borders(mask: Image.Image) -> list[_Box]:
+    """Find nearly solid bands at the top or bottom of the scan."""
+    width, height = mask.size
+    rows = mask.resize((1, height), Image.Resampling.BOX).tobytes()
+    edge = max(2, round(0.05 * height))
+    return [
+        (0, max(0, a - 1), width, min(height, b + 1))
+        for a, b in _runs([value >= 224 for value in rows])
+        if b - a >= 2 and (b <= edge or a >= height - edge)
+    ]
+
+
 def _vertical_separators(mask: Image.Image) -> list[_Box]:
     """Detect thin, persistent scan edges and ruling, including broken lines."""
     width, height = mask.size
@@ -423,8 +435,15 @@ def _vertical_separators(mask: Image.Image) -> list[_Box]:
     # rather than running a second full-page rule scan.
     density = mask.resize((width, 1), Image.Resampling.BOX).tobytes()
     max_width = max(3, math.ceil(0.01 * width))
+    edge = max(1, round(0.08 * width))
+    left_floor = max(5, median(density[:edge]) + 4)
+    right_floor = max(5, median(density[-edge:]) + 4)
+    dense = [
+        value >= (left_floor if x < edge else right_floor if x >= width - edge else 24)
+        for x, value in enumerate(density)
+    ]
     strips: list[tuple[int, int]] = []
-    for a, b in _runs([value >= 24 for value in density]):
+    for a, b in _runs(dense):
         if strips and a - strips[-1][1] <= 1:
             strips[-1] = (strips[-1][0], b)
         else:
@@ -432,15 +451,26 @@ def _vertical_separators(mask: Image.Image) -> list[_Box]:
 
     boxes = []
     for a, b in strips:
-        if b - a > max_width:
-            continue
+        at_edge = a <= 1 or b >= width - 1
+        if b - a > max_width * (2 if at_edge else 1):
+            # Background texture can connect an actual scan edge to an
+            # adjacent broad band. Keep the very dark edge's narrow core.
+            if a <= 1 and density[a] >= 128:
+                b = next((x for x in range(a, a + max_width) if density[x] < 64), a + max_width)
+            elif b >= width - 1 and density[b - 1] >= 128:
+                a = next((x + 1 for x in range(b - 1, b - max_width - 1, -1) if density[x] < 64), b - max_width)
+            else:
+                continue
         _, rows = mask.crop((a, 0, b, height)).getprojection()
-        outer = min(a, width - b) <= 0.08 * width
-        quarter_min = (0.035 if outer else 0.0625) * height
-        if any(sum(rows[i * height // 4:(i + 1) * height // 4]) < quarter_min for i in range(4)):
+        outer = min(a, width - b) <= edge
+        quarter_min = (0.006 if outer else 0.0625) * height
+        covered_quarters = sum(
+            sum(rows[i * height // 4:(i + 1) * height // 4]) >= quarter_min for i in range(4)
+        )
+        if covered_quarters < (3 if outer else 4):
             continue
         coverage = sum(rows)
-        if coverage < (0.25 if outer else 0.42) * height:
+        if coverage < (0.045 if outer else 0.42) * height:
             continue
         # Close to the scan edge a sparse but persistent narrow band is
         # enough; farther in, require longer strokes to protect typed text.
@@ -448,7 +478,8 @@ def _vertical_separators(mask: Image.Image) -> list[_Box]:
             long_strokes = sum(y1 - y0 for y0, y1 in _runs(rows) if y1 - y0 >= max(12, height / 80))
             if long_strokes < 0.25 * height:
                 continue
-        boxes.append((max(0, a - 1), 0, min(width, b + 1), height))
+        halo = max(2, max_width // 2) if outer else 1
+        boxes.append((max(0, a - halo), 0, min(width, b + halo), height))
     return boxes
 
 
@@ -517,12 +548,22 @@ def _margin_layout(
     shade = bisect_right(tones, tones[-1] // 5)
     cutoff = min(225, shade - max(18, 2 * (paper - shade)))
     ink = mask = preview.point(lambda value: 255 if value < cutoff else 0)
+    borders = _horizontal_borders(mask)
+    if borders:
+        # A dark band across the top/bottom adds ink to every column and
+        # can make a thin or faint vertical separator appear broad.
+        mask = mask.copy()
+        for box in borders:
+            mask.paste(0, box)
     separators = _vertical_separators(mask)
     if separators:
-        mask = mask.copy()
-        body_mask = body_mask.copy()
+        if not borders:
+            mask = mask.copy()
         for box in separators:
             mask.paste(0, box)
+    if borders or separators:
+        body_mask = body_mask.copy()
+        for box in borders + separators:
             body_mask.paste(0, box)
     bounds = mask.getbbox()
     if bounds is None:

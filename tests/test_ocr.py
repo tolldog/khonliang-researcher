@@ -260,9 +260,11 @@ async def test_ocr_finds_close_margin_notes_without_a_page_height_gap(tmp_path, 
 async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, backend):
     canvas = Image.new("L", (760, 1200), color=226)
     draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, 759, 15), fill=60)
     draw.rectangle((0, 0, 2, 1199), fill=60)
-    for y in range(0, 1200, 32):
-        draw.rectangle((20, y, 23, min(y + 8, 1199)), fill=172 if y % 96 == 0 else 195)
+    draw.rectangle((752, 0, 759, 1199), fill=60)
+    for y in range(16, 1200, 43):
+        draw.rectangle((18, y, 22, min(y + 3, 1199)), fill=172 if (y - 16) % 86 == 0 else 195)
     for y in range(132, 1060, 34):
         for x in range(118, 697, 13):
             draw.rectangle((x, y, x + 7, y + 12), fill=20)
