@@ -34,7 +34,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "3"
+PROMPT_VERSION = "4"
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
 _MAX_PIXELS = 40_000_000
@@ -179,8 +179,10 @@ def _without_rules(mask: Image.Image) -> tuple[Image.Image, bool]:
 def _script_hint(masks: list[Image.Image]) -> str:
     """Use baseline regularity and recurring glyph pitch, not model prose.
 
-    Irregular or indeterminate marks go to review. This is a triage heuristic,
-    not a handwriting detector (e.g. neat penmanship can resemble type).
+    Irregular geometry is ``handwritten``; too little text to judge (a short
+    line, isolated marks) is ``indeterminate``. Both go to review. This is a
+    triage heuristic, not a handwriting detector (e.g. neat penmanship can
+    resemble type).
     """
     lines = []
     ruled = remaining_ink = False
@@ -196,7 +198,7 @@ def _script_hint(masks: list[Image.Image]) -> str:
                 if glyphs and glyphs[-1][1] - glyphs[0][0] >= 25:
                     lines.append((bottom - top, glyphs))
     if not lines:
-        return "handwritten" if remaining_ink else "printed"
+        return "indeterminate" if remaining_ink else "printed"
     height = median(height for height, _ in lines)
     if height > 45 or sum(abs(h - height) > height * 0.35 for h, _ in lines) > len(lines) / 3:
         return "handwritten"
@@ -209,8 +211,11 @@ def _script_hint(masks: list[Image.Image]) -> str:
         if sum(abs(gap - pitch) <= max(1, pitch * 0.12) for gap in pitches) / len(pitches) >= 0.82:
             return "typed"
     widths = [b - a for _, glyphs in lines for a, b in glyphs]
-    if len(lines) < 2 or len(starts) < 2 * len(lines) or median(widths) > 1.25 * height:
+    # Joined strokes wider than the line is tall read as cursive on any page.
+    if median(widths) > 1.25 * height:
         return "handwritten"
+    if len(lines) < 2 or len(starts) < 2 * len(lines):
+        return "indeterminate"
     return "printed"
 
 
@@ -443,7 +448,9 @@ class OCR:
             if not parts:
                 review_reason = "No text recognized; verify against the source image."
             elif script == "handwritten":
-                review_reason = "Irregular or indeterminate line geometry; verify against the source image."
+                review_reason = "Irregular line geometry; verify against the source image."
+            elif script == "indeterminate":
+                review_reason = "Too little text to judge the script; verify against the source image."
             record = {
                 "text": "\n\n".join(parts), "model": self.model,
                 "tag": self.model.rsplit(":", 1)[-1] if ":" in self.model else "latest",

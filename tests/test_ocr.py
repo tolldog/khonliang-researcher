@@ -172,6 +172,32 @@ async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, m
     assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
 
 
+def _encoded(draw_marks) -> str:
+    canvas = Image.new("L", (600, 560), "white")
+    draw_marks(ImageDraw.Draw(canvas))
+    buf = io.BytesIO()
+    canvas.save(buf, "PNG")
+    return base64.b64encode(buf.getvalue()).decode()
+
+
+@pytest.mark.asyncio
+async def test_short_printed_page_is_indeterminate_not_handwritten(tmp_path, backend):
+    service = OCR(cache_dir=tmp_path / "cache")
+
+    def one_proportional_line(draw):
+        for x in (40, 52, 61, 74, 82, 97, 106, 119, 127, 140, 152, 161):
+            draw.rectangle((x, 100, x + 6, 111), fill=0)
+
+    def one_cursive_word(draw):
+        draw.line([(40, 108), (80, 100), (120, 112), (160, 101), (200, 110)], fill=0, width=3)
+
+    short = await service.ocr_page(image_base64=_encoded(one_proportional_line))
+    assert short["script_hint"] == "indeterminate" and short["needs_review"]
+    assert "Too little text" in short["review_reason"]
+    cursive = await service.ocr_page(image_base64=_encoded(one_cursive_word))
+    assert cursive["script_hint"] == "handwritten" and cursive["needs_review"]
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("ruling", ["skewed", "partial", "columns"])
 async def test_non_full_axis_aligned_rules_do_not_hide_printed_text(tmp_path, backend, ruling):
