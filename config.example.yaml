@@ -96,6 +96,7 @@ blob_catalog:
   poll_seconds: 300
   page_size: 20
   embedding_batch_size: 4
+  local_models: [nomic-embed-text, "nomic-embed-text:latest"]  # exact names known to run locally
 
 predicate_aliases:
   applicable_to: applies_to

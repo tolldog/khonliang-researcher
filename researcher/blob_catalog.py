@@ -12,6 +12,7 @@ import struct
 import aiohttp
 import httpx
 
+from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import OCRError, OCRStore, _ollama_slot
 from researcher.self_catalog import IndexRecord
 
@@ -74,6 +75,7 @@ class BlobCatalog:
         self.poll_seconds = config.get("poll_seconds", 300)
         self.page_size = config.get("page_size", 20)
         self.embedding_batch_size = config.get("embedding_batch_size", 4)
+        self.local_models = trusted_model_names(config.get("local_models"), (EMBED_MODEL, f"{EMBED_MODEL}:latest"))
         if not 1 <= self.page_size <= 100 or not 1 <= self.embedding_batch_size <= 16 or self.poll_seconds < 1:
             raise ValueError("blob_catalog page size, embedding batch size or poll interval is out of range")
         self._sync_lock = asyncio.Lock()
@@ -91,16 +93,22 @@ class BlobCatalog:
         model = spec.embedding_model or EMBED_MODEL
         # Some Ollama model identifiers can offload to cloud even when the
         # HTTP endpoint is loopback. Only the installed local model is allowed.
-        if model not in {EMBED_MODEL, f"{EMBED_MODEL}:latest"}:
-            raise BlobIndexError("Blob catalog requires the local nomic-embed-text model")
+        if is_cloud_alias(model) or model not in self.local_models:
+            raise BlobIndexError("Catalog embedding model is not in the trusted local embedding allowlist")
         return model, spec.embedding_dims
+
+    @staticmethod
+    def _embedding_text(model: str, text: str, *, query: bool = False) -> str:
+        if model.split(":", 1)[0] != EMBED_MODEL:
+            return text
+        return ("search_query: " if query else "search_document: ") + text
 
     async def query_vector(self, text: str) -> dict:
         if not isinstance(text, str) or not text.strip() or len(text) > TEXT_LIMIT:
             raise ValueError(f"query_text must be 1–{TEXT_LIMIT} characters")
         await self._mark_spec()
         model, dims = self._embedding_settings()
-        vector, = await _embed(model, dims, ["search_query: " + text])
+        vector, = await _embed(model, dims, [self._embedding_text(model, text, query=True)])
         return {"query_vector": base64.b64encode(vector).decode("ascii"), "model": model, "dimensions": len(vector) // 4}
 
     async def fill_embeddings(self) -> int:
@@ -111,7 +119,7 @@ class BlobCatalog:
         rows = await asyncio.to_thread(self.catalog.pending_embeddings, self.embedding_batch_size)
         if not rows:
             return 0
-        vectors = await _embed(model, dims, ["search_document: " + row["text"] for row in rows])
+        vectors = await _embed(model, dims, [self._embedding_text(model, row["text"]) for row in rows])
         if (model, dims) != self._embedding_settings():
             return 0
         committed = 0

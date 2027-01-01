@@ -169,9 +169,11 @@ async def test_catalog_vector_search_can_discover_photo_without_keyword_overlap(
 
 
 @pytest.mark.asyncio
-async def test_nonlocal_spec_model_is_never_dispatched(index, fake_embeddings):
+@pytest.mark.parametrize("model", ["unverified-embedding", "example:cloud", "example:10b-cloud"])
+async def test_nonlocal_spec_model_is_never_dispatched(index, fake_embeddings, model):
     owner, bus = index
-    bus.embedding_model = "some-cloud-model"
-    with pytest.raises(BlobIndexError, match="requires the local nomic"):
+    owner.local_models = frozenset({"nomic-embed-text", "example:cloud", "example:10b-cloud"})
+    bus.embedding_model = model
+    with pytest.raises(BlobIndexError, match="trusted local embedding allowlist"):
         await owner.query_vector("private archive text")
     assert not fake_embeddings
