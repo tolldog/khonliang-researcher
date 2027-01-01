@@ -180,6 +180,56 @@ def _encoded(draw_marks) -> str:
     return base64.b64encode(buf.getvalue()).decode()
 
 
+def _draw_proportional_lines(draw, x, tops, *, height=14, scale=1):
+    glyph_starts = (0, 7, 18, 26, 38, 48, 55, 67, 76, 84, 96, 105, 112, 123, 131, 143, 153, 160, 172)
+    for i, y in enumerate(tops):
+        shift = i % 3 * 3
+        for relative in glyph_starts:
+            left = x + relative * scale + shift
+            draw.rectangle((left, y, left + 6 * scale - 1, y + height - 1), fill=0)
+
+
+@pytest.mark.asyncio
+async def test_offset_printed_columns_do_not_merge_baselines(tmp_path, backend):
+    def draw_columns(draw):
+        _draw_proportional_lines(draw, 30, range(50, 300, 24))
+        _draw_proportional_lines(draw, 340, range(62, 312, 24))
+
+    service = OCR(cache_dir=tmp_path / "cache")
+    # Table mode keeps the OCR crop in one region; only the classifier
+    # should split its mask into columns.
+    result = await service.ocr_page(image_base64=_encoded(draw_columns), mode="table")
+    assert result["script_hint"] == "printed" and not result["needs_review"]
+
+
+@pytest.mark.asyncio
+async def test_stacked_printed_blocks_can_have_different_line_heights(tmp_path, backend):
+    def draw_programme(draw):
+        _draw_proportional_lines(draw, 50, [24], height=32, scale=2)
+        _draw_proportional_lines(draw, 50, [105, 123, 141, 159], height=11)
+        _draw_proportional_lines(draw, 95, [245, 277, 309, 341], height=23, scale=2)
+
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=_encoded(draw_programme), mode="table")
+    assert result["script_hint"] == "printed" and not result["needs_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("printed_lines", "expected"), [(4, "handwritten"), (17, "printed")])
+async def test_mixed_columns_vote_by_ink_area(tmp_path, backend, printed_lines, expected):
+    def draw_mixed(draw):
+        _draw_proportional_lines(draw, 30, (38 + i * 24 for i in range(printed_lines)))
+        for y, height in [(52, 22), (128, 76), (240, 24), (310, 78)]:
+            draw.line([(325, y + height // 2), (368, y), (405, y + height),
+                       (443, y + 5), (486, y + height - 5), (570, y + height // 2)],
+                      fill=0, width=13)
+
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=_encoded(draw_mixed), mode="table")
+    assert result["script_hint"] == expected
+    assert result["needs_review"] is (expected == "handwritten")
+
+
 @pytest.mark.asyncio
 async def test_short_printed_page_is_indeterminate_not_handwritten(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")

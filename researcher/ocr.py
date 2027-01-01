@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 from collections import deque
+from collections.abc import Iterator
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -36,7 +37,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -259,47 +260,98 @@ def _without_rules(mask: Image.Image) -> tuple[Image.Image, bool]:
     return mask, horizontal is not None or vertical is not None
 
 
-def _script_hint(masks: list[Image.Image]) -> str:
-    """Use baseline regularity and recurring glyph pitch, not model prose.
+_MIN_LINE_WIDTH = 25
 
-    Irregular geometry is ``handwritten``; too little text to judge (a short
-    line, isolated marks) is ``indeterminate``. Both go to review. This is a
-    triage heuristic, not a handwriting detector (e.g. neat penmanship can
-    resemble type).
-    """
+
+def _script_blocks(mask: Image.Image) -> Iterator[tuple[Image.Image, list[tuple[int, int]]]]:
+    """Yield ink blocks and their line runs for classification, not OCR crops."""
+    bounds = mask.getbbox()
+    if bounds is None:
+        return
+    if bounds != (0, 0, mask.width, mask.height):
+        mask = mask.crop(bounds)
+    width, height = mask.size
+    xs, ys = mask.getprojection()
+    lines = _runs(ys)
+
+    # Separate stacked layouts at bands markedly wider than line spacing.
+    # Regularly spaced sparse rows (for example in a ruled table) stay together.
+    if len(lines) > 2:
+        gaps = sorted(top - bottom for (_, bottom), (top, _) in zip(lines, lines[1:]))
+        normal_gap = gaps[(len(gaps) - 1) // 3]
+        band = max(
+            ((bottom, top) for (a, bottom), (top, b) in zip(lines, lines[1:])
+             if top - bottom >= max(8, 1.75 * normal_gap, 1.5 * min(bottom - a, b - top))),
+            key=lambda pair: pair[1] - pair[0], default=None,
+        )
+        if band:
+            bottom, top = band
+            yield from _script_blocks(mask.crop((0, 0, width, bottom)))
+            yield from _script_blocks(mask.crop((0, top, width, height)))
+            return
+
+    # The trimmed projection guarantees ink on both sides of these gutters.
+    # Keep both sides wide enough to measure, so terminal glyph gaps do not
+    # peel fragments off an otherwise readable line.
+    gutter_width = max(8, math.ceil(0.015 * width))
+    gutter = max(
+        ((left, right) for left, right in _runs(xs, ink=False)
+         if left >= _MIN_LINE_WIDTH and width - right >= _MIN_LINE_WIDTH and right - left >= gutter_width),
+        key=lambda pair: pair[1] - pair[0], default=None,
+    )
+    if gutter:
+        left, right = gutter
+        yield from _script_blocks(mask.crop((0, 0, left, height)))
+        yield from _script_blocks(mask.crop((right, 0, width, height)))
+        return
+    yield mask, lines
+
+
+def _block_script(mask: Image.Image, line_runs: list[tuple[int, int]], ruled: bool) -> str:
     lines = []
-    ruled = remaining_ink = False
-    for mask in masks:
-        mask, has_rules = _without_rules(mask)
-        ruled |= has_rules
-        _, ys = mask.getprojection()
-        remaining_ink |= any(ys)
-        for top, bottom in _runs(ys):
-            if bottom - top >= 3:
-                xs, _ = mask.crop((0, top, mask.width, bottom)).getprojection()
-                glyphs = _runs(xs)
-                if glyphs and glyphs[-1][1] - glyphs[0][0] >= 25:
-                    lines.append((bottom - top, glyphs))
+    for top, bottom in line_runs:
+        if bottom - top >= 3:
+            xs, _ = mask.crop((0, top, mask.width, bottom)).getprojection()
+            glyphs = _runs(xs)
+            if glyphs and glyphs[-1][1] - glyphs[0][0] >= _MIN_LINE_WIDTH:
+                lines.append((bottom - top, glyphs))
     if not lines:
-        return "indeterminate" if remaining_ink else "printed"
+        return "indeterminate"
+
     height = median(height for height, _ in lines)
-    if height > 45 or sum(abs(h - height) > height * 0.35 for h, _ in lines) > len(lines) / 3:
+    if sum(abs(h - height) > height * 0.35 for h, _ in lines) > len(lines) / 3:
         return "handwritten"
-    starts = []
-    for _, glyphs in lines:
-        starts.extend(b[0] - a[0] for a, b in zip(glyphs, glyphs[1:]))
-    pitches = [gap for gap in starts if height * 0.45 <= gap <= height * 1.2]
-    if not ruled and len(pitches) >= 8:
-        pitch = median(pitches)
-        if sum(abs(gap - pitch) <= max(1, pitch * 0.12) for gap in pitches) / len(pitches) >= 0.82:
-            return "typed"
-    widths = [b - a for _, glyphs in lines for a, b in glyphs]
-    # Joined strokes wider than the line is tall read as cursive on any page.
-    if median(widths) > 1.25 * height:
+    starts = [b[0] - a[0] for _, glyphs in lines for a, b in zip(glyphs, glyphs[1:])]
+    if not ruled:
+        pitches = [gap for gap in starts if height * 0.45 <= gap <= height * 1.2]
+        if len(pitches) >= 8:
+            pitch = median(pitches)
+            if sum(abs(gap - pitch) <= max(1, pitch * 0.12) for gap in pitches) / len(pitches) >= 0.82:
+                return "typed"
+    # An isolated joined stroke can still be positive cursive evidence.
+    # Multi-line blocks instead need variation in their own line heights.
+    if len(lines) == 1 and median(b - a for a, b in lines[0][1]) > 1.25 * height:
         return "handwritten"
     if len(lines) < 2 or len(starts) < 2 * len(lines):
         return "indeterminate"
     return "printed"
+
+
+def _script_hint(masks: list[Image.Image]) -> str:
+    """Triage script using each block's line geometry and inked area."""
+    areas = dict.fromkeys(("handwritten", "indeterminate", "printed", "typed"), 0)
+    ruled = False
+    for mask in masks:
+        mask, has_rules = _without_rules(mask)
+        ruled |= has_rules
+        for block, lines in _script_blocks(mask):
+            areas[_block_script(block, lines, has_rules)] += block.histogram()[255]
+    total = sum(areas.values())
+    if areas["handwritten"] * 2 > total:
+        return "handwritten"
+    if areas["printed"] or areas["typed"] or not total:
+        return "typed" if not ruled and areas["typed"] > areas["printed"] else "printed"
+    return "indeterminate"
 
 
 def _encode_image(image: Image.Image) -> str:
