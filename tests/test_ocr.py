@@ -263,10 +263,13 @@ async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, bac
     draw.rectangle((0, 0, 759, 15), fill=60)
     draw.rectangle((0, 0, 2, 1199), fill=60)
     draw.rectangle((752, 0, 759, 1199), fill=60)
-    for y in range(16, 1200, 43):
-        draw.rectangle((18, y, 22, min(y + 3, 1199)), fill=172 if (y - 16) % 86 == 0 else 195)
-    for y in range(132, 1060, 34):
-        for x in range(118, 697, 13):
+    for i, y in enumerate(range(48, 1200, 212)):
+        shade = 195 if i % 2 else 172
+        draw.rectangle((18, y, 21, min(y + 20, 1199)), fill=shade)
+        draw.point((22, y + 1), fill=shade)
+    for i, y in enumerate(range(132, 1060, 34)):
+        draw.line((0, y - 7, 743, y - 7), fill=110, width=4)
+        for x in range(118, (696, 709, 723, 737)[i % 4], 13):
             draw.rectangle((x, y, x + 7, y + 12), fill=20)
     # The longest pen line reaches x=113, only a few pixels before the
     # aligned body at x=118. Both notes sit next to the first two body lines.
@@ -285,7 +288,7 @@ async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, bac
     def transcribe(tile):
         darkest, _ = tile.getextrema()
         if tile.width > 300:
-            assert tile.width < 625  # The left border and rule didn't widen the body crop.
+            assert 630 <= tile.width <= 645  # Keep the ragged type, not the borders.
             assert darkest < 40
             return "This deed conveys the property."
         assert 78 <= tile.width <= 96

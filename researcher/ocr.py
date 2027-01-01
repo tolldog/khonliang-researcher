@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "9"
+PROMPT_VERSION = "10"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -353,7 +353,8 @@ def _note_lines(
         height = b - a
         if height < 4:
             continue
-        left, _, right, _ = strip.crop((0, a, strip.width, b)).getbbox()
+        line = strip.crop((0, a, strip.width, b))
+        left, _, right, _ = line.getbbox()
         width = right - left
         if not max(8, 1.2 * height) <= width <= min(max_width, 18 * height):
             continue
@@ -361,6 +362,7 @@ def _note_lines(
         if separator and mask.crop((separator[0], box[1], separator[1], box[3])).getbbox() is not None:
             continue
         strong = preview.crop(box).point(lambda value: 255 if value < cutoff else 0)
+        strong = ImageChops.darker(strong, line.crop((left, 0, right, height)))
         xs, _ = strong.getprojection()
         glyphs = 0
         for u, v in _runs(xs):
@@ -426,15 +428,26 @@ def _horizontal_borders(mask: Image.Image) -> list[_Box]:
     ]
 
 
-def _vertical_separators(mask: Image.Image) -> list[_Box]:
-    """Detect thin, persistent scan edges and ruling, including broken lines."""
+def _vertical_borders(density: bytes, height: int) -> list[_Box]:
+    """Find dense ink connected to the physical scan edge."""
+    width = len(density)
+    limit = min(width, max(3, round(0.02 * width)))
+    boxes = []
+    if density[0] >= 128:
+        end = next((x for x in range(1, limit) if density[x] < 64), limit)
+        boxes.append((0, 0, end, height))
+    if density[-1] >= 128:
+        start = next((x + 1 for x in range(width - 2, width - limit - 1, -1) if density[x] < 64), width - limit)
+        boxes.append((start, 0, width, height))
+    return boxes
+
+
+def _vertical_separators(mask: Image.Image, density: bytes) -> list[_Box]:
+    """Keep only thin vertical ruling, not the ragged edge of text."""
     width, height = mask.size
     if height < 80:
         return []
-    # Average vertically first. Only examine the few narrow, dense x bands,
-    # rather than running a second full-page rule scan.
-    density = mask.resize((width, 1), Image.Resampling.BOX).tobytes()
-    max_width = max(3, math.ceil(0.01 * width))
+    max_width = max(3, round(0.005 * width))
     edge = max(1, round(0.08 * width))
     left_floor = max(5, median(density[:edge]) + 4)
     right_floor = max(5, median(density[-edge:]) + 4)
@@ -442,66 +455,85 @@ def _vertical_separators(mask: Image.Image) -> list[_Box]:
         value >= (left_floor if x < edge else right_floor if x >= width - edge else 24)
         for x, value in enumerate(density)
     ]
-    strips: list[tuple[int, int]] = []
-    for a, b in _runs(dense):
-        if strips and a - strips[-1][1] <= 1:
-            strips[-1] = (strips[-1][0], b)
-        else:
-            strips.append((a, b))
 
     boxes = []
-    for a, b in strips:
-        at_edge = a <= 1 or b >= width - 1
-        if b - a > max_width * (2 if at_edge else 1):
-            # Background texture can connect an actual scan edge to an
-            # adjacent broad band. Keep the very dark edge's narrow core.
-            if a <= 1 and density[a] >= 128:
-                b = next((x for x in range(a, a + max_width) if density[x] < 64), a + max_width)
-            elif b >= width - 1 and density[b - 1] >= 128:
-                a = next((x + 1 for x in range(b - 1, b - max_width - 1, -1) if density[x] < 64), b - max_width)
-            else:
-                continue
+    long_run = max(12, round(0.015 * height))
+    for a, b in _runs(dense):
+        if b - a > max_width or a == 0 or b == width:
+            continue
         _, rows = mask.crop((a, 0, b, height)).getprojection()
-        outer = min(a, width - b) <= edge
-        quarter_min = (0.006 if outer else 0.0625) * height
-        covered_quarters = sum(
-            sum(rows[i * height // 4:(i + 1) * height // 4]) >= quarter_min for i in range(4)
+        run_lengths = _runs(rows)
+        long_ink = sum(y1 - y0 for y0, y1 in run_lengths if y1 - y0 >= long_run)
+        if long_ink < 0.045 * height:
+            continue
+        # Nearby short strokes on just one side suggest glyphs. A horizontal
+        # rule crossing both sides of a real divider doesn't count.
+        _, before = mask.crop((max(0, a - 3), 0, a, height)).getprojection()
+        _, after = mask.crop((b, 0, min(width, b + 3), height)).getprojection()
+        short_ink = sum(
+            y1 - y0 for y0, y1 in run_lengths
+            if y1 - y0 < long_run and not all(before[y] and after[y] for y in range(y0, y1))
         )
-        if covered_quarters < (3 if outer else 4):
+        if long_ink < 0.65 * (long_ink + short_ink):
             continue
-        coverage = sum(rows)
-        if coverage < (0.045 if outer else 0.42) * height:
+        if any(3 <= y1 - y0 < long_run for y0, y1 in _runs([l != r for l, r in zip(before, after)])):
             continue
-        # Close to the scan edge a sparse but persistent narrow band is
-        # enough; farther in, require longer strokes to protect typed text.
-        if not outer and coverage < 0.62 * height:
-            long_strokes = sum(y1 - y0 for y0, y1 in _runs(rows) if y1 - y0 >= max(12, height / 80))
-            if long_strokes < 0.25 * height:
-                continue
-        halo = max(2, max_width // 2) if outer else 1
-        boxes.append((max(0, a - halo), 0, min(width, b + halo), height))
+        boxes.append((a, 0, b, height))
     return boxes
+
+
+def _body_lines(body_mask: Image.Image, bounds: _Box) -> tuple[list[_Box], list[int], int]:
+    """Collect body bands without treating a rule or isolated speck as type."""
+    left, top, right, bottom = bounds
+    width = right - left
+    inset = width // 3
+    _, rows = body_mask.crop((left + inset, top, right - inset, bottom)).getprojection()
+    lines = []
+    ruled = 0
+    for a, b in _runs(rows):
+        if b - a < 4:
+            continue
+        xs, _ = body_mask.crop((left, top + a, right, top + b)).getprojection()
+        strokes = _runs(xs)
+        if any(end - start >= 0.7 * width for start, end in strokes):
+            ruled += 1
+            continue
+        # Ignore thin isolated fragments far outside the text run. Broken
+        # ruling can escape the page-level detector but shouldn't set x0/x1.
+        first, last = 0, len(strokes) - 1
+        isolated = max(12, round(0.025 * width))
+        thin = max(3, round(0.005 * body_mask.width))
+        while first < last and strokes[first][1] - strokes[first][0] <= thin:
+            if strokes[first + 1][0] - strokes[first][1] < isolated:
+                break
+            first += 1
+        while first < last and strokes[last][1] - strokes[last][0] <= thin:
+            if strokes[last][0] - strokes[last - 1][1] < isolated:
+                break
+            last -= 1
+        x0, x1 = strokes[first][0], strokes[last][1]
+        if x1 - x0 >= width * 0.45:
+            lines.append((left + x0, top + a, left + x1, top + b))
+    return lines, rows, ruled
 
 
 def _line_margins(
     mask: Image.Image, body_mask: Image.Image, preview: Image.Image, bounds: _Box, cutoff: int, sides: set[bool],
-) -> list[_Box]:
+) -> tuple[list[_Box], Image.Image]:
     """Recover annotations beside aligned lines without a page-height gutter."""
     left, top, right, bottom = bounds
     width = right - left
-    # Find line bands from the body interior: margin ink and broken ruling
-    # can bridge otherwise separate lines in the full-width projection.
-    inset = width // 3
-    _, rows = body_mask.crop((left + inset, top, right - inset, bottom)).getprojection()
-    lines = []
-    for a, b in _runs(rows):
-        if b - a < 4:
-            continue
-        x0, _, x1, _ = body_mask.crop((left, top + a, right, top + b)).getbbox()
-        if x1 - x0 >= width * 0.45:
-            lines.append((left + x0, top + a, left + x1, top + b))
+    lines, rows, ruled = _body_lines(body_mask, bounds)
+    if ruled and len(lines) + ruled >= 4:
+        horizontal = _horizontal_rules(mask)
+        if horizontal is not None:
+            # Ledger rules need to come out of the line and gap projections.
+            # Keep the original scan pixels for the OCR crops.
+            mask = ImageChops.subtract(mask, horizontal)
+            body_mask = ImageChops.subtract(body_mask, horizontal)
+            lines, rows, _ = _body_lines(body_mask, bounds)
     if len(lines) < 4:
-        return []
+        return [], body_mask
 
     jitter = max(1, round(0.004 * mask.width))
     separation = max(3, round(0.004 * mask.width))
@@ -533,7 +565,7 @@ def _line_margins(
             continue
         if not _regular_labels(boxes, rows, top, jitter):
             margins.extend(_join_notes(mask, boxes, 2 * line_height))
-    return margins
+    return margins, body_mask
 
 
 def _margin_layout(
@@ -555,15 +587,17 @@ def _margin_layout(
         mask = mask.copy()
         for box in borders:
             mask.paste(0, box)
-    separators = _vertical_separators(mask)
-    if separators:
+    density = mask.resize((preview.width, 1), Image.Resampling.BOX).tobytes()
+    edge_borders = _vertical_borders(density, preview.height)
+    separators = _vertical_separators(mask, density)
+    if edge_borders or separators:
         if not borders:
             mask = mask.copy()
-        for box in separators:
+        for box in edge_borders + separators:
             mask.paste(0, box)
-    if borders or separators:
+    if borders or edge_borders or separators:
         body_mask = body_mask.copy()
-        for box in borders + separators:
+        for box in borders + edge_borders + separators:
             body_mask.paste(0, box)
     bounds = mask.getbbox()
     if bounds is None:
@@ -634,7 +668,10 @@ def _margin_layout(
             remaining_sides.remove(on_left)
             break
     if remaining_sides:
-        margins.extend(_line_margins(mask, body_mask, preview, bounds, dark_cutoff, remaining_sides))
+        close_notes, unruled_body = _line_margins(mask, body_mask, preview, bounds, dark_cutoff, remaining_sides)
+        if close_notes:
+            margins.extend(close_notes)
+            body_mask = unruled_body
     if margins:
         # The main text keeps its normal reading order. Read both margins
         # after it, starting with whichever begins higher on the page.
