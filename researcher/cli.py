@@ -114,8 +114,9 @@ def fetch_list(ctx, url, auto_fetch, max_papers):
 
 @cli.command("ingest-file")
 @click.argument("path")
+@click.option("--sensitivity", type=click.Choice(["private", "public"]), default="private", show_default=True)
 @click.pass_context
-def ingest_file(ctx, path):
+def ingest_file(ctx, path, sensitivity):
     """Ingest a local file (PDF, image, HTML, Markdown, or text)."""
     from researcher.fetcher import fetch_file
 
@@ -125,7 +126,10 @@ def ingest_file(ctx, path):
         import hashlib
         from khonliang.knowledge.store import KnowledgeEntry, Tier, EntryStatus
 
-        result = await fetch_file(path, **fetch_options(pipeline))
+        options = fetch_options(pipeline)
+        if sensitivity != "private":
+            options["sensitivity"] = sensitivity
+        result = await fetch_file(path, **options)
         if not result.content.strip():
             click.echo(f"No text content extracted from: {path}", err=True)
             sys.exit(1)
@@ -145,6 +149,7 @@ def ingest_file(ctx, path):
                 "format": result.format.value,
                 "fetched_at": result.fetched_at,
                 **result.metadata,
+                "sensitivity": sensitivity,
             },
         )
         pipeline.knowledge.add(entry)

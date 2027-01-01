@@ -548,7 +548,7 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     assert status["error"] is None
     result = status["result"]
     assert result["entry_id"]
-    assert result["title"] == "test.md"
+    assert result["title"] is None and result["redacted"] == "private"
     assert result["format"] == "md"
     # Phases include both distilling AND storing on the happy path.
     phases = [h["phase"] for h in status["history"]]
@@ -556,6 +556,7 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     # Pipeline knowledge store actually received an entry.
     assert len(added) == 1
     assert added[0].title == "test.md"
+    assert added[0].metadata["sensitivity"] == "private"
 
 
 # ---------------------------------------------------------------------------

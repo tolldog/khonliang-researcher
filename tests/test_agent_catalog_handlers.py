@@ -84,6 +84,7 @@ async def test_catalog_query_returns_upserted_records(tmp_path):
             schema_version=1,
             kind="paper",
             text="Title\n\nAbstract",
+            facets={"sensitivity": "public"},
         )
     )
 
@@ -108,6 +109,7 @@ async def test_catalog_search_text_fallback(tmp_path):
             schema_version=1,
             kind="paper",
             text="Consensus voting for multi-agent systems",
+            facets={"sensitivity": "public"},
         )
     )
 
@@ -133,11 +135,15 @@ async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, ori
     for record_id, kind, text, facets in (
         ("public", "paper", "Report open to everyone", {"sensitivity": "public"}),
         ("private", "idea", "Report with a hidden corpus title", {"title": private.title}),
+        ("unmarked", "photo_description", "Report with no marker", {}),
         ("ocr:blob_a:1", "ocr_page", "Report with a hidden transcription",
          {"sensitivity": "public", "title": "Hidden scan", "source_blob": "blob_a", "page": 1}),
     ):
+        ref = ({"skill": "blob_catalog_citation", "args": {"project": "archive", "record_id": record_id}}
+               if kind == "ocr_page" else {"skill": "catalog_fetch", "args": {"record_id": record_id, "secret": "Hidden"}})
         catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id=record_id,
-                                   schema_version=1, kind=kind, text=text, facets=facets))
+                                   schema_version=1, kind=kind, text=text, facets=facets, ref=ref,
+                                   mentions=["related-id"]))
 
     # A public card may still be indexed when its Store registration changes.
     async def request(**kwargs):
@@ -151,6 +157,15 @@ async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, ori
         search = await agent._handlers["catalog_search"]({"project": "archive", "query_text": "Report"})
         projection = await agent._handlers["catalog_query"]({
             "project": "archive", "jmespath_expr": "[].{id: record_id, snippet: text, title: facets.title}",
+        })
+        exact = await agent._handlers["catalog_query"]({
+            "project": "archive", "filters": {"record_id": "ocr:blob_a:1", "title": "a nonmatching guess"},
+        })
+        facet_guess = await agent._handlers["catalog_query"]({
+            "project": "archive", "filters": {"title": "Hidden scan"},
+        })
+        secret_match = await agent._handlers["catalog_search"]({
+            "project": "archive", "query_text": "hidden transcription",
         })
         since = await agent._handlers["list_since"]({"project": "archive", "since_ts": 0})
         fetch = await agent._handlers["catalog_fetch"]({"record_id": "private"})
@@ -167,12 +182,19 @@ async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, ori
         assert fetch["title"] == private.title and fetch["summary"] == {"abstract": "hidden"}
         assert direct_summary["content"] == summary.content
     else:
-        for record_id in ("private", "ocr:blob_a:1"):
-            assert hits[record_id]["text"] is None and hits[record_id]["redacted"] == "private"
-            assert "title" not in hits[record_id]["facets"]
-            assert projected[record_id]["snippet"] is None and projected[record_id]["title"] is None
-        assert hits["ocr:blob_a:1"]["facets"]["page"] == 1
-        assert sum(row.get("redacted") == "private" for row in since["rows"]) == 2
+        assert set(hits) == set(projected) == {"public"}
+        assert not facet_guess["rows"] and not secret_match["rows"]
+        redacted, = exact["rows"]
+        assert redacted["record_id"] == "ocr:blob_a:1" and redacted["facets"]["page"] == 1
+        assert redacted["text"] is None and redacted["redacted"] == "private"
+        assert "title" not in redacted["facets"] and "updated_at" not in redacted
+        changed = {row["record_id"]: row for row in since["rows"] if row.get("redacted") == "private"}
+        assert set(changed) == {"private", "ocr:blob_a:1", "unmarked"}
+        assert changed["private"]["ref"] is None
+        assert changed["ocr:blob_a:1"]["ref"]["args"] == {"record_id": "ocr:blob_a:1", "project": "archive"}
+        for hit in changed.values():
+            assert hit["schema_version"] == 1 and hit["updated_at"] > 0
+            assert hit["mentions"] == ["related-id"] and hit["links"] == []
         for payload in (fetch, direct_summary):
             assert payload["redacted"] == "private"
             assert all(payload[key] is None for key in ("title", "content", "summary", "url"))
@@ -276,7 +298,7 @@ async def test_catalog_fetch_returns_entry_and_summary():
     paper = SimpleNamespace(
         title="A Paper", content="raw body", metadata={"url": "https://x"}, status="distilled",
     )
-    summary_entry = SimpleNamespace(content=_json.dumps({"abstract": "abs"}))
+    summary_entry = SimpleNamespace(content=_json.dumps({"abstract": "abs"}), metadata={"parent_id": "p1"})
     agent = _build_fake_agent(
         _pipeline_with_knowledge({"p1": paper, "p1_summary": summary_entry})
     )
@@ -290,7 +312,7 @@ async def test_catalog_fetch_returns_entry_and_summary():
 
 @pytest.mark.asyncio
 async def test_catalog_fetch_falls_back_to_content_without_summary():
-    idea = SimpleNamespace(title="An Idea", content="idea body", metadata={}, status="ingested")
+    idea = SimpleNamespace(title="An Idea", content="idea body", metadata={"sensitivity": "public"}, status="ingested")
     agent = _build_fake_agent(_pipeline_with_knowledge({"idea1": idea}))
     handler = agent._handlers["catalog_fetch"]
     result = await handler({"record_id": "idea1"})

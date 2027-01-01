@@ -19,7 +19,9 @@ from typing import Any, Literal, Optional
 
 from khonliang.knowledge.store import Tier, EntryStatus
 from khonliang.mcp import KhonliangMCPServer, compact_list, compact_entry, truncate, brief_or_full, format_response
+from khonliang_bus.context import origin_is_trusted
 
+from researcher.corpus_visibility import CorpusVisibility
 from researcher.pipeline import create_pipeline, ResearchPipeline
 from researcher.ocr import fetch_options
 
@@ -244,10 +246,8 @@ def create_research_server(pipeline: ResearchPipeline):
     from researcher.synthesizer import Synthesizer
     from researcher.worker import DistillWorker
 
-    base = KhonliangMCPServer(
-        knowledge_store=pipeline.knowledge,
-        triple_store=pipeline.triples,
-    )
+    visibility = CorpusVisibility(pipeline)
+    base = KhonliangMCPServer(knowledge_store=visibility.knowledge, triple_store=visibility.triples)
     base.add_guide("research_guide", "how to discover, distill, and use research papers")
     mcp = base.create_app()
 
@@ -333,8 +333,10 @@ Most tools accept detail="compact|brief|full":
         """how to discover, distill, and use research papers"""
         return _RESEARCH_GUIDE
 
-    synthesizer = Synthesizer(pipeline.knowledge, pipeline.triples, pipeline.pool, pipeline.relevance)
+    synthesizer = Synthesizer(visibility.knowledge, visibility.triples, pipeline.pool, pipeline.relevance)
     worker = DistillWorker(pipeline)
+    write_pipeline = pipeline
+    pipeline = visibility.pipeline
 
     # ------------------------------------------------------------------
     # Capability tracking helpers
@@ -357,11 +359,13 @@ Most tools accept detail="compact|brief|full":
         Returns the entry ID for later distillation.
         """
         try:
-            entry_id = await pipeline.ingest_paper(url)
+            entry_id = await write_pipeline.ingest_paper(url)
             if entry_id:
                 entry = pipeline.knowledge.get(entry_id)
-                title = entry.title if entry else url
-                size = len(entry.content) if entry and entry.content else 0
+                if entry is None:
+                    return f"Entry ID: {entry_id}"
+                title = entry.title
+                size = len(entry.content or "")
                 if size < 500:
                     return f"WARNING: {title}\nEntry ID: {entry_id}\nContent: {size} chars — likely abstract-only or fetch failed"
                 return f"Ingested: {title}\nEntry ID: {entry_id}\nContent: {size:,} chars"
@@ -374,7 +378,7 @@ Most tools accept detail="compact|brief|full":
         """Ingest a local file (PDF, image, HTML, Markdown, or text).
 
         Reads the file, auto-detects format, extracts text, and stores it.
-        Image-only PDFs registered in Store use the given sensitivity.
+        Ingested files are private unless explicitly marked public.
         Returns the entry ID for later distillation.
         """
         from researcher.fetcher import fetch_file
@@ -404,9 +408,12 @@ Most tools accept detail="compact|brief|full":
                     "format": result.format.value,
                     "fetched_at": result.fetched_at,
                     **result.metadata,
+                    "sensitivity": sensitivity,
                 },
             )
             pipeline.knowledge.add(entry)
+            if sensitivity == "private" and not origin_is_trusted():
+                return f"Ingested file. Entry ID: {entry_id}\n1 private source withheld."
             return f"Ingested: {result.title} ({result.format.value})\nEntry ID: {entry_id}"
         except FileNotFoundError:
             return f"File not found: {path}"
@@ -557,7 +564,7 @@ Most tools accept detail="compact|brief|full":
         if not pipeline.locks.claim(entry_id):
             return f"Entry {entry_id} is being distilled; try again when it finishes"
         try:
-            removed = pipeline.strike(entry_id, requested_by=requested_by)
+            removed = write_pipeline.strike(entry_id, requested_by=requested_by)
         finally:
             pipeline.locks.release(entry_id)
         if "error" in removed:
@@ -1292,13 +1299,13 @@ Most tools accept detail="compact|brief|full":
         Returns the idea ID for use with research_idea and brief_idea.
         """
         try:
-            idea_id = await pipeline.ingest_idea(text, source_label)
+            idea_id = await write_pipeline.ingest_idea(text, source_label)
         except RuntimeError as e:
             return f"Failed: {e}"
 
         entry = pipeline.knowledge.get(idea_id)
         if not entry:
-            return f"Idea stored as {idea_id} but could not reload."
+            return f"Idea stored as {idea_id}."
 
         claims = entry.metadata.get("claims", [])
         queries = entry.metadata.get("search_queries", [])
@@ -2621,6 +2628,24 @@ Most tools accept detail="compact|brief|full":
 
         return "\n".join(lines)
 
+    # Wrap the built-in MCP readers as well as the researcher-specific ones.
+    # The tool metadata/signatures are unchanged; only the input view changes.
+    corpus_tools = {
+        "knowledge_search", "knowledge_context", "triple_query", "triple_context",
+        "fetch_paper", "strike_paper", "distill_paper", "distill_pending", "find_relevant", "reading_list",
+        "paper_context", "paper_digest", "score_relevance", "ingest_idea", "research_idea",
+        "research_capabilities", "consume_research_request",
+        "link_paper_to_idea", "brief_idea", "concept_matrix", "concept_tree", "concept_index",
+        "concept_expand", "concept_path", "concept_taxonomy", "investigation_workspace",
+        "concepts_for_project", "concept_map_freshness", "synergize_concepts", "synergize",
+        "synergize_compare", "evaluate_capability", "synthesize_topic", "synthesize_project",
+        "synthesize_landscape", "brief_on", "project_capabilities", "project_landscape",
+    }
+    for name in corpus_tools:
+        tool = mcp._tool_manager.get_tool(name)
+        if tool is not None:
+            tool.fn = visibility.wrap(tool.fn)
+            tool.is_async = True
     return mcp
 
 

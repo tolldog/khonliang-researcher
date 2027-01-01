@@ -210,10 +210,13 @@ def call_brief_on(monkeypatch):
         import asyncio
         import inspect
 
-        if inspect.iscoroutinefunction(tool_fn):
-            result = asyncio.run(tool_fn(**kwargs))
-        else:
-            result = tool_fn(**kwargs)
+        from khonliang_bus.context import RequestContext, _request_context
+
+        token = _request_context.set(RequestContext("trace", None, "agent", None))
+        try:
+            result = asyncio.run(tool_fn(**kwargs)) if inspect.iscoroutinefunction(tool_fn) else tool_fn(**kwargs)
+        finally:
+            _request_context.reset(token)
         return json.loads(result)
 
     return _invoke

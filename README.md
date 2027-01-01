@@ -83,6 +83,20 @@ concept_path(start="multi-agent review", end="code review")
 project_landscape(project="developer", detail="brief")
 ```
 
+## Private research content
+
+Local file ingests default to `sensitivity="private"`; choose `"public"` only
+for files that can be returned to external callers. Unmarked corpus entries
+are private unless they came from a web or arXiv fetch. Blob-derived content
+uses the blob's current Store sensitivity.
+
+MCP, gateway, and unauthenticated callers search and filter public cards only.
+Use `catalog_query` with `filters={"record_id": "…"}` for an exact private
+identifier lookup; it returns an unranked, redacted card without the title
+or text. A title, facet, or search term cannot discover a private card.
+Corpus context and synthesis tools exclude private evidence before building
+their responses and report how many sources were withheld.
+
 ## OCR for scanned records
 
 Set `ocr.enabled: true` and add the directories containing scans to

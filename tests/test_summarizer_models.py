@@ -169,6 +169,7 @@ async def test_distill_tool_reports_missing_model_and_status(tmp_path):
         pipeline.knowledge.add(KnowledgeEntry(
             id="p1", tier=Tier.IMPORTED, title="Test paper", content="x" * 50_001,
             scope="research", tags=["paper"], status=EntryStatus.INGESTED,
+            metadata={"sensitivity": "public"},
         ))
         server = create_research_server(pipeline)
         response = await server.call_tool("distill_paper", {"entry_id": "p1"})

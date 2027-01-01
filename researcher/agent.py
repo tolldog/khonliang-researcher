@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import os
+import sqlite3
 import sys
 from contextlib import suppress
 from types import MethodType
@@ -34,7 +35,7 @@ from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
 from khonliang_bus.context import origin_is_trusted
 
-from researcher.blob_catalog import KINDS as BLOB_CARD_KINDS, BlobCatalog, BlobIndexError
+from researcher.blob_catalog import BlobCatalog, BlobIndexError
 from researcher.ingest_jobs import (
     IngestJobStore,
     IngestQueueFull,
@@ -536,6 +537,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return await agent.request(**kwargs)
 
         store = OCRStore(request_store)
+        pipeline._origin_store = store
         if ocr is not None:
             ocr.store = store
         photos = PhotoDescriber(store, caller=getattr(agent, "agent_id", "researcher-primary"),
@@ -811,7 +813,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "embedding_status columns, updated_after/updated_before date "
                 "bounds, or facet keys. Returns {error: ...} when the "
                 "catalog is disabled (no db_path configured). "
-                "fr_researcher_bbe95f12.",
+                "For untrusted origins, only public cards match facet filters. "
+                "Private cards return unranked identifiers only on an exact record_id filter.",
                 {
                     "project": {"type": "string", "required": True},
                     "filters": {"type": "object", "default": None},
@@ -827,7 +830,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "Similarity search over researcher's SelfCatalog index-card "
                 "text (title + abstract/summary tier — never full paper "
                 "bodies). Vector search requires a query_vector AND embedded "
-                "rows; otherwise falls back to text LIKE. fr_researcher_bbe95f12.",
+                "rows; otherwise falls back to text LIKE. Untrusted origins search "
+                "only public cards; use an exact record_id catalog_query to look up a private identifier.",
                 {
                     "project": {"type": "string", "required": True},
                     "query_text": {"type": "string", "default": None},
@@ -1124,13 +1128,13 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     def entry_facets(entry):
         facets = entry_sensitivity_facets(entry)
         parent_id = entry.metadata.get("parent_id")
-        if parent_id and not facets.get("source_blob") and facets["sensitivity"] != "private":
+        if parent_id and "sensitivity" not in entry.metadata and not facets.get("source_blob"):
             parent = pipeline.knowledge.get(parent_id)
             if parent is not None:
                 return entry_sensitivity_facets(parent)
         return facets
 
-    async def redact_catalog_rows(result):
+    async def redact_catalog_rows(result, *, bookkeeping=False):
         if origin_is_trusted():
             return result
         rows = result["rows"]
@@ -1155,14 +1159,51 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         for i, row in enumerate(rows):
             facets = row["facets"]
             sensitivity = blobs.get(facets.get("source_blob"), facets.get("sensitivity"))
-            if sensitivity == "private" or (sensitivity is None and row["kind"] in BLOB_CARD_KINDS):
+            if sensitivity != "public":
                 safe_facets = {key: facets[key] for key in ("source_blob", "document_id", "version_id",
                                                           "artifact_id", "page") if key in facets}
                 rows[i] = {key: row[key] for key in ("record_id", "project", "source", "kind")}
                 rows[i].update(text=None, redacted="private", facets={**safe_facets, "sensitivity": "private"})
-            elif sensitivity is not None:
+                if bookkeeping:
+                    rows[i].update({key: row[key] for key in ("updated_at", "schema_version", "links", "mentions")})
+                    ref = row.get("ref") or {}
+                    skill, ref_args = ref.get("skill"), ref.get("args")
+                    safe_args = {"record_id": row["record_id"]}
+                    if skill == "blob_catalog_citation":
+                        safe_args["project"] = row["project"]
+                    rows[i]["ref"] = ({"skill": skill, "args": safe_args} if
+                                      skill in ("catalog_fetch", "blob_catalog_citation") and ref_args == safe_args
+                                      else None)
+            else:
                 facets["sensitivity"] = sensitivity
         return result
+
+    def catalog_matches(row, filters):
+        columns = {"kind", "record_id", "schema_version", "embedding_status"}
+        for key, value in filters.items():
+            if key == "updated_after":
+                if row["updated_at"] <= float(value):
+                    return False
+            elif key == "updated_before":
+                if row["updated_at"] >= float(value):
+                    return False
+            elif value is None or (row.get(key) if key in columns else row["facets"].get(key)) != value:
+                return False
+        return True
+
+    def text_matches(rows, query_text):
+        terms = (query_text or "").split()
+        if not terms:
+            return []
+        # Match exactly the catalog's ASCII case folding and LIKE wildcards.
+        # Only public text reaches the predicate.
+        conn = sqlite3.connect(":memory:")
+        try:
+            return [row for row in rows if all(
+                conn.execute("SELECT ? LIKE ?", (row["text"], f"%{term}%")).fetchone()[0] for term in terms
+            )]
+        finally:
+            conn.close()
 
     async def handle_catalog_query(self, args):
         if catalog_skills is None:
@@ -1170,21 +1211,33 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        trusted = origin_is_trusted()
-        result = catalog_skills.catalog_query(
-            project_raw.strip(),
-            filters=args.get("filters"),
-            jmespath_expr=args.get("jmespath_expr") if trusted else None,
-            fields=args.get("fields") if trusted else None,
-            limit=args.get("limit", 100),
-            scope=args.get("scope", "project"),
-        )
-        if trusted:
-            return result
-
+        project = project_raw.strip()
+        filters = args.get("filters") or {}
+        limit = int(args.get("limit", 100))
+        scope = args.get("scope", "project")
+        if origin_is_trusted():
+            return catalog_skills.catalog_query(project, filters=filters,
+                                                jmespath_expr=args.get("jmespath_expr"), fields=args.get("fields"),
+                                                limit=limit, scope=scope)
+        if limit == 0:
+            return {"count": 0, "rows": []}
+        record_id = filters.get("record_id")
+        result = catalog_skills.catalog_query(project, filters={"record_id": record_id} if record_id else None,
+                                              limit=-1, scope=scope)
+        visible = await redact_catalog_rows(result)
+        rows, private_ids = [], []
+        for row in visible["rows"]:
+            if row.get("redacted") == "private":
+                if record_id == row["record_id"]:
+                    private_ids.append(row)
+            elif catalog_matches(row, filters):
+                rows.append(row)
+        if private_ids:
+            rows.extend(private_ids)
+        if limit >= 0:
+            rows = rows[:limit]
         # Alias/projection must not run on private text, even if it hides
         # the sensitivity facet or returns a scalar rather than a row.
-        rows = (await redact_catalog_rows(result))["rows"]
         if expr := args.get("jmespath_expr"):
             import jmespath
 
@@ -1201,12 +1254,27 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         project_raw = args.get("project", "")
         if not isinstance(project_raw, str) or not project_raw.strip():
             return {"error": "project is required"}
-        return await redact_catalog_rows(catalog_skills.catalog_search(
-            project_raw.strip(),
-            args.get("query_text"),
-            limit=args.get("limit", 20),
-            query_vector=args.get("query_vector"),
-        ))
+        project = project_raw.strip()
+        query_text = args.get("query_text")
+        limit = int(args.get("limit", 20))
+        vector = args.get("query_vector")
+        if origin_is_trusted():
+            return catalog_skills.catalog_search(project, query_text, limit=limit, query_vector=vector)
+        result = catalog_skills.catalog_search(project, None, limit=-1 if limit else 0, query_vector=vector)
+        if limit == 0:
+            return result
+        vector_mode = result["mode"] == "vector"
+        if not vector_mode:
+            if not query_text:
+                return result
+            result["rows"] = catalog_skills.catalog_query(project, limit=-1)["rows"]
+        await redact_catalog_rows(result)
+        rows = [row for row in result["rows"] if row.get("redacted") != "private"]
+        if not vector_mode:
+            rows = text_matches(rows, query_text)
+        result["rows"] = rows if limit < 0 else rows[:limit]
+        result["count"] = len(result["rows"])
+        return result
 
     async def handle_catalog_stats(self, args):
         if catalog_skills is None:
@@ -1228,7 +1296,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"error": "since_ts must be a number"}
         return await redact_catalog_rows(catalog_skills.list_since(
             project_raw.strip(), since_ts, limit=args.get("limit", 100)
-        ))
+        ), bookkeeping=True)
 
     async def handle_catalog_mark_stale(self, args):
         if catalog_skills is None:
@@ -1263,6 +1331,15 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         # catalog card actually described, not just the entry's metadata.
         summary_entry = pipeline.knowledge.get(f"{record_id}_summary")
         summary = None
+        if summary_entry is not None and not origin_is_trusted():
+            summary_facets = entry_facets(summary_entry)
+            summary_blob = summary_facets.get("source_blob")
+            if summary_blob == facets.get("source_blob") and summary_blob:
+                summary_sensitivity = sensitivity
+            else:
+                summary_sensitivity = await blob_sensitivity(summary_blob) if summary_blob else summary_facets["sensitivity"]
+            if summary_sensitivity != "public":
+                summary_entry = None
         if summary_entry is not None:
             try:
                 summary = json.loads(summary_entry.content)
@@ -1542,6 +1619,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     "format": result.format.value,
                     "fetched_at": result.fetched_at,
                     **result.metadata,
+                    "sensitivity": sensitivity,
                 },
             )
             pipeline.knowledge.add(entry)
@@ -1651,7 +1729,11 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         job = await store.get(job_id)
         if job is None:
             return {"error": "not found", "job_id": job_id}
-        return job.to_status()
+        status = job.to_status()
+        if status["result"] is not None and job.skill == "ingest_file" and not origin_is_trusted():
+            if job.args.get("sensitivity") != "public":
+                status["result"].update(title=None, redacted="private")
+        return status
 
     async def start(self):
         skills = self._all_skills()

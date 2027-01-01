@@ -175,7 +175,10 @@ def pick_primary_project(
 def entry_sensitivity_facets(entry: Any) -> dict[str, str]:
     metadata = entry.metadata
     blob_id = metadata.get("source_blob") or metadata.get("blob_id")
-    facets = {"sensitivity": metadata.get("sensitivity") or ("private" if blob_id else "public")}
+    source = getattr(entry, "source", "") or metadata.get("url", "")
+    web_fetch = isinstance(source, str) and source.startswith(("http://", "https://", "arxiv:"))
+    marker = metadata.get("sensitivity", "public" if web_fetch and not blob_id else "private")
+    facets = {"sensitivity": "public" if marker == "public" else "private"}
     if blob_id:
         facets["source_blob"] = blob_id
     return facets
