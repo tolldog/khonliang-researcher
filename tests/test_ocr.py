@@ -14,7 +14,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR
+from researcher.ocr import OCR, _Tile, _tiles
 
 
 class Reply:
@@ -68,7 +68,10 @@ class FakeOllama:
         data = base64.b64decode(json["images"][0], validate=True)
         with Image.open(io.BytesIO(data)) as image:
             self.calls.append((json["model"], json["prompt"], image.size))
-            return self.replies.popleft() if self.replies else Reply({"response": self.answer(image)}, status=self.status)
+            if self.replies:
+                return self.replies.popleft()
+            answer = self.answer(image)
+            return Reply({"response": answer} if isinstance(answer, str) else answer, status=self.status)
 
     def get(self, url, **_):
         assert url == "https://example.test/scan.pdf"
@@ -116,6 +119,38 @@ def page_image(*, irregular=False, layout=False, ruling=""):
     return buf.getvalue()
 
 
+def _pencil_line(draw, x, y, shade):
+    for stroke in (
+        ((0, 10), (4, 1), (8, 12)),
+        ((14, 8), (19, 3), (24, 11)),
+        ((31, 13), (38, 0), (43, 9)),
+    ):
+        draw.line([(x + dx, y + dy) for dx, dy in stroke], fill=shade, width=4)
+
+
+def margin_page(*, side, ruled, pencil):
+    # Slight paper texture and JPEG encoding, with body and notes made of
+    # distinct pixel tones so the fake backend can check what each crop sees.
+    canvas = Image.frombytes(
+        "L", (600, 560), bytes(222 + (x % 17 + y % 13) // 2 for y in range(560) for x in range(600)),
+    )
+    draw = ImageDraw.Draw(canvas)
+    on_left = side == "left"
+    body_x, note_x = (150, 25) if on_left else (45, 524)
+    if ruled:
+        draw.line((120, 25, 120, 530), fill=70, width=3)
+    for y in range(85, 391, 20):
+        for x in range(body_x, body_x + 360, 11):
+            draw.rectangle((x, y, x + 6, y + 10), fill=20)
+    if pencil is not None:
+        # Two handwritten-style notes, each beside a different body line.
+        _pencil_line(draw, note_x, 101, pencil)
+        _pencil_line(draw, note_x, 241, pencil)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 def write_pdf(path, *, irregular=False, native_text=""):
     with fitz.open() as doc:
         if native_text:
@@ -153,6 +188,144 @@ async def test_page_skill_preserves_heading_and_column_order(tmp_path, backend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("side", "ruled", "pencil"), [
+    ("left", True, 155),
+    ("left", True, 190),
+    ("right", False, 188),
+])
+async def test_ocr_transcribes_sparse_marginalia_after_the_body(tmp_path, backend, side, ruled, pencil):
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert tile.width < 85
+        assert abs(darkest - pencil) <= 10
+        _, rows = tile.point(lambda px: 255 if px <= pencil + 10 else 0).getprojection()
+        assert any(rows[:35]) and any(rows[-35:])
+        assert not any(rows[35:-35])
+        return "$35\nNo. 496"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=margin_page(side=side, ruled=ruled, pencil=pencil))
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\n$35\nNo. 496"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mirror", [False, True])
+async def test_ocr_finds_close_margin_notes_without_a_page_height_gap(tmp_path, backend, mirror):
+    canvas = Image.new("L", (600, 560), color=228)
+    draw = ImageDraw.Draw(canvas)
+    # The short notes are ~2% of the page width from the aligned body edge,
+    # on just the first two lines. Broken ruling farther down crosses the
+    # gap's x range but neither touches the notes nor forms a removable rule.
+    for y in range(62, 380, 20):
+        for x in range(92, 452, 11):
+            draw.rectangle((x, y, x + 6, y + 10), fill=20)
+    for y in (143, 231, 347):
+        draw.line((84, y, 84, y + 12), fill=190)
+    _pencil_line(draw, 35, 60, 105)
+    _pencil_line(draw, 35, 80, 105)
+    if mirror:
+        canvas = canvas.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert tile.width < 85
+        assert 95 <= darkest <= 115
+        _, rows = tile.point(lambda px: 255 if px < 125 else 0).getprojection()
+        assert any(rows[10:24]) and any(rows[-24:-10])
+        return {
+            "response": "No. 496\n$35",
+            "logprobs": [_token("No. ", 0.999), _token("496", 0.52), _token("\n$35", 0.999)],
+        }
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\nNo. 496\n$35"
+    assert result["needs_review"]
+    assert [word["text"] for word in result["low_confidence_words"]] == ["496"]
+    word, = result["low_confidence_words"]
+    assert result["text"][word["start"]:word["end"]] == "496"
+
+
+@pytest.mark.asyncio
+async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, backend):
+    canvas = Image.new("L", (760, 1200), color=226)
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, 759, 15), fill=60)
+    draw.rectangle((0, 0, 2, 1199), fill=60)
+    draw.rectangle((752, 0, 759, 1199), fill=60)
+    # A shadow just inside the edge joins both annotations in the global
+    # adaptive y projection but is separate from either in a local window.
+    draw.rectangle((3, 130, 5, 185), fill=195)
+    for i, y in enumerate(range(48, 1200, 212)):
+        shade = 195 if i % 2 else 172
+        draw.rectangle((18, y, 21, min(y + 20, 1199)), fill=shade)
+    for i, y in enumerate(range(132, 1060, 34)):
+        draw.line((0, y - 7, 743, y - 7), fill=110, width=4)
+        for x in range(118, (696, 709, 723, 737)[i % 4], 13):
+            draw.rectangle((x, y, x + 7, y + 12), fill=20)
+    # The longest pen line reaches x=113, only a few pixels before the
+    # aligned body at x=118. Both notes sit next to the first two body lines.
+    for points in (
+        [(44, 145), (47, 131), (54, 144), (58, 131)],
+        [(66, 142), (75, 131), (80, 145), (84, 135)],
+        [(93, 142), (103, 131), (112, 143)],
+        [(44, 179), (47, 165), (54, 179), (58, 165)],
+        [(63, 176), (71, 167), (74, 180), (78, 171)],
+        [(84, 180), (91, 165), (97, 178)],
+    ):
+        draw.line(points, fill=73, width=3)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert 630 <= tile.width <= 645  # Keep the ragged type, not the borders.
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert 78 <= tile.width <= 96
+        assert 63 <= darkest <= 83
+        _, rows = tile.point(lambda px: 255 if px < 100 else 0).getprojection()
+        assert any(rows[:27]) and any(rows[-27:])
+        middle = len(rows) // 2
+        assert not any(rows[middle - 3:middle + 3])
+        return "No. 496\n$35"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\nNo. 496\n$35"
+
+
+def test_single_tile_preserves_isolated_inscription_with_side_ink():
+    data = base64.b64decode(margin_page(side="left", ruled=True, pencil=155))
+    (tile,), _, _ = _tiles(data, "text", single_tile=True)
+    assert not tile.margin
+    with Image.open(io.BytesIO(base64.b64decode(tile.encoded))) as crop:
+        assert crop.size == (600, 560)
+        assert crop.crop((25, 100, 72, 117)).getextrema()[0] < 170
+        assert crop.crop((150, 85, 500, 100)).getextrema()[0] < 40
+
+
+@pytest.mark.asyncio
+async def test_margin_rule_and_paper_texture_do_not_make_a_note_tile(tmp_path, backend):
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=margin_page(side="left", ruled=True, pencil=None))
+    assert result["text"] == "Recognized original text"
+    assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_empty_tile_does_not_discard_other_transcribed_tiles(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     data = base64.b64encode(page_image(layout=True)).decode()
@@ -176,6 +349,81 @@ async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, m
     )
     assert printed["script_hint"] == "printed" and not printed["needs_review"]
     assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
+    assert len(backend.calls) == 2  # One intact table tile per image, even in text mode.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("numbered", [True, False])
+async def test_body_keeps_list_labels_without_mistaking_marks_for_notes(tmp_path, backend, numbered):
+    def draw_page(draw):
+        for line, y in enumerate(range(70, 381, 20)):
+            for x in range(110, 470, 11):
+                draw.rectangle((x, y, x + 6, y + 10), fill=20)
+            if numbered and line % 2 == 0:
+                # Compact, three-glyph outdented paragraph numbers.
+                for x in (26, 34, 42):
+                    draw.rectangle((x, y + 4, x + 4, y + 10), fill=20)
+        if not numbered:
+            draw.ellipse((24, 94, 43, 113), fill=25)
+            draw.ellipse((24, 225, 43, 244), fill=25)
+            draw.polygon([(21, 320), (48, 317), (61, 332), (47, 337), (23, 334)], fill=130)
+            draw.line((24, 275, 50, 283), fill=40, width=3)
+
+    def transcribe(tile):
+        assert tile.width > 400  # The body crop still includes the numbered prefix.
+        if numbered:
+            prefix = tile.crop((10, 10, 35, 22))
+            assert prefix.getextrema()[0] < 40
+        return "1. First paragraph\n2. Second paragraph" if numbered else "Body without notes"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=_encoded(draw_page))
+    assert result["text"] == ("1. First paragraph\n2. Second paragraph" if numbered else "Body without notes")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "close", "indented"), [
+    (8, False, False),
+    (2, True, False),
+    (2, True, True),
+])
+async def test_ocr_keeps_right_aligned_labels_of_multiline_paragraphs(tmp_path, backend, count, close, indented):
+    canvas = Image.new("L", (600, 1000), color=228)
+    draw = ImageDraw.Draw(canvas)
+    label_right = 112 if close else 87
+    glyphs = [(4, 4, 3), (4, 4, 3, 4, 4), (5, 3, 5, 3), (6, 4, 4), (3, 4, 4, 3),
+              (3, 5, 4, 5, 4), (3, 4, 5), (4, 4, 3, 4)]
+    paragraph_tops = []
+    leftmost = label_right
+    for paragraph, widths in enumerate(glyphs[:count]):
+        start = 65 + paragraph * (90 if indented else 118)
+        paragraph_tops.append(start)
+        for line in range(5):
+            y = start + line * 18
+            x0 = 134 if indented and paragraph and not line else 120
+            for x in range(x0, x0 + 360, 12):
+                draw.rectangle((x, y, x + 7, y + 11), fill=20)
+        x = label_right
+        for width in reversed(widths):
+            leftmost = min(leftmost, x - width + 1)
+            draw.rectangle((x - width + 1, start + 1, x, start + 11), fill=20)
+            x -= width + 3
+    buf = io.BytesIO()
+    canvas.save(buf, "PNG")
+
+    def transcribe(tile):
+        for start in paragraph_tops:
+            top = start - paragraph_tops[0] + 10
+            labels = tile.crop((10, top, 10 + label_right - leftmost + 1, top + 12))
+            assert labels.getextrema()[0] < 40
+        return "Numbered paragraphs with continuation lines."
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "Numbered paragraphs with continuation lines."
+    assert len(backend.calls) == 1
 
 
 def _encoded(draw_marks) -> str:
@@ -267,7 +515,7 @@ async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, back
 async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path, backend, monkeypatch):
     encoded = base64.b64encode(page_image()).decode()
     monkeypatch.setattr("researcher.ocr._tiles", lambda *_: (
-        [(encoded, False), (encoded, True), (encoded, False)], {"unit": "px"}, "printed",
+        [_Tile(encoded, False), _Tile(encoded, True), _Tile(encoded, False)], {"unit": "px"}, "printed",
     ))
     backend.replies.extend([
         Reply({

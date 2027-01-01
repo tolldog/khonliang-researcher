@@ -15,11 +15,12 @@ import tempfile
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
 from statistics import median
 from typing import Literal
@@ -37,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "5"
+PROMPT_VERSION = "13"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -328,7 +329,451 @@ def _encode_image(image: Image.Image) -> str:
     return base64.b64encode(buf.getbuffer()).decode("ascii")
 
 
-def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[tuple[str, bool]], dict, str]:
+_Box = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _Tile:
+    encoded: str
+    overlaps: bool
+    margin: bool = False
+
+
+def _note_lines(
+    mask: Image.Image, preview: Image.Image, wing: _Box, cutoff: int, max_width: float,
+    separator: tuple[int, int] | None = None,
+) -> list[_Box]:
+    """Keep text-like lines, not holes, stains, or ink crossing into the body."""
+    x0, y0, x1, y1 = wing
+    strip = mask.crop(wing)
+    _, rows = strip.getprojection()
+    boxes: list[_Box] = []
+    short_lines: list[_Box] = []
+    for a, b in _runs(rows):
+        height = b - a
+        if height < 4:
+            continue
+        line = strip.crop((0, a, strip.width, b))
+        left, _, right, _ = line.getbbox()
+        width = right - left
+        if not max(8, 1.2 * height) <= width <= min(max_width, 18 * height):
+            continue
+        box = (x0 + left, y0 + a, x0 + right, y0 + b)
+        if separator and mask.crop((separator[0], box[1], separator[1], box[3])).getbbox() is not None:
+            continue
+        strong = preview.crop(box).point(lambda value: 255 if value < cutoff else 0)
+        strong = ImageChops.darker(strong, line.crop((left, 0, right, height)))
+        xs, _ = strong.getprojection()
+        glyphs = 0
+        for u, v in _runs(xs):
+            if not 2 <= v - u <= 2.5 * height:
+                continue
+            part = strong.crop((u, 0, v, height)).getbbox()
+            if part[3] - part[1] >= max(3, height / 4):
+                glyphs += 1
+                if glyphs == 3:
+                    boxes.append(box)
+                    break
+        if glyphs == 2:
+            short_lines.append(box)
+    # A short amount or number can have two connected glyph groups. Keep
+    # it when the same side has an adjacent, independently text-like line.
+    nearby = [
+        box for box in short_lines
+        if any(max(other[1] - box[3], box[1] - other[3]) <= 2 * (other[3] - other[1])
+               and min(box[2], other[2]) > max(box[0], other[0]) for other in boxes)
+    ]
+    return sorted(boxes + nearby, key=lambda box: box[1])
+
+
+def _regular_labels(notes: list[_Box], body: Image.Image, rows: list[int], top: int, jitter: int) -> bool:
+    """Distinguish short paragraph labels from notes on continuation lines."""
+    if not notes or not any(
+        max(box[edge] for box in notes) - min(box[edge] for box in notes) <= 2 * jitter for edge in (0, 2)
+    ):
+        return False
+    bands = [(a, b) for a, b in _runs(rows) if b - a >= 4]
+    if not bands:
+        return False
+
+    # Match each candidate to a different body line. The sequence of labels
+    # is evidence in its own right: a paragraph can have many continuation
+    # lines but ordinarily gets only one short, outdented label.
+    matches = set()
+    repeated = len(notes) >= 3
+    for x0, y0, x1, y1 in notes:
+        match = None
+        for i, (a, b) in enumerate(bands):
+            if a + top >= y1:
+                break
+            if b + top <= y0:
+                continue
+            height = b - a
+            above = abs(y0 - top - a)
+            distance = min(above, abs(y1 - top - b)) if repeated else above
+            if (distance <= max(3, height / 3) and x1 - x0 <= 3.25 * height and y1 - y0 <= 1.5 * height
+                    and (match is None or distance < match[0])):
+                match = distance, i
+        if match is None:
+            return False
+        _, index = match
+        if index in matches:
+            return False
+        matches.add(index)
+    if repeated:
+        return True
+
+    # One or two items do not establish a pattern. Require visible paragraph
+    # starts, so two adjoining annotations in one paragraph remain notes.
+    gaps = [a - prev_b for (_, prev_b), (a, _) in zip(bands, bands[1:])]
+    normal_gap = median(gaps) if gaps else 0
+    indent = max(6, 2 * jitter + 1)
+    for i in matches:
+        if i == 0 or gaps[i - 1] >= max(1.5 * normal_gap, normal_gap + 4):
+            continue
+        if i + 1 >= len(bands):
+            return False
+        positions = []
+        for a, b in bands[i - 1:i + 2]:
+            extent = body.crop((0, a, body.width, b)).getbbox()
+            if extent is None:
+                return False
+            positions.append(extent[0])
+        before, here, after = positions
+        if min(abs(here - before), abs(here - after)) < indent:
+            return False
+    return True
+
+
+def _join_notes(mask: Image.Image, boxes: list[_Box], max_gap: float) -> list[_Box]:
+    """Join nearby lines if doing so doesn't swallow unclassified ink."""
+    merged: list[_Box] = []
+    for box in boxes:
+        if merged and 0 <= box[1] - merged[-1][3] <= max_gap:
+            previous = merged[-1]
+            combined = (min(previous[0], box[0]), previous[1], max(previous[2], box[2]), box[3])
+            if mask.crop((combined[0], previous[3], combined[2], box[1])).getbbox() is None:
+                merged[-1] = combined
+                continue
+        merged.append(box)
+    return merged
+
+
+def _horizontal_borders(mask: Image.Image) -> list[_Box]:
+    """Find nearly solid bands at the top or bottom of the scan."""
+    width, height = mask.size
+    rows = mask.resize((1, height), Image.Resampling.BOX).tobytes()
+    edge = max(2, round(0.05 * height))
+    return [
+        (0, max(0, a - 1), width, min(height, b + 1))
+        for a, b in _runs([value >= 224 for value in rows])
+        if b - a >= 2 and (b <= edge or a >= height - edge)
+    ]
+
+
+def _vertical_borders(density: bytes, height: int) -> list[_Box]:
+    """Find dense ink connected to the physical scan edge."""
+    width = len(density)
+    limit = min(width, max(3, round(0.02 * width)))
+    boxes = []
+    if density[0] >= 128:
+        end = next((x for x in range(1, limit) if density[x] < 64), limit)
+        boxes.append((0, 0, end, height))
+    if density[-1] >= 128:
+        start = next((x + 1 for x in range(width - 2, width - limit - 1, -1) if density[x] < 64), width - limit)
+        boxes.append((start, 0, width, height))
+    return boxes
+
+
+def _vertical_separators(mask: Image.Image, density: bytes) -> list[_Box]:
+    """Keep only thin vertical ruling, not the ragged edge of text."""
+    width, height = mask.size
+    if height < 80:
+        return []
+    max_width = max(3, round(0.005 * width))
+    edge = max(1, round(0.08 * width))
+    left_floor = max(5, median(density[:edge]) + 4)
+    right_floor = max(5, median(density[-edge:]) + 4)
+    dense = [
+        value >= (left_floor if x < edge else right_floor if x >= width - edge else 24)
+        for x, value in enumerate(density)
+    ]
+
+    boxes = []
+    long_run = max(12, round(0.015 * height))
+    for a, b in _runs(dense):
+        if b - a > max_width or a == 0 or b == width:
+            continue
+        _, rows = mask.crop((a, 0, b, height)).getprojection()
+        run_lengths = _runs(rows)
+        long_ink = sum(y1 - y0 for y0, y1 in run_lengths if y1 - y0 >= long_run)
+        if long_ink < 0.045 * height:
+            continue
+        # Nearby short strokes on just one side suggest glyphs. A horizontal
+        # rule crossing both sides of a real divider doesn't count.
+        _, before = mask.crop((max(0, a - 3), 0, a, height)).getprojection()
+        _, after = mask.crop((b, 0, min(width, b + 3), height)).getprojection()
+        short_ink = sum(
+            y1 - y0 for y0, y1 in run_lengths
+            if y1 - y0 < long_run and not all(before[y] and after[y] for y in range(y0, y1))
+        )
+        if long_ink < 0.65 * (long_ink + short_ink):
+            continue
+        if any(3 <= y1 - y0 < long_run for y0, y1 in _runs([l != r for l, r in zip(before, after)])):
+            continue
+        boxes.append((a, 0, b, height))
+    return boxes
+
+
+def _body_lines(body_mask: Image.Image, bounds: _Box) -> tuple[list[_Box], list[int], int]:
+    """Collect body bands without treating a rule or isolated speck as type."""
+    left, top, right, bottom = bounds
+    width = right - left
+    inset = width // 3
+    _, rows = body_mask.crop((left + inset, top, right - inset, bottom)).getprojection()
+    lines = []
+    ruled = 0
+    for a, b in _runs(rows):
+        if b - a < 4:
+            continue
+        xs, _ = body_mask.crop((left, top + a, right, top + b)).getprojection()
+        strokes = _runs(xs)
+        if any(end - start >= 0.7 * width for start, end in strokes):
+            ruled += 1
+            continue
+        # Ignore thin isolated fragments far outside the text run. Broken
+        # ruling can escape the page-level detector but shouldn't set x0/x1.
+        first, last = 0, len(strokes) - 1
+        isolated = max(12, round(0.025 * width))
+        thin = max(3, round(0.005 * body_mask.width))
+        while first < last and strokes[first][1] - strokes[first][0] <= thin:
+            if strokes[first + 1][0] - strokes[first][1] < isolated:
+                break
+            first += 1
+        while first < last and strokes[last][1] - strokes[last][0] <= thin:
+            if strokes[last][0] - strokes[last - 1][1] < isolated:
+                break
+            last -= 1
+        x0, x1 = strokes[first][0], strokes[last][1]
+        if x1 - x0 >= width * 0.45:
+            lines.append((left + x0, top + a, left + x1, top + b))
+    return lines, rows, ruled
+
+
+def _notes_beside_lines(
+    mask: Image.Image, preview: Image.Image, wing: _Box, lines: list[_Box], cutoff: int,
+    max_width: float, separator: tuple[int, int],
+) -> list[_Box]:
+    """Use local windows so scan edges and ruling don't join unrelated rows."""
+    left, top, right, bottom = wing
+    word_gap = max(7, round(0.015 * mask.width))
+    boxes = []
+    for i, (_, y0, _, y1) in enumerate(lines):
+        end = (y1 + lines[i + 1][1]) // 2 if i + 1 < len(lines) else bottom
+        window = (left, top, right, end)
+        core = preview.crop(window).point(lambda value: 255 if value < cutoff else 0)
+        core = ImageChops.darker(core, mask.crop(window))
+        xs, _ = core.getprojection()
+        # Use the darker glyph cores to locate x groups, then crop each
+        # group from the adaptive mask. A broken side rule can fill the y
+        # projection without belonging to any group near the body.
+        start, stop = 0, 0
+        for a, b in _runs(xs):
+            if a - stop >= word_gap:
+                if stop - start >= 8:
+                    boxes.extend(
+                        box for box in _note_lines(
+                            mask, preview, (left + start, top, left + stop, end), cutoff, max_width, separator,
+                        ) if box[1] < y1 and y0 < box[3]
+                    )
+                start = a
+            stop = b
+        if stop - start >= 8:
+            boxes.extend(
+                box for box in _note_lines(
+                    mask, preview, (left + start, top, left + stop, end), cutoff, max_width, separator,
+                ) if box[1] < y1 and y0 < box[3]
+            )
+        top = end
+    return sorted(boxes, key=lambda box: (box[1], box[0]))
+
+
+def _line_margins(
+    mask: Image.Image, body_mask: Image.Image, ink: Image.Image, preview: Image.Image, bounds: _Box,
+    cutoff: int, sides: set[bool],
+) -> tuple[list[_Box], Image.Image]:
+    """Recover annotations beside aligned lines without a page-height gutter."""
+    left, top, right, bottom = bounds
+    width = right - left
+    lines, rows, ruled = _body_lines(body_mask, bounds)
+    if ruled and len(lines) + ruled >= 4:
+        # Find the whole rule on the original mask: erasing a vertical
+        # separator first can leave a short rule fragment on its far side.
+        horizontal = _horizontal_rules(ink)
+        if horizontal is not None:
+            # Ledger rules need to come out of the line and gap projections.
+            # Keep the original scan pixels for the OCR crops.
+            mask = ImageChops.subtract(mask, horizontal)
+            body_mask = ImageChops.subtract(body_mask, horizontal)
+            lines, rows, _ = _body_lines(body_mask, bounds)
+    if len(lines) < 4:
+        return [], body_mask
+
+    jitter = max(1, round(0.004 * mask.width))
+    separation = max(3, round(0.004 * mask.width))
+    line_height = median(y1 - y0 for _, y0, _, y1 in lines)
+    margins = []
+    for on_left in sides:
+        edges = sorted(line[0 if on_left else 2] for line in lines)
+        # Use the densest cluster, not the leftmost/rightmost line, so a few
+        # annotated lines or an indented paragraph cannot move the body edge.
+        windows = ((i, bisect_right(edges, x + 2 * jitter)) for i, x in enumerate(edges))
+        start, end = max(windows, key=lambda window: window[1] - window[0])
+        if end - start < max(4, math.ceil(0.55 * len(lines))):
+            continue
+        counts = Counter(edges[start:end])
+        edge = min(counts, key=lambda x: (-counts[x], x if on_left else -x))
+        # The cluster tolerates a few pixels of type alignment jitter, but
+        # the local gap itself is measured from the most common body edge.
+        near_edge = edge - 1 if on_left else edge + 1
+        split = edge - separation if on_left else edge + separation
+        x0, x1 = (left, split) if on_left else (split, right)
+        if x1 - x0 < 8:
+            continue
+        separator = (split, near_edge) if on_left else (near_edge, split)
+        boxes = _notes_beside_lines(
+            mask, preview, (x0, top, x1, bottom), lines, cutoff, width * 0.25, separator,
+        )
+        if sum(box[3] - box[1] for box in boxes) > 0.45 * sum(rows):
+            continue
+        if boxes:
+            body = body_mask.crop(
+                (max(left, edge - jitter), top, right, bottom) if on_left
+                else (left, top, min(right, edge + jitter), bottom),
+            )
+            if not _regular_labels(boxes, body, rows, top, jitter):
+                margins.extend(_join_notes(mask, boxes, 2 * line_height))
+    return margins, body_mask
+
+
+def _margin_layout(
+    preview: Image.Image, body_mask: Image.Image,
+) -> tuple[Image.Image, Image.Image, list[_Box]] | None:
+    """Find narrow, sparse side regions with a clear gap from body text."""
+    # Estimate paper from the brighter bulk, not from a global foreground/
+    # background split dominated by dark type. Require more contrast when
+    # the paper tones vary, to keep shadows and texture out of the projection.
+    tones = list(accumulate(preview.histogram()))
+    paper = bisect_right(tones, tones[-1] // 2)
+    shade = bisect_right(tones, tones[-1] // 5)
+    if paper - shade > 32:
+        # Dense type and ledger lines can fill the lowest quintile. Estimate
+        # paper variation from the bulk near the median, not from that ink.
+        dark = tones[paper - 33]
+        shade = bisect_right(tones, dark + (tones[-1] - dark) // 5)
+    cutoff = min(225, shade - max(18, 2 * (paper - shade)))
+    ink = mask = preview.point(lambda value: 255 if value < cutoff else 0)
+    borders = _horizontal_borders(mask)
+    if borders:
+        # A dark band across the top/bottom adds ink to every column and
+        # can make a thin or faint vertical separator appear broad.
+        mask = mask.copy()
+        for box in borders:
+            mask.paste(0, box)
+    density = mask.resize((preview.width, 1), Image.Resampling.BOX).tobytes()
+    edge_borders = _vertical_borders(density, preview.height)
+    separators = _vertical_separators(mask, density)
+    if edge_borders or separators:
+        if not borders:
+            mask = mask.copy()
+        for box in edge_borders + separators:
+            mask.paste(0, box)
+    if borders or edge_borders or separators:
+        body_mask = body_mask.copy()
+        for box in borders + edge_borders + separators:
+            body_mask.paste(0, box)
+    bounds = mask.getbbox()
+    if bounds is None:
+        return None
+
+    minimum_gap = max(6, math.ceil(0.012 * preview.width))
+
+    def side_gaps(box: _Box) -> list[tuple[int, int]]:
+        xs, _ = mask.crop(box).getprojection()
+        limit = 0.25 * len(xs)
+        return sorted(
+            ((a, b) for a, b in _runs(xs, ink=False)
+             if b - a >= minimum_gap and (8 <= a <= limit or 8 <= len(xs) - b <= limit)),
+            key=lambda gap: gap[1] - gap[0], reverse=True,
+        )
+
+    # Only scan for removable ruling after seeing a potential side gap.
+    # Horizontal rules that bridge cells are never cleared from this mask.
+    gaps = side_gaps(bounds)
+    vertical = _horizontal_rules(mask.transpose(Image.Transpose.TRANSPOSE)) if gaps else None
+    if vertical is not None:
+        mask = ImageChops.subtract(mask, vertical.transpose(Image.Transpose.TRANSPOSE))
+        bounds = mask.getbbox()
+        if bounds is None:
+            return None
+        gaps = side_gaps(bounds)
+    left, top, right, bottom = bounds
+    width = right - left
+    dark_cutoff = min(205, cutoff - 4)
+    jitter = max(1, round(0.004 * preview.width))
+
+    body_left, body_right = left, right
+    margins: list[_Box] = []
+    remaining_sides = {True, False}
+    for on_left in (True, False):
+        for a, b in gaps:
+            side_width = a if on_left else width - b
+            if not 8 <= side_width <= 0.25 * width:
+                continue
+            note_left, note_right = (left, left + a) if on_left else (left + b, right)
+            body_start, body_end = (left + b, body_right) if on_left else (body_left, left + a)
+            if body_end - body_start < width / 2:
+                continue
+            body = body_mask.crop((body_start, top, body_end, bottom))
+            body_bounds = body.getbbox()
+            if body_bounds is None:
+                continue
+            _, body_rows = body.getprojection()
+            note_boxes = _note_lines(
+                mask, preview, (note_left, top, note_right, bottom), dark_cutoff, width * 0.25,
+            )
+            if not note_boxes or _regular_labels(note_boxes, body, body_rows, top, jitter):
+                continue
+            # A second text column has comparable row coverage. Ignore
+            # detached headings that don't sit alongside the body.
+            if note_boxes[-1][3] <= top + body_bounds[1] or note_boxes[0][1] >= top + body_bounds[3]:
+                continue
+            if sum(box[3] - box[1] for box in note_boxes) > 0.6 * sum(body_rows):
+                continue
+            if vertical is not None or separators:
+                # A thick erased vertical rule can also punch through a
+                # horizontal table rule. Reject a gap spanned by original ink.
+                crossing = ImageOps.invert(ink.crop((left + a - 1, top, left + b + 1, bottom)))
+                if not all(crossing.getprojection()[1]):
+                    continue
+            margins.extend(_join_notes(mask, note_boxes, bottom - top))
+            body_left, body_right = body_start, body_end
+            remaining_sides.remove(on_left)
+            break
+    if remaining_sides:
+        close_notes, unruled_body = _line_margins(mask, body_mask, ink, preview, bounds, dark_cutoff, remaining_sides)
+        if close_notes:
+            margins.extend(close_notes)
+            body_mask = unruled_body
+    if margins:
+        # The main text keeps its normal reading order. Read both margins
+        # after it, starting with whichever begins higher on the page.
+        margins.sort(key=lambda box: (box[1], box[0]))
+        return mask, body_mask, margins
+    return None
+
+
+def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[_Tile], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise OCRError("image is too large for OCR")
@@ -341,24 +786,33 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
             image = image.convert("RGB")
     preview = image.convert("L")
     preview.thumbnail((760, 1800))
-    mask = preview.point(lambda value: 255 if value < 180 else 0)
-    width, height = mask.size
+    width, height = preview.size
     sx, sy = image.width / width, image.height / height
     size = {"width": image.width, "height": image.height, "unit": "px"}
-    bounds = mask.getbbox()
+    body_mask = preview.point(lambda value: 255 if value < 180 else 0)
+    if single_tile:
+        # Photo proposals have already isolated the inscription. Don't
+        # reinterpret it as marginalia, headings, or columns.
+        if body_mask.getbbox() is None:
+            return [], size, "printed"
+        image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
+        return [_Tile(_encode_image(image), False)], size, _script_hint([body_mask])
+    margin_layout = _margin_layout(preview, body_mask) if mode == "text" else None
+    if margin_layout is None:
+        mask, margins = body_mask, []
+    else:
+        mask, body_mask, margins = margin_layout
+        for box in margins:
+            body_mask.paste(0, box)
+    bounds = body_mask.getbbox()
     if bounds is None:
         return [], size, "printed"
-    if single_tile:
-        # Photo inscription proposals have already isolated the text region.
-        # Do not interpret a two-line studio imprint as a heading and body.
-        image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        return [(_encode_image(image), False)], size, _script_hint([mask])
     left, top, right, bottom = bounds
     heading = None
     body_top = top
     ink_width = right - left
     if mode == "text":
-        _, ys = mask.getprojection()
+        _, ys = body_mask.getprojection()
         # Recognize a small, isolated first block separately, before the body.
         # GLM-OCR can omit titles when given a single crop of title + body.
         gaps = [(a, b) for a, b in _runs(ys, ink=False) if top < a and b < bottom and b - a >= 3]
@@ -378,7 +832,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
 
     regions = [(left, body_top, right, bottom)]
     if mode == "text":
-        xs, _ = mask.crop(regions[0]).getprojection()
+        xs, _ = body_mask.crop(regions[0]).getprojection()
         # Only split on a gutter that runs through the entire body. Don't split
         # ambiguous layouts and never split an explicit table into columns.
         gutter = max(((a, b) for a, b in _runs(xs, ink=False)
@@ -388,25 +842,36 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
         if gutter and gutter[1] - gutter[0] >= max(0.025 * ink_width, 0.018 * width):
             a, b = gutter
             regions = [(left, body_top, left + a, bottom), (left + b, body_top, right, bottom)]
-    script = _script_hint([mask.crop(box) for box in regions])
+    script = _script_hint([body_mask.crop(box) for box in regions])
 
     tiles = []
 
-    def append(box: tuple[int, int, int, int], overlaps: bool = False) -> None:
-        if mask.crop(box).getbbox() is None:
-            return
+    def pixels(box: _Box) -> _Box:
         x0, y0, x1, y1 = box
-        crop = image.crop((math.floor(x0 * sx), math.floor(y0 * sy),
-                           math.ceil(x1 * sx), math.ceil(y1 * sy)))
+        return math.floor(x0 * sx), math.floor(y0 * sy), math.ceil(x1 * sx), math.ceil(y1 * sy)
+
+    margin_pixels = [pixels(box) for box in margins]
+
+    def append(box: _Box, overlaps: bool = False, *, margin: bool = False) -> None:
+        if (mask if margin else body_mask).crop(box).getbbox() is None:
+            return
+        x0, y0, x1, y1 = pixels(box)
+        crop = image.crop((x0, y0, x1, y1))
+        if not margin:
+            # A local annotation can sit inside the body's bounding rectangle
+            # without touching type. Erase only its box from the body tile.
+            for mx0, my0, mx1, my1 in margin_pixels:
+                a, b, c, d = max(x0, mx0), max(y0, my0), min(x1, mx1), min(y1, my1)
+                if a < c and b < d:
+                    crop.paste("white", (a - x0, b - y0, c - x0, d - y0))
         # Keep adjacent regions out of the crop, but give tight text margins.
         # Bound dense high-DPI tiles without distorting their aspect ratio.
         crop.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        tiles.append((_encode_image(ImageOps.expand(crop, border=10, fill="white")), overlaps))
+        tiles.append(_Tile(_encode_image(ImageOps.expand(crop, border=10, fill="white")), overlaps, margin))
 
-    if heading:
-        append(heading)
-    for x0, y0, x1, y1 in regions:
-        _, ys = mask.crop((x0, y0, x1, y1)).getprojection()
+    def append_region(box: _Box, *, margin: bool = False) -> None:
+        x0, y0, x1, y1 = box
+        _, ys = (mask if margin else body_mask).crop(box).getprojection()
         gaps = _runs(ys, ink=False)
         band_height = min(1050, max(340, int(1350 / sy)))
         start, overlaps = 0, False
@@ -414,10 +879,17 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
             goal = start + band_height
             split = next(((a + b) // 2 for a, b in reversed(gaps)
                           if a >= start + band_height * 0.75 and b <= goal and b - a >= 3), None)
-            append((x0, y0 + start, x1, y0 + (split if split is not None else goal)), overlaps)
+            append((x0, y0 + start, x1, y0 + (split if split is not None else goal)), overlaps, margin=margin)
             overlaps = split is None
             start = goal - band_height // 8 if overlaps else split
-        append((x0, y0 + start, x1, y1), overlaps)
+        append((x0, y0 + start, x1, y1), overlaps, margin=margin)
+
+    if heading:
+        append(heading)
+    for box in regions:
+        append_region(box)
+    for box in margins:
+        append_region(box, margin=True)
     return tiles, size, script
 
 
@@ -700,7 +1172,7 @@ class OCR:
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _atomic_write(entry, json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
+    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[_Tile], dict, str]:
         return _tiles(image, mode)
 
     async def _recognize(self, image: bytes, mode: Mode) -> tuple[str, dict, bool]:
@@ -725,15 +1197,20 @@ class OCR:
             token_count = low_count = word_count = page_offset = 0
             if tiles:
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-                previous_tile_has_text = False
+                previous_tile_has_text = margin_heading = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    for encoded, overlaps in tiles:
-                        text, logprobs = await self._generate(session, encoded, mode)
-                        previous = parts[-1] if overlaps and previous_tile_has_text else ""
+                    for tile in tiles:
+                        text, logprobs = await self._generate(session, tile.encoded, mode)
+                        previous = parts[-1] if tile.overlaps and previous_tile_has_text else ""
                         start, end = _tile_span(previous, text)
                         previous_tile_has_text = bool(text) and not text.isspace()
                         if start >= end:
                             continue
+                        if tile.margin and not margin_heading:
+                            label = "### Margin notes"
+                            parts.append(label)
+                            page_offset += len(label) + 2
+                            margin_heading = True
                         total, count, tile_low, tile_words = _score_tile(
                             text, start, end, logprobs, page_offset, self.word_confidence_threshold, words,
                         )
