@@ -3,7 +3,7 @@ from contextlib import nullcontext
 
 import pytest
 import yaml
-from khonliang.knowledge.store import KnowledgeEntry, Tier
+from khonliang.knowledge.store import KnowledgeEntry, KnowledgeStore, Tier
 from khonliang_bus.context import _request_scope
 
 from researcher.pipeline import create_pipeline
@@ -113,6 +113,45 @@ async def test_public_blob_visibility_reuses_store_classification_within_ttl(tmp
         text = (await server.call_tool("knowledge_search", {"query": query, "detail": "full"}))[-1]["result"]
         assert "Visible blob evidence" in text
     assert store.calls == 1
+
+
+def test_startup_backfills_legacy_public_metadata_once(tmp_path):
+    db_path = str(tmp_path / "researcher.db")
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"db_path": db_path, "projects": {}}))
+    store = KnowledgeStore(db_path)
+    for entry_id, scope, source, tags, metadata in (
+        ("idea", "research", "idea", ["idea"], {}),
+        ("cap", "capability", "codebase_scan", ["capability"], {}),
+        ("repo_example", "registry", "registry", ["repo"], {}),
+        ("no-override", "research", "idea", ["idea"], {"sensitivity": "private"}),
+        ("derived-blob", "research", "idea", ["idea"], {"source_blob": "blob_example"}),
+        ("local-file", "research", "/local/file", ["paper"], {}),
+    ):
+        store.add(KnowledgeEntry(entry_id, Tier.IMPORTED, entry_id, "body", scope, source,
+                                 tags=tags, metadata=metadata))
+    create_pipeline(str(config))
+    assert all(store.get(key).metadata["sensitivity"] == "public" for key in ("idea", "cap", "repo_example"))
+    assert store.get("no-override").metadata["sensitivity"] == "private"
+    assert "sensitivity" not in store.get("derived-blob").metadata
+    assert "sensitivity" not in store.get("local-file").metadata
+    store.add(KnowledgeEntry("late", Tier.IMPORTED, "late", "body", tags=["idea"]))
+    create_pipeline(str(config))
+    assert "sensitivity" not in store.get("late").metadata
+
+
+@pytest.mark.asyncio
+async def test_untrusted_search_keeps_repo_and_language_tokens(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"db_path": str(tmp_path / "researcher.db"), "projects": {}}))
+    pipeline = create_pipeline(str(config))
+    for entry_id, title in (("repo", "owner/repo"), ("language", "C++ guide")):
+        pipeline.knowledge.add(KnowledgeEntry(entry_id, Tier.IMPORTED, title, "public evidence",
+                                               metadata={"sensitivity": "public"}))
+    server = create_research_server(pipeline)
+    for query, title in (("owner/repo", "owner/repo"), ("C++", "C++ guide")):
+        text = (await server.call_tool("knowledge_search", {"query": query, "detail": "full"}))[-1]["result"]
+        assert title in text and "public evidence" in text
 
 
 @pytest.mark.asyncio

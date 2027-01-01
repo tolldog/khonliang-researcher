@@ -4042,6 +4042,32 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
     return config
 
 
+def _backfill_content_sensitivity(db_path: str) -> None:
+    """Classify legacy caller ideas and internal metadata once, at startup."""
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.execute("CREATE TABLE IF NOT EXISTS researcher_schema_flags (name TEXT PRIMARY KEY)")
+            first_run = conn.execute(
+                "INSERT OR IGNORE INTO researcher_schema_flags VALUES ('public_corpus_metadata_v1')"
+            ).rowcount
+            if first_run:
+                conn.execute("""
+                    UPDATE knowledge SET metadata = json_set(coalesce(metadata, '{}'), '$.sensitivity', 'public')
+                    WHERE json_type(metadata, '$.sensitivity') IS NULL
+                      AND json_extract(metadata, '$.source_blob') IS NULL
+                      AND json_extract(metadata, '$.blob_id') IS NULL
+                      AND (
+                          (tier = 2 AND EXISTS (SELECT 1 FROM json_each(tags) WHERE value = 'idea'))
+                          OR (scope = 'capability' AND source IN ('capability_tracker', 'codebase_scan'))
+                          OR (scope = 'registry' AND source = 'registry' AND id GLOB 'repo_*')
+                      )
+                """)
+    finally:
+        conn.close()
+
+
 def create_pipeline(
     config_path: str = "config.yaml", *, caller: Optional[str] = None
 ) -> ResearchPipeline:
@@ -4126,6 +4152,7 @@ def create_pipeline(
         config["feeds_opml"] = str(config_dir / feeds_opml)
 
     knowledge = KnowledgeStore(db_path)
+    _backfill_content_sensitivity(db_path)
     predicate_aliases = config.get("predicate_aliases", {})
     triples = TripleStore(db_path, predicate_aliases=predicate_aliases)
     digest = DigestStore(db_path)

@@ -121,6 +121,26 @@ async def test_catalog_search_text_fallback(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_public_catalog_hits_are_not_lost_after_private_pages(tmp_path):
+    from librarian_lib import IndexRecord
+
+    pipeline, catalog = _pipeline_with_catalog(tmp_path)
+    catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id="old-public",
+                               schema_version=1, kind="paper", text="Visible result", updated_at=1,
+                               facets={"sensitivity": "public"}))
+    for i in range(2001):
+        catalog.upsert(IndexRecord(project="archive", source="researcher-primary", record_id=f"private-{i}",
+                                   schema_version=1, kind="paper", text="Visible result", updated_at=i + 2,
+                                   facets={"sensitivity": "private"}))
+    agent = _build_fake_agent(pipeline)
+
+    query = await agent._handlers["catalog_query"]({"project": "archive", "limit": 1})
+    search = await agent._handlers["catalog_search"]({"project": "archive", "query_text": "Visible", "limit": 1})
+    assert [row["record_id"] for row in query["rows"]] == ["old-public"]
+    assert [row["record_id"] for row in search["rows"]] == ["old-public"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
 async def test_catalog_reads_gate_stale_blob_cards_and_corpus_text(tmp_path, origin):
     from librarian_lib import IndexRecord

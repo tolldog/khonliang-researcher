@@ -23,12 +23,13 @@ transport changes from stdio to bus HTTP.
 from __future__ import annotations
 
 import asyncio
+import base64
 import json
 import logging
 import os
 import sqlite3
 import sys
-from contextlib import suppress
+from contextlib import contextmanager, suppress
 from types import MethodType
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
@@ -50,7 +51,8 @@ from researcher.self_catalog import entry_sensitivity_facets
 
 logger = logging.getLogger(__name__)
 
-_MAX_UNTRUSTED_CATALOG_CANDIDATES = 2000
+_MAX_UNTRUSTED_RESYNC_ROWS = 2000
+_CATALOG_PAGE_SIZE = 128
 
 
 # Per-call cap for ``ingest_from_artifact``'s body fetch. Sized
@@ -1187,6 +1189,52 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 facets["sensitivity"] = sensitivity
         return result
 
+    @contextmanager
+    def catalog_pages(project, *, scope="project", record_id=None, vector=None):
+        from librarian_lib.catalog import _row_to_dict
+
+        if scope not in ("project", "all_projects"):
+            raise ValueError("scope must be 'project' or 'all_projects'")
+        catalog = catalog_skills.catalog
+        where = ["source = ?"]
+        params = [catalog.source]
+        if scope == "project":
+            where.append("project = ?")
+            params.append(project)
+        if record_id is not None:
+            where.append("record_id = ?")
+            params.append(record_id)
+
+        with catalog._connect() as conn:
+            projection = "*"
+            order = "updated_at DESC"
+            if vector is not None:
+                import sqlite_vec
+
+                conn.enable_load_extension(True)
+                try:
+                    sqlite_vec.load(conn)
+                finally:
+                    conn.enable_load_extension(False)
+                projection += ", vec_distance_cosine(embedding, ?) AS distance"
+                params.insert(0, vector)
+                where.extend(("embedding_status = 'ready'", "embedding IS NOT NULL"))
+                order = "distance ASC"
+            cursor = conn.execute(
+                f"SELECT {projection} FROM records WHERE {' AND '.join(where)} ORDER BY {order}, project, record_id",
+                params,
+            )
+
+            def pages():
+                while batch := cursor.fetchmany(_CATALOG_PAGE_SIZE):
+                    rows = [_row_to_dict(item) for item in batch]
+                    if vector is not None:
+                        for row, item in zip(rows, batch):
+                            row["distance"] = item["distance"]
+                    yield rows
+
+            yield pages()
+
     def catalog_matches(row, filters):
         columns = {"kind", "record_id", "schema_version", "embedding_status"}
         for key, value in filters.items():
@@ -1231,16 +1279,18 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         if limit == 0:
             return {"count": 0, "rows": []}
         record_id = filters.get("record_id")
-        result = catalog_skills.catalog_query(project, filters={"record_id": record_id} if record_id else None,
-                                              limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES, scope=scope)
-        visible = await redact_catalog_rows(result)
         rows, private_ids = [], []
-        for row in visible["rows"]:
-            if row.get("redacted") == "private":
-                if record_id == row["record_id"]:
-                    private_ids.append(row)
-            elif catalog_matches(row, filters):
-                rows.append(row)
+        with catalog_pages(project, scope=scope, record_id=record_id) as pages:
+            for batch in pages:
+                await redact_catalog_rows({"rows": batch})
+                for row in batch:
+                    if row.get("redacted") == "private":
+                        if record_id == row["record_id"]:
+                            private_ids.append(row)
+                    elif catalog_matches(row, filters):
+                        rows.append(row)
+                if limit >= 0 and len(rows) >= limit:
+                    break
         if private_ids:
             rows.extend(private_ids)
         if limit >= 0:
@@ -1269,23 +1319,31 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         vector = args.get("query_vector")
         if origin_is_trusted():
             return catalog_skills.catalog_search(project, query_text, limit=limit, query_vector=vector)
-        result = catalog_skills.catalog_search(
-            project, None, limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES if limit else 0, query_vector=vector,
-        )
-        if limit == 0:
+        result = catalog_skills.catalog_search(project, None, limit=0, query_vector=vector)
+        if limit == 0 or (result["mode"] != "vector" and not query_text):
             return result
-        vector_mode = result["mode"] == "vector"
-        if not vector_mode:
-            if not query_text:
-                return result
-            result["rows"] = catalog_skills.catalog_query(project, limit=_MAX_UNTRUSTED_CATALOG_CANDIDATES)["rows"]
-        await redact_catalog_rows(result)
-        rows = [row for row in result["rows"] if row.get("redacted") != "private"]
-        if not vector_mode:
-            rows = text_matches(rows, query_text)
-        result["rows"] = rows if limit < 0 else rows[:limit]
-        result["count"] = len(result["rows"])
-        return result
+
+        async def visible_hits(query_vector):
+            rows = []
+            with catalog_pages(project, vector=query_vector) as pages:
+                for batch in pages:
+                    await redact_catalog_rows({"rows": batch})
+                    public = [row for row in batch if row.get("redacted") != "private"]
+                    rows.extend(public if query_vector is not None else text_matches(public, query_text))
+                    if limit >= 0 and len(rows) >= limit:
+                        return rows[:limit]
+            return rows
+
+        if result["mode"] == "vector":
+            data = base64.b64decode(vector) if isinstance(vector, str) else vector
+            try:
+                rows = await visible_hits(data)
+            except (ImportError, sqlite3.Error, ValueError) as exc:
+                result.update(mode="text_fallback", vector_error=str(exc))
+                rows = await visible_hits(None) if query_text else []
+        else:
+            rows = await visible_hits(None)
+        return {**result, "rows": rows, "count": len(rows)}
 
     async def handle_catalog_stats(self, args):
         if catalog_skills is None:
@@ -1306,8 +1364,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         except (TypeError, ValueError):
             return {"error": "since_ts must be a number"}
         limit = int(args.get("limit", 100))
-        if not origin_is_trusted() and (limit < 0 or limit > _MAX_UNTRUSTED_CATALOG_CANDIDATES):
-            limit = _MAX_UNTRUSTED_CATALOG_CANDIDATES
+        if not origin_is_trusted() and (limit < 0 or limit > _MAX_UNTRUSTED_RESYNC_ROWS):
+            limit = _MAX_UNTRUSTED_RESYNC_ROWS
         return await redact_catalog_rows(catalog_skills.list_since(
             project_raw.strip(), since_ts, limit=limit
         ), bookkeeping=True)

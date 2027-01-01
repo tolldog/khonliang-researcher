@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import sqlite3
 import time
 from collections.abc import Callable
@@ -91,8 +92,12 @@ class _KnowledgeView:
     def search(self, query, scope=None, tier=None, limit=10):
         if limit == 0:
             return []
-        words = [word for word in query.split() if len(word) > 1 and
-                 all(char.isalnum() or char in "_-" for char in word)]
+        words = [
+            word for token in query.split() for word in re.split(r"[^\w-]+", token)
+            # Like the core search, split paths and punctuation. Keep the
+            # one-character FTS token for language names written C++ or C#.
+            if len(word) > 1 or (word.casefold() == "c" and token.casefold() in ("c++", "c#"))
+        ]
         if not words:
             return []
         terms = " OR ".join(f'"{word}"' for word in words)
