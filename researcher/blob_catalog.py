@@ -141,6 +141,9 @@ class BlobCatalog:
         return {"query_vector": base64.b64encode(vector).decode("ascii"), "model": model, "dimensions": len(vector) // 4}
 
     async def fill_embeddings(self) -> int:
+        # The first encoding operation, query or document, must use the same
+        # spec. A regular worker cycle has already initialized/refreshed it.
+        await self._refresh_spec(first_only=True)
         # Mark every project reached by the shared pending queue, even if it
         # isn't configured for blob mirroring. Reread tokens after invalidation.
         async with self._spec_lock:
