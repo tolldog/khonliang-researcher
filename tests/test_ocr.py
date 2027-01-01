@@ -263,6 +263,9 @@ async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, bac
     draw.rectangle((0, 0, 759, 15), fill=60)
     draw.rectangle((0, 0, 2, 1199), fill=60)
     draw.rectangle((752, 0, 759, 1199), fill=60)
+    # A shadow just inside the edge joins both annotations in the global
+    # adaptive y projection but is separate from either in a local window.
+    draw.rectangle((3, 130, 5, 185), fill=195)
     for i, y in enumerate(range(48, 1200, 212)):
         shade = 195 if i % 2 else 172
         draw.rectangle((18, y, 21, min(y + 20, 1199)), fill=shade)
