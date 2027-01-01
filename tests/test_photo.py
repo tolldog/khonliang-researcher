@@ -90,12 +90,16 @@ def backend(tmp_path, monkeypatch):
             result = {"text": dumps(output)}
         else:
             assert json["model"] == "glm-ocr:q8_0" and json["logprobs"] and json["top_logprobs"] > 0
+            assert json["timeout_s"] == 40 and session.timeout.total > json["timeout_s"]
             result = {"text": "Example Studio, Testville", "logprobs": [{"token": "Example Studio, Testville", **tokens}]}
         response.body = {"locality": "gpu_local", "result": result}
         yield response
 
     monkeypatch.setattr(aiohttp.ClientSession, "post", post)
-    service = photo.PhotoDescriber(OCRStore(store.request), config={"ocr": {"cache_dir": tmp_path / "ocr"}})
+    service = photo.PhotoDescriber(OCRStore(store.request), config={
+        "photo_description": {"timeout_s": 40},
+        "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr", "timeout_s": 10},
+    })
     return store, calls, output, tokens, service
 
 
@@ -162,6 +166,20 @@ async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
     output["text_regions"] = [{"box": [70, 310, 360, 450], "kind": "studio_imprint"}]
     result = await service.describe_photo("blob_c")
     assert result["inscriptions"][0]["confidence"] < 0.7 and result["needs_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{"enabled": False}, {"enabled": True, "allowed_roots": "invalid"}])
+async def test_disabled_or_invalid_ocr_does_not_stop_visual_description(backend, config):
+    store, calls, output, _, _ = backend
+    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    service = photo.PhotoDescriber(OCRStore(store.request), config={"ocr": config})
+    result = await service.describe_photo("blob_a")
+    assert result["description"]["people_count"] == 2
+    assert result["inscriptions"] == [] and result["needs_review"]
+    expected = "invalid" if config["enabled"] else "disabled"
+    assert expected in result["inscription_review_reason"]
+    assert len(calls) == 1
 
 
 @pytest.mark.asyncio

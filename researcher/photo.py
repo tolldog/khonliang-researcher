@@ -9,6 +9,7 @@ import io
 import json
 import re
 import time
+from functools import cached_property
 from pathlib import Path
 from typing import Annotated, Literal
 
@@ -27,8 +28,8 @@ ARTIFACT_KIND = "photo_description"
 REVIEW_THRESHOLD = 0.7
 _STRUCTURED_MARKER = "\n\n## Structured leads\n\n```json\n"
 _PROFILES = {
-    "historical": ("1", "Focus on photographic process, mount, attire, and visible dating cues."),
-    "general": ("1", "Describe the visible scene first; be conservative about dating and format."),
+    "historical": ("2", "Focus on photographic process, mount, attire, and visible dating cues."),
+    "general": ("2", "Describe the visible scene first; be conservative about dating and format."),
 }
 _PROMPT = """Inspect this photo as a researcher. All statements are tentative visual leads, not facts.
 Describe visible people by count, age bands and poses only; never name, identify, match or infer
@@ -116,11 +117,14 @@ _VISION_SCHEMA = _Vision.model_json_schema()
 class _LocalInscriptionOCR(OCR):
     """Keep OCR's scoring, cache and repeat retry; fence photo crops on the same local queue."""
 
-    def __init__(self, caller: str, config: dict):
-        options = {key: value for key, value in config.items() if key not in {"enabled", "url"}}
+    def __init__(self, caller: str, config: dict, dispatch_timeout_s: float):
+        options = {key: value for key, value in config.items() if key not in {"enabled", "url", "timeout_s"}}
         options["cache_dir"] = Path(options.get("cache_dir", "data/ocr")) / "photo-inscriptions-v2"
-        super().__init__(**options)
+        # OCR applies this aiohttp deadline per request (one tile or a retry),
+        # not to the entire session. Dispatcher time already includes queue wait.
+        super().__init__(timeout_s=dispatch_timeout_s + 5, **options)
         self.caller = caller
+        self.dispatch_timeout_s = dispatch_timeout_s
 
     def _recognition_tiles(self, image: bytes, mode):
         return _tiles(image, mode, single_tile=True)
@@ -130,7 +134,7 @@ class _LocalInscriptionOCR(OCR):
             result = await submit_local_chat(
                 session, caller=self.caller, role="describe_photo_inscription", model=payload["model"],
                 messages=[{"role": "user", "content": payload["prompt"], "images": payload["images"]}],
-                timeout_s=self.timeout_s, options=payload["options"], top_logprobs=payload["top_logprobs"],
+                timeout_s=self.dispatch_timeout_s, options=payload["options"], top_logprobs=payload["top_logprobs"],
             )
         except DispatchError as exc:
             if exc.repeat_limit:
@@ -286,7 +290,11 @@ def _prose(leads: dict) -> str:
         lines.append("\n## Visible inscriptions")
     for item in leads["inscriptions"]:
         status = "; needs review" if item["needs_review"] else ""
-        lines.append(f"- {item['kind'].replace('_', ' ')}{status}: " + (item["text"] or "[unreadable]"))
+        lines.append(f"- {item['kind'].replace('_', ' ')}{status}:")
+        block = (item["text"] or "[unreadable]").splitlines()
+        lines.append("\n".join("      " + line for line in block))
+    if leads.get("inscription_review_reason"):
+        lines.append(leads["inscription_review_reason"])
     if leads["needs_review"]:
         lines.append("\nSome leads need human review.")
     return "\n\n".join(lines)
@@ -303,7 +311,20 @@ class PhotoDescriber:
         # There is no remote transport; all actual requests retain the local fence.
         self.public_cloud_models = frozenset(options.get("public_cloud_models", []))
         self.allow_public_cloud = options.get("allow_public_cloud", False) is True
-        self.ocr = _LocalInscriptionOCR(caller, config.get("ocr") or {})
+        self.ocr_config = config.get("ocr")
+
+    @cached_property
+    def _inscription_ocr(self) -> tuple[_LocalInscriptionOCR | None, str | None]:
+        if self.ocr_config is None:
+            return None, "Inscription OCR is disabled; inspect the source image for text."
+        if not isinstance(self.ocr_config, dict):
+            return None, "Inscription OCR configuration is invalid; inspect the source image for text."
+        if not self.ocr_config.get("enabled"):
+            return None, "Inscription OCR is disabled; inspect the source image for text."
+        try:
+            return _LocalInscriptionOCR(self.caller, self.ocr_config, self.timeout_s), None
+        except (TypeError, ValueError):
+            return None, "Inscription OCR configuration is invalid; inspect the source image for text."
 
     def _recipe(self, prompt_profile: str | None, model: str | None) -> tuple[str, str, str]:
         profile = "historical" if prompt_profile is None else prompt_profile
@@ -347,6 +368,9 @@ class PhotoDescriber:
             # Don't repeat model text in bus errors or logs.
             raise OCRError("Vision model output did not satisfy the photo description schema") from None
         inscriptions = []
+        ocr, review_reason = self._inscription_ocr
+        if ocr is None:
+            return {**_leads(vision, inscriptions), "needs_review": True, "inscription_review_reason": review_reason}
         boxes = []
         margin_regions = await asyncio.to_thread(_margin_regions, photo)
         for region in (*vision.text_regions, *margin_regions):
@@ -360,7 +384,7 @@ class PhotoDescriber:
                 record = {}
             else:
                 # _recognize takes its own slot; never nest it under the vision slot.
-                _, record, _ = await self.ocr._recognize(crop, "text")
+                _, record, _ = await ocr._recognize(crop, "text")
             raw_text = record.get("text", "").strip()
             confidence, script = record.get("confidence"), record.get("script_hint", "indeterminate")
             inscriptions.append({
@@ -368,7 +392,7 @@ class PhotoDescriber:
                 "script_hint": script, "confidence": confidence, "inferred": True,
                 "needs_review": not raw_text or len(raw_text) > 500 or region.kind == "handwriting"
                 or script not in {"printed", "typed"} or confidence is None
-                or confidence < self.ocr.review_threshold or record.get("needs_review", False),
+                or confidence < ocr.review_threshold or record.get("needs_review", False),
             })
         return _leads(vision, inscriptions)
 
