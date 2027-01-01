@@ -30,8 +30,8 @@ ARTIFACT_KIND = "photo_description"
 REVIEW_THRESHOLD = 0.7
 _STRUCTURED_MARKER = "\n\n## Structured leads\n\n```json\n"
 _PROFILES = {
-    "historical": ("2", "Focus on photographic process, mount, attire, and visible dating cues."),
-    "general": ("2", "Describe the visible scene first; be conservative about dating and format."),
+    "historical": ("3", "Focus on photographic process, mount, attire, and visible dating cues."),
+    "general": ("3", "Describe the visible scene first; be conservative about dating and format."),
 }
 _PROMPT = """Inspect this photo as a researcher. All statements are tentative visual leads, not facts.
 Describe visible people by count, age bands and poses only; never name, identify, match or infer
@@ -129,7 +129,7 @@ class _LocalInscriptionOCR(OCR):
         self.dispatch_timeout_s = dispatch_timeout_s
 
     def _recognition_tiles(self, image: bytes, mode):
-        return _tiles(image, mode, single_tile=True)
+        return _tiles(image, mode, single_tile=True, encode=_encode_local_jpeg)
 
     async def _generate_tile(self, session: aiohttp.ClientSession, payload: dict) -> tuple[str, list | None]:
         try:
@@ -157,47 +157,70 @@ def _oriented_photo(data: bytes) -> Image.Image:
         return ImageOps.exif_transpose(source).convert("RGB")
 
 
+def _encode_local_jpeg(image: Image.Image) -> str:
+    # /v1/submit caps its JSON body at 1 MiB. Leave room for base64 and
+    # the request schema so detailed crops don't fail before inference.
+    with io.BytesIO() as encoded:
+        for quality in (90, 75, 60):
+            encoded.seek(0)
+            encoded.truncate()
+            image.save(encoded, "JPEG", quality=quality)
+            if encoded.tell() <= 700_000:
+                return base64.b64encode(encoded.getbuffer()).decode("ascii")
+        preview = image.copy()
+        preview.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+        encoded.seek(0)
+        encoded.truncate()
+        preview.save(encoded, "JPEG", quality=60)
+        if encoded.tell() > 700_000:
+            raise OCRError("Photo image exceeds the local dispatcher request limit")
+        return base64.b64encode(encoded.getbuffer()).decode("ascii")
+
+
 def _encode_preview(photo: Image.Image) -> str:
     preview = photo.copy() if max(photo.size) > 1600 else photo
     if preview is not photo:
         preview.thumbnail((1600, 1600), Image.Resampling.LANCZOS)
-    encoded = io.BytesIO()
-    preview.save(encoded, "JPEG", quality=90)
-    return base64.b64encode(encoded.getbuffer()).decode("ascii")
+    return _encode_local_jpeg(preview)
 
 
-def _margin_regions(photo: Image.Image) -> list[_Region]:
-    """Look for isolated glyph runs on light, nearly blank photo mounts."""
+def _margin_regions(photo: Image.Image) -> list[Box]:
+    """Find ink lines on light mounts without letting a card rim mask the text."""
     preview = photo.convert("L")
     preview.thumbnail((760, 760))
     width, height = preview.size
-    band = height // 6
-    if band < 7:
+    band = height // 8
+    if band < 12 or width < 40:
         return []
+    x_margin, y_margin = max(2, width // 22), max(2, height // 80)
     regions = []
-    for start, stop in ((0, band), (height - band, height)):
-        strip = preview.crop((0, start, width, stop))
-        mask = strip.point(lambda value: 255 if value < 180 else 0)
-        if not 0 < mask.histogram()[255] < width * band * 0.12:
-            continue
+    for start, stop in ((y_margin, band), (height - band, height - y_margin)):
+        strip = preview.crop((x_margin, start, width - x_margin, stop))
+        mask = strip.point(lambda value: 255 if value < 175 else 0)
         _, ys = mask.getprojection()
+        boxes = []
         for top, bottom in _runs(ys):
-            if top < 2 or bottom > band - 2 or not 3 <= bottom - top <= max(6, height // 24):
+            if top == 0 or bottom == mask.height or not 3 <= bottom - top <= max(6, height // 12):
                 continue
-            line = mask.crop((0, top, width, bottom))
+            line = mask.crop((0, top, mask.width, bottom))
             xs, _ = line.getprojection()
             glyphs = _runs(xs)
-            if len(glyphs) < 4:
+            if len(glyphs) < 4 or line.histogram()[255] > line.width * line.height * 0.35:
                 continue
             left, right = glyphs[0][0], glyphs[-1][1]
             if right - left < 20 or max(b - a for a, b in glyphs) > (right - left) / 2:
                 continue
-            regions.append(_Region(kind="other", box=(
-                max(0, left - 3) * 1000 // width,
-                (start + top - 2) * 1000 // height,
-                min(width, right + 3) * 1000 // width,
-                (start + bottom + 2) * 1000 // height,
-            )))
+            if boxes and top - boxes[-1][3] <= max(4, height // 65):
+                a, b, c, _ = boxes.pop()
+                left, top, right = min(a, left), b, max(c, right)
+            boxes.append((left, top, right, bottom))
+        for left, top, right, bottom in boxes:
+            regions.append((
+                (x_margin + left) * 1000 // width,
+                (start + top) * 1000 // height,
+                ((x_margin + right) * 1000 + width - 1) // width,
+                ((start + bottom) * 1000 + height - 1) // height,
+            ))
     return regions
 
 
@@ -210,14 +233,19 @@ def _overlaps(box: Box, other: Box) -> bool:
 
 def _inscription_crop(photo: Image.Image, box: Box) -> bytes | None:
     left, top, right, bottom = box
-    region = photo.crop((left * photo.width // 1000, top * photo.height // 1000,
-                         (right * photo.width + 999) // 1000, (bottom * photo.height + 999) // 1000))
+    x0, y0 = left * photo.width // 1000, top * photo.height // 1000
+    x1, y1 = (right * photo.width + 999) // 1000, (bottom * photo.height + 999) // 1000
+    # Keep enough neighboring pixels for strokes a proposal clipped, but
+    # don't dilute a thin stamp with a large part of the surrounding photo.
+    pad_x, pad_y = max(4, (x1 - x0) // 14), max(4, (y1 - y0) // 8)
+    region = photo.crop((max(0, x0 - pad_x), max(0, y0 - pad_y),
+                         min(photo.width, x1 + pad_x), min(photo.height, y1 + pad_y)))
     # Reject empty/near-uniform proposals using the same dark-ink mask as OCR,
     # after contrast normalization (also supports pale writing on dark mounts).
     preview = region.convert("L")
     preview.thumbnail((380, 380))
     dark, light = preview.getextrema()
-    if light - dark < 20:
+    if light - dark < 9:
         return None
     # Keep reversed inscriptions dark-on-light for the existing recognizer.
     hist = preview.histogram()
@@ -228,10 +256,13 @@ def _inscription_crop(photo: Image.Image, box: Box) -> bytes | None:
     mask = ImageOps.autocontrast(preview).point(lambda value: 255 if value < 180 else 0)
     if mask.histogram()[255] < 4:
         return None
-    region = ImageOps.autocontrast(region)
+    region = ImageOps.autocontrast(region, cutoff=(0.5, 0.5))
+    if min(region.size) < 96 and max(region.size) < 1800:
+        scale = min(96 / min(region.size), 1800 / max(region.size))
+        region = region.resize((round(region.width * scale), round(region.height * scale)), Image.Resampling.LANCZOS)
     region.thumbnail((1800, 1600), Image.Resampling.LANCZOS)
     buf = io.BytesIO()
-    ImageOps.expand(region, border=10, fill="white").save(buf, "PNG")
+    ImageOps.expand(region, border=max(10, min(region.size) // 10), fill="white").save(buf, "PNG")
     return buf.getvalue()
 
 
@@ -384,14 +415,21 @@ class PhotoDescriber:
         if ocr is None:
             return {**_leads(vision, inscriptions), "needs_review": True, "inscription_review_reason": review_reason}
         boxes = []
-        margin_regions = await asyncio.to_thread(_margin_regions, photo)
-        for region in (*vision.text_regions, *margin_regions):
+        # Gemma returns its native Y-X box order even when asked for X-Y.
+        # Keep the public box shape consistent with other vision models.
+        gemma = model.rsplit("/", 1)[-1].casefold().startswith("gemma")
+        regions = []
+        for region in vision.text_regions:
+            a, b, c, d = region.box
+            regions.append((region.kind, (b, a, d, c) if gemma else region.box))
+        regions.extend(("other", box) for box in await asyncio.to_thread(_margin_regions, photo))
+        for kind, box in regions:
             if len(inscriptions) == 8:
                 break
-            if any(_overlaps(region.box, box) for box in boxes):
+            if any(_overlaps(box, seen) for seen in boxes):
                 continue
-            boxes.append(region.box)
-            crop = await asyncio.to_thread(_inscription_crop, photo, region.box)
+            boxes.append(box)
+            crop = await asyncio.to_thread(_inscription_crop, photo, box)
             if crop is None:
                 record = {}
             else:
@@ -400,9 +438,10 @@ class PhotoDescriber:
             raw_text = record.get("text", "").strip()
             confidence, script = record.get("confidence"), record.get("script_hint", "indeterminate")
             inscriptions.append({
-                "text": raw_text[:500] or None, "kind": region.kind, "box": list(region.box),
+                "text": raw_text[:500] or None, "kind": kind, "box": list(box),
                 "script_hint": script, "confidence": confidence, "inferred": True,
-                "needs_review": not raw_text or len(raw_text) > 500 or region.kind == "handwriting"
+                **({"review_reason": "No legible text recognized."} if not raw_text else {}),
+                "needs_review": not raw_text or len(raw_text) > 500 or kind == "handwriting"
                 or script not in {"printed", "typed"} or confidence is None
                 or confidence < ocr.review_threshold or record.get("needs_review", False),
             })
