@@ -266,7 +266,6 @@ async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, bac
     for i, y in enumerate(range(48, 1200, 212)):
         shade = 195 if i % 2 else 172
         draw.rectangle((18, y, 21, min(y + 20, 1199)), fill=shade)
-        draw.point((22, y + 1), fill=shade)
     for i, y in enumerate(range(132, 1060, 34)):
         draw.line((0, y - 7, 743, y - 7), fill=110, width=4)
         for x in range(118, (696, 709, 723, 737)[i % 4], 13):

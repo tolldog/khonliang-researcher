@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "10"
+PROMPT_VERSION = "11"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -406,7 +406,7 @@ def _join_notes(mask: Image.Image, boxes: list[_Box], max_gap: float) -> list[_B
     """Join nearby lines if doing so doesn't swallow unclassified ink."""
     merged: list[_Box] = []
     for box in boxes:
-        if merged and box[1] - merged[-1][3] <= max_gap:
+        if merged and 0 <= box[1] - merged[-1][3] <= max_gap:
             previous = merged[-1]
             combined = (min(previous[0], box[0]), previous[1], max(previous[2], box[2]), box[3])
             if mask.crop((combined[0], previous[3], combined[2], box[1])).getbbox() is None:
@@ -517,15 +517,56 @@ def _body_lines(body_mask: Image.Image, bounds: _Box) -> tuple[list[_Box], list[
     return lines, rows, ruled
 
 
+def _notes_beside_lines(
+    mask: Image.Image, preview: Image.Image, wing: _Box, lines: list[_Box], cutoff: int,
+    max_width: float, separator: tuple[int, int],
+) -> list[_Box]:
+    """Use local windows so scan edges and ruling don't join unrelated rows."""
+    left, top, right, bottom = wing
+    word_gap = max(7, round(0.015 * mask.width))
+    boxes = []
+    for i, (_, y0, _, y1) in enumerate(lines):
+        end = (y1 + lines[i + 1][1]) // 2 if i + 1 < len(lines) else bottom
+        window = (left, top, right, end)
+        core = preview.crop(window).point(lambda value: 255 if value < cutoff else 0)
+        core = ImageChops.darker(core, mask.crop(window))
+        xs, _ = core.getprojection()
+        # Use the darker glyph cores to locate x groups, then crop each
+        # group from the adaptive mask. A broken side rule can fill the y
+        # projection without belonging to any group near the body.
+        start, stop = 0, 0
+        for a, b in _runs(xs):
+            if a - stop >= word_gap:
+                if stop - start >= 8:
+                    boxes.extend(
+                        box for box in _note_lines(
+                            mask, preview, (left + start, top, left + stop, end), cutoff, max_width, separator,
+                        ) if box[1] < y1 and y0 < box[3]
+                    )
+                start = a
+            stop = b
+        if stop - start >= 8:
+            boxes.extend(
+                box for box in _note_lines(
+                    mask, preview, (left + start, top, left + stop, end), cutoff, max_width, separator,
+                ) if box[1] < y1 and y0 < box[3]
+            )
+        top = end
+    return sorted(boxes, key=lambda box: (box[1], box[0]))
+
+
 def _line_margins(
-    mask: Image.Image, body_mask: Image.Image, preview: Image.Image, bounds: _Box, cutoff: int, sides: set[bool],
+    mask: Image.Image, body_mask: Image.Image, ink: Image.Image, preview: Image.Image, bounds: _Box,
+    cutoff: int, sides: set[bool],
 ) -> tuple[list[_Box], Image.Image]:
     """Recover annotations beside aligned lines without a page-height gutter."""
     left, top, right, bottom = bounds
     width = right - left
     lines, rows, ruled = _body_lines(body_mask, bounds)
     if ruled and len(lines) + ruled >= 4:
-        horizontal = _horizontal_rules(mask)
+        # Find the whole rule on the original mask: erasing a vertical
+        # separator first can leave a short rule fragment on its far side.
+        horizontal = _horizontal_rules(ink)
         if horizontal is not None:
             # Ledger rules need to come out of the line and gap projections.
             # Keep the original scan pixels for the OCR crops.
@@ -557,10 +598,9 @@ def _line_margins(
         if x1 - x0 < 8:
             continue
         separator = (split, near_edge) if on_left else (near_edge, split)
-        boxes = [
-            box for box in _note_lines(mask, preview, (x0, top, x1, bottom), cutoff, width * 0.25, separator)
-            if any(rows[box[1] - top:box[3] - top])
-        ]
+        boxes = _notes_beside_lines(
+            mask, preview, (x0, top, x1, bottom), lines, cutoff, width * 0.25, separator,
+        )
         if sum(box[3] - box[1] for box in boxes) > 0.45 * sum(rows):
             continue
         if not _regular_labels(boxes, rows, top, jitter):
@@ -578,6 +618,11 @@ def _margin_layout(
     tones = list(accumulate(preview.histogram()))
     paper = bisect_right(tones, tones[-1] // 2)
     shade = bisect_right(tones, tones[-1] // 5)
+    if paper - shade > 32:
+        # Dense type and ledger lines can fill the lowest quintile. Estimate
+        # paper variation from the bulk near the median, not from that ink.
+        dark = tones[paper - 33]
+        shade = bisect_right(tones, dark + (tones[-1] - dark) // 5)
     cutoff = min(225, shade - max(18, 2 * (paper - shade)))
     ink = mask = preview.point(lambda value: 255 if value < cutoff else 0)
     borders = _horizontal_borders(mask)
@@ -668,7 +713,7 @@ def _margin_layout(
             remaining_sides.remove(on_left)
             break
     if remaining_sides:
-        close_notes, unruled_body = _line_margins(mask, body_mask, preview, bounds, dark_cutoff, remaining_sides)
+        close_notes, unruled_body = _line_margins(mask, body_mask, ink, preview, bounds, dark_cutoff, remaining_sides)
         if close_notes:
             margins.extend(close_notes)
             body_mask = unruled_body
