@@ -372,6 +372,50 @@ async def test_body_keeps_list_labels_without_mistaking_marks_for_notes(tmp_path
     assert result["text"] == ("1. First paragraph\n2. Second paragraph" if numbered else "Body without notes")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("count", "close", "indented"), [
+    (8, False, False),
+    (2, True, False),
+    (2, True, True),
+])
+async def test_ocr_keeps_right_aligned_labels_of_multiline_paragraphs(tmp_path, backend, count, close, indented):
+    canvas = Image.new("L", (600, 1000), color=228)
+    draw = ImageDraw.Draw(canvas)
+    label_right = 112 if close else 87
+    glyphs = [(4, 4, 3), (4, 4, 3, 4, 4), (5, 3, 5, 3), (6, 4, 4), (3, 4, 4, 3),
+              (3, 5, 4, 5, 4), (3, 4, 5), (4, 4, 3, 4)]
+    paragraph_tops = []
+    leftmost = label_right
+    for paragraph, widths in enumerate(glyphs[:count]):
+        start = 65 + paragraph * (90 if indented else 118)
+        paragraph_tops.append(start)
+        for line in range(5):
+            y = start + line * 18
+            x0 = 134 if indented and paragraph and not line else 120
+            for x in range(x0, x0 + 360, 12):
+                draw.rectangle((x, y, x + 7, y + 11), fill=20)
+        x = label_right
+        for width in reversed(widths):
+            leftmost = min(leftmost, x - width + 1)
+            draw.rectangle((x - width + 1, start + 1, x, start + 11), fill=20)
+            x -= width + 3
+    buf = io.BytesIO()
+    canvas.save(buf, "PNG")
+
+    def transcribe(tile):
+        for start in paragraph_tops:
+            top = start - paragraph_tops[0] + 10
+            labels = tile.crop((10, top, 10 + label_right - leftmost + 1, top + 12))
+            assert labels.getextrema()[0] < 40
+        return "Numbered paragraphs with continuation lines."
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "Numbered paragraphs with continuation lines."
+    assert len(backend.calls) == 1
+
+
 def _encoded(draw_marks) -> str:
     canvas = Image.new("L", (600, 560), "white")
     draw_marks(ImageDraw.Draw(canvas))

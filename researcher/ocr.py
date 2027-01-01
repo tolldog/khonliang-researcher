@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "11"
+PROMPT_VERSION = "12"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -386,20 +386,63 @@ def _note_lines(
     return sorted(boxes + nearby, key=lambda box: box[1])
 
 
-def _regular_labels(notes: list[_Box], rows: list[int], top: int, jitter: int) -> bool:
-    """Outdented list/paragraph labels repeat at the same start and baseline."""
-    if len(notes) < 3:
+def _regular_labels(notes: list[_Box], body: Image.Image, rows: list[int], top: int, jitter: int) -> bool:
+    """Distinguish short paragraph labels from notes on continuation lines."""
+    if not notes or not any(
+        max(box[edge] for box in notes) - min(box[edge] for box in notes) <= 2 * jitter for edge in (0, 2)
+    ):
         return False
-    bands = [(top + a, top + b) for a, b in _runs(rows) if b - a >= 4]
-    aligned = [
-        box for box in notes
-        if any(a < box[3] and box[1] < b and abs(box[3] - b) <= max(3, (b - a) / 3) for a, b in bands)
-    ]
-    if len(aligned) < max(3, math.ceil(0.5 * len(bands)), math.ceil(0.7 * len(notes))):
+    bands = [(a, b) for a, b in _runs(rows) if b - a >= 4]
+    if not bands:
         return False
-    starts = [box[0] for box in aligned]
-    widths = [box[2] - box[0] for box in aligned]
-    return max(starts) - min(starts) <= 2 * jitter and max(widths) - min(widths) <= max(4, median(widths) / 3)
+
+    # Match each candidate to a different body line. The sequence of labels
+    # is evidence in its own right: a paragraph can have many continuation
+    # lines but ordinarily gets only one short, outdented label.
+    matches = set()
+    repeated = len(notes) >= 3
+    for x0, y0, x1, y1 in notes:
+        match = None
+        for i, (a, b) in enumerate(bands):
+            if a + top >= y1:
+                break
+            if b + top <= y0:
+                continue
+            height = b - a
+            above = abs(y0 - top - a)
+            distance = min(above, abs(y1 - top - b)) if repeated else above
+            if (distance <= max(3, height / 3) and x1 - x0 <= 3.25 * height and y1 - y0 <= 1.5 * height
+                    and (match is None or distance < match[0])):
+                match = distance, i
+        if match is None:
+            return False
+        _, index = match
+        if index in matches:
+            return False
+        matches.add(index)
+    if repeated:
+        return True
+
+    # One or two items do not establish a pattern. Require visible paragraph
+    # starts, so two adjoining annotations in one paragraph remain notes.
+    gaps = [a - prev_b for (_, prev_b), (a, _) in zip(bands, bands[1:])]
+    normal_gap = median(gaps) if gaps else 0
+    indent = max(6, 2 * jitter + 1)
+    for i in matches:
+        if i == 0 or gaps[i - 1] >= max(1.5 * normal_gap, normal_gap + 4):
+            continue
+        if i + 1 >= len(bands):
+            return False
+        positions = []
+        for a, b in bands[i - 1:i + 2]:
+            extent = body.crop((0, a, body.width, b)).getbbox()
+            if extent is None:
+                return False
+            positions.append(extent[0])
+        before, here, after = positions
+        if min(abs(here - before), abs(here - after)) < indent:
+            return False
+    return True
 
 
 def _join_notes(mask: Image.Image, boxes: list[_Box], max_gap: float) -> list[_Box]:
@@ -603,8 +646,13 @@ def _line_margins(
         )
         if sum(box[3] - box[1] for box in boxes) > 0.45 * sum(rows):
             continue
-        if not _regular_labels(boxes, rows, top, jitter):
-            margins.extend(_join_notes(mask, boxes, 2 * line_height))
+        if boxes:
+            body = body_mask.crop(
+                (max(left, edge - jitter), top, right, bottom) if on_left
+                else (left, top, min(right, edge + jitter), bottom),
+            )
+            if not _regular_labels(boxes, body, rows, top, jitter):
+                margins.extend(_join_notes(mask, boxes, 2 * line_height))
     return margins, body_mask
 
 
@@ -694,7 +742,7 @@ def _margin_layout(
             note_boxes = _note_lines(
                 mask, preview, (note_left, top, note_right, bottom), dark_cutoff, width * 0.25,
             )
-            if not note_boxes or _regular_labels(note_boxes, body_rows, top, jitter):
+            if not note_boxes or _regular_labels(note_boxes, body, body_rows, top, jitter):
                 continue
             # A second text column has comparable row coverage. Ignore
             # detached headings that don't sit alongside the body.
