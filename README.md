@@ -89,23 +89,62 @@ Set `ocr.enabled: true` and add the directories containing scans to
 `ocr.allowed_roots` (empty denies all local OCR paths). See `config.example.yaml`
 for the model, DPI, per-request timeout, page limit, cache directory, and
 native-text threshold. PDF ingest keeps native text where a page has at least
-32 alphanumeric characters by default. Sparse pages and local images use OCR;
-a failed or disabled OCR request leaves the native PDF text intact and logs a
-warning. Local PDFs outside the allowed roots get native extraction only.
-The ingest record lists OCR pages in `metadata.ocr_pages`.
+32 alphanumeric characters by default. Sparse pages and local images use OCR.
+For a PDF whose pages are all below that threshold, the bus agent first
+registers the original PDF in Store and then transcribes its first chunk
+from Store. The ingest record includes `blob_id`, `document_id`, and
+`version_id` in its metadata. OCR provenance is listed in
+`metadata.ocr_pages`, including failed pages for a Store extraction.
+Without Store wiring (standalone CLI or MCP), sparse pages still use the
+local OCR path. Local PDFs outside `ocr.allowed_roots` get native
+extraction only.
+
+For local scanned PDFs, also allow the source directory in Store's
+`blobs.allowed_roots`. `ingest_file` and `ingest_file_async` accept
+`sensitivity="public"`; the default is `"private"`. For remote scans, Store
+refetches the PDF URL (`blobs.url_fetch` must be enabled). If Researcher
+used request credentials or cookies, it instead gives Store a temporary
+copy under `ocr.staging_dir` (default
+`/opt/khonliang/data/documents/researcher-staging`) and removes the copy
+after registration. Allow that directory in Store and give the shared
+service group read/traverse access (use a setgid directory if the services
+have different default groups). Store must register the same SHA-256 of
+the bytes Researcher read, or ingestion fails.
 
 Call these skills on `researcher-primary`:
 
 | Skill | Arguments | Returns |
 | --- | --- | --- |
-| `ocr_page` | PDF: `path` and 1-based `page_no`. Image: `path` **or** `image_base64` (raw base64 PNG/JPEG/WebP/etc.), no `page_no`. Optional `mode` for either. | Markdown `text`, `page_no`, model/tag, pixel size, seconds, `script_hint`, `needs_review`, `review_reason` when flagged, and `cached` |
-| `ocr_document` | `path` to a PDF or directory of images; optional `mode` and 1-based `start_page` (default `1`). Do not pass `page_no` or `image_base64`. | A `sidecar_path` for the chunk, page counts, `needs_review_pages`, `start_page`, inclusive `end_page`, `next_start_page` (`null` when done), and `truncated` (more pages remain) |
+| `ocr_page` | Exactly one of `path`, `image_base64`, `blob_id`, or `document_id`. For a PDF, require 1-based `page_no`; omit it for an image. Optional `mode`. | Markdown `text`, `page_no`, model/tag, pixel size, seconds, `script_hint`, `needs_review`, optional `review_reason`, and `cached`. Store inputs also return `document_id`, `version_id`, and `section`. |
+| `ocr_document` | Exactly one of `path` (PDF or directory of images), `blob_id`, or `document_id`. Optional `mode` and 1-based `start_page` (default `1`). | Page counts, `needs_review_pages`, `start_page`, inclusive `end_page`, `next_start_page` (`null` when done), and `truncated`. Paths return `sidecar_path`; Store inputs return `document_id`, `version_id`, and inline `pages` with a `section` handle on each page. |
+
+For either skill, `blob_id` or `document_id` can be used with an optional
+`version_id` to pin the source version. Use `document_id` to choose a
+particular registration when multiple documents share the same raw bytes.
+Researcher verifies the materialized file against Store's SHA-256 before
+transcribing or reusing cached text. Returned `version_id` identifies the
+OCR extraction, not necessarily the supplied source version. A `section`
+handle contains `ordinal` and `body_hash` for that extraction version.
+Store inputs do not write JSONL sidecars. Already published pages for the
+same extractor version are reused without an Ollama call; subsequent
+chunks add previously missing pages. A page-specific failure (for example,
+an unreadable page or truncated OCR output) publishes an empty transcription
+flagged for review and does not stop other pages in the chunk. A later call
+retries that page. A backend error or timeout fails the call without
+publishing placeholders. The extractor name is the configured model name
+without its tag. The extractor version is
+`<model-tag>:<prompt-version>` (with `:table` or `:formula` appended for
+those modes so their cache entries do not mix with text).
+Published `confidence` is a triage heuristic, **not a model probability**:
+`0.0` for empty text, `0.5` for nonempty text flagged for review, and `0.9`
+otherwise. For pages loaded from Store, `created_at` is the extraction
+timestamp and `seconds` is `0` because no inference took place.
 
 Each call processes up to `ocr.max_pages` pages from `start_page`.
 `start_page` must be within the input's page count. Image directories are
 read in natural filename order, without recursing. Keep the input PDF or
 directory unchanged between calls so page numbering stays stable.
-The JSONL sidecar has one record per page in the chunk (`page_no`, `text`, `model`,
+For path inputs, the JSONL sidecar has one record per page in the chunk (`page_no`, `text`, `model`,
 `created_at`, `script_hint`, `needs_review`, optional `review_reason`, and
 page metadata). `needs_review` applies to the **whole page**, not to an OCR
 crop. Both `page_no` and `needs_review_pages` use absolute page numbers, not
@@ -116,9 +155,10 @@ prompt/layout version. The sidecar is keyed by the chunk's ordered page
 cache keys and starting page, so repeated images at different positions
 keep the correct page numbers.
 Repeats reuse the transcription without calling Ollama; moving a
-file doesn't invalidate it. Clear `ocr.cache_dir` to discard cached text or
-force a refresh after replacing a model under the same tag. Large document
-calls may need a longer bus request timeout.
+file doesn't invalidate it. Clear `ocr.cache_dir` to discard local cached
+text. Use a new model tag when replacing a model used for Store extractions;
+clearing the local cache does not invalidate published pages. Large
+document calls may need a longer bus request timeout.
 
 To process a whole document, follow `next_start_page` rather than guessing
 the chunk size:

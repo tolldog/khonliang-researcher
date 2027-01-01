@@ -616,7 +616,7 @@ def test_readability_proxy_url_gating():
 async def test_fetch_url_falls_back_to_readability_on_block(monkeypatch):
     calls = []
 
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         calls.append(u)
         if u.startswith("https://r.jina.ai/"):
             return fetcher.FetchResult(
@@ -648,7 +648,7 @@ async def test_fetch_url_falls_back_to_readability_on_block(monkeypatch):
 async def test_fetch_url_no_proxy_call_when_fallback_disabled(monkeypatch):
     calls = []
 
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         calls.append(u)
         raise fetcher.FetchBlockedError("blocked 403")
 
@@ -662,7 +662,7 @@ async def test_fetch_url_no_proxy_call_when_fallback_disabled(monkeypatch):
 async def test_fetch_url_no_proxy_call_when_host_not_allowlisted(monkeypatch):
     calls = []
 
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         calls.append(u)
         raise fetcher.FetchBlockedError("blocked 403")
 
@@ -675,7 +675,7 @@ async def test_fetch_url_no_proxy_call_when_host_not_allowlisted(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_url_surfaces_both_failures_when_proxy_also_fails(monkeypatch):
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         if u.startswith("https://r.jina.ai/"):
             raise RuntimeError("proxy 500")
         raise fetcher.FetchBlockedError("blocked 403")
@@ -698,7 +698,7 @@ async def test_fetch_url_fallback_keys_on_resolved_blocked_target(monkeypatch):
     target. FetchBlockedError.url carries the actually-blocked URL."""
     calls = []
 
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         calls.append(u)
         if u.startswith("https://r.jina.ai/"):
             return fetcher.FetchResult(
@@ -776,7 +776,7 @@ def test_fetch_blocked_error_url_omits_embedded_credentials(monkeypatch):
 
 @pytest.mark.asyncio
 async def test_fetch_url_propagates_cancellation_from_proxy(monkeypatch):
-    async def fake_direct(u, timeout=60, *, ocr=None):
+    async def fake_direct(u, timeout=60, *, ocr=None, sensitivity="private"):
         if u.startswith("https://r.jina.ai/"):
             raise asyncio.CancelledError()
         raise fetcher.FetchBlockedError("blocked 403")

@@ -39,7 +39,7 @@ from researcher.ingest_jobs import (
     run_ingest_job,
 )
 from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
-from researcher.ocr import OCRError, fetch_options
+from researcher.ocr import OCRError, OCRStore, fetch_options
 
 logger = logging.getLogger(__name__)
 
@@ -522,6 +522,18 @@ def create_researcher_agent(
 def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     """Attach native bus handlers on top of the MCP bridge."""
     original_register_skills = agent.register_skills
+    ocr = getattr(pipeline, "ocr", None)
+    if ocr is not None and hasattr(agent, "request"):
+        async def request_store(**kwargs):
+            return await agent.request(**kwargs)
+
+        ocr.store = OCRStore(request_store)
+
+    stored_ocr_args = {
+        "blob_id": {"type": "string", "description": "Store blob ID, instead of a path."},
+        "document_id": {"type": "string", "description": "Store registration ID, instead of path or blob_id."},
+        "version_id": {"type": "string", "description": "Optional source version to pin for a Store input."},
+    }
 
     # Built once (not None only when pipeline.catalog is initialized) and
     # reused by every catalog_* handler below — CatalogSkills is a thin
@@ -628,28 +640,28 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             ),
             Skill(
                 "ocr_page",
-                "Transcribe one page to Markdown. For PDFs pass path and 1-based "
-                "page_no; for images pass path or raw image_base64, without page_no. "
-                "needs_review applies to the whole page, not a crop; textless pages are flagged. The cache key "
-                "combines the image SHA-256, Ollama model name/tag, mode and prompt/layout version.",
+                "Transcribe one page to Markdown. Provide exactly one of path, image_base64, "
+                "blob_id, or document_id; PDFs also require a 1-based page_no. "
+                "Store inputs return document_id, version_id, and a section handle. "
+                "needs_review applies to the whole page; textless pages are flagged.",
                 {
                     "path": {"type": "string"},
                     "image_base64": {"type": "string"},
+                    **stored_ocr_args,
                     "page_no": {"type": "integer"},
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
                 },
             ),
             Skill(
                 "ocr_document",
-                "Pass path to a PDF or image directory in an allowed root, optionally mode "
-                "and 1-based start_page (default 1). Processes up to ocr.max_pages per call. "
-                "Returns start_page, inclusive end_page, next_start_page (null when done), "
-                "truncated (more pages remain), and a JSONL sidecar_path for the chunk. "
-                "Records use absolute page_no and per-page needs_review, including textless pages. "
-                "Page cache keys use image SHA-256, model name/tag, mode and prompt/layout version; "
-                "the sidecar is keyed by ordered page keys and start_page.",
+                "Pass exactly one of path (PDF or image directory), blob_id, or document_id "
+                "and optionally a 1-based start_page (default 1). Processes up to ocr.max_pages "
+                "per call; follow next_start_page until null. Path inputs return a JSONL "
+                "sidecar_path; Store inputs return document_id, version_id and inline page "
+                "records with section handles. Page numbers are absolute.",
                 {
-                    "path": {"type": "string", "required": True},
+                    "path": {"type": "string"},
+                    **stored_ocr_args,
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
                     "start_page": {"type": "integer", "minimum": 1, "default": 1},
                 },
@@ -659,7 +671,10 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "Schedule a local-file ingest as a background job. "
                 "Returns {job_id, accepted_at} immediately; progress "
                 "fires on 'research.ingest.progress'.",
-                {"path": {"type": "string", "required": True}},
+                {
+                    "path": {"type": "string", "required": True},
+                    "sensitivity": {"type": "string", "enum": ["private", "public"], "default": "private"},
+                },
                 since="0.4.0",
             ),
             Skill(
@@ -930,7 +945,10 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         if not isinstance(mode, str):
             return {"error": "mode must be a string"}
         try:
-            return await ocr.ocr_page(path=path, image_base64=image, page_no=args.get("page_no"), mode=mode)
+            return await ocr.ocr_page(
+                path=path, image_base64=image, page_no=args.get("page_no"), mode=mode,
+                **{key: args.get(key) for key in stored_ocr_args},
+            )
         except (ValueError, OCRError, PermissionError) as exc:
             return {"error": str(exc)}
         except (OSError, RuntimeError) as exc:
@@ -941,12 +959,15 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         if ocr is None:
             return {"error": "OCR is disabled"}
         path, mode = args.get("path"), args.get("mode", "text")
-        if not isinstance(path, str) or not path.strip():
+        if path is not None and (not isinstance(path, str) or not path.strip()):
             return {"error": "path must be a non-empty string"}
         if not isinstance(mode, str):
             return {"error": "mode must be a string"}
         try:
-            return await ocr.ocr_document(path=path, mode=mode, start_page=args.get("start_page", 1))
+            return await ocr.ocr_document(
+                path=path, mode=mode, start_page=args.get("start_page", 1),
+                **{key: args.get(key) for key in stored_ocr_args},
+            )
         except (ValueError, OCRError, PermissionError) as exc:
             return {"error": str(exc)}
         except (OSError, RuntimeError) as exc:
@@ -1298,11 +1319,17 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         # synchronous ``ingest_file`` skill would accept verbatim.
         if not path.strip():
             return {"error": "path is required"}
+        sensitivity = args.get("sensitivity", "private")
+        if sensitivity not in ("private", "public"):
+            return {"error": "sensitivity must be private or public"}
 
         async def work(progress):
             from researcher.fetcher import fetch_file
             await progress("distilling", progress_pct=20)
-            result = await fetch_file(path, **fetch_options(pipeline))
+            options = fetch_options(pipeline)
+            if sensitivity != "private":
+                options["sensitivity"] = sensitivity
+            result = await fetch_file(path, **options)
             if not result.content.strip():
                 # Empty extracted text means there is no entry_id to
                 # hand back. ``run_ingest_job`` would otherwise mark
@@ -1340,7 +1367,10 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             pipeline.knowledge.add(entry)
             return {"entry_id": entry_id, "title": entry.title, "format": result.format.value}
 
-        return await self._spawn_ingest_job("ingest_file", {"path": path}, work)
+        job_args = {"path": path}
+        if sensitivity != "private":
+            job_args["sensitivity"] = sensitivity
+        return await self._spawn_ingest_job("ingest_file", job_args, work)
 
     async def handle_ingest_idea_async(self, args):
         # Validate type explicitly rather than ``str()``-coercing.
