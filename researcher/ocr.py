@@ -41,11 +41,13 @@ PROMPT_VERSION = "5"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
-DEFAULT_REVIEW_THRESHOLD = 0.85
+DEFAULT_REVIEW_THRESHOLD = 0.975
 DEFAULT_WORD_CONFIDENCE_THRESHOLD = 0.6
+DEFAULT_LOW_WORD_RATE_THRESHOLD = 0.03
 _MAX_LOW_CONFIDENCE_WORDS = 50
 _MAX_WORD_CHARS = 64
 _MAX_WORD_ALTERNATIVES = 5
+_TOP_LOGPROBS = _MAX_WORD_ALTERNATIVES + 1  # The chosen token is itself one of the candidates.
 _WORD = re.compile(r"\S+")
 _MAX_PIXELS = 40_000_000
 _OLLAMA_QUEUE: deque[Future] = deque()
@@ -470,8 +472,9 @@ def _aligned_token_scores(text: str, logprobs: list, threshold: float) -> list[_
                 a, b = bisect_right(boundaries, offset) - 1, bisect_left(boundaries, end)
                 aligned = boundaries[a] == offset and boundaries[b] == end
             alternatives = (
-                tuple(option["token"] for option in entry["top_logprobs"][:3]
-                      if isinstance(option, dict) and isinstance(option.get("token"), str))
+                tuple(option["token"] for option in entry["top_logprobs"][:_TOP_LOGPROBS]
+                      if isinstance(option, dict) and isinstance(option.get("token"), str)
+                      and option["token"] != entry["token"])
                 if aligned and prob < threshold and isinstance(entry.get("top_logprobs"), list) else ()
             )
             scores.append(_TokenScore(a, b, prob, alternatives))
@@ -513,32 +516,34 @@ def _word_alternatives(text: str, word: re.Match, scores: list[_TokenScore], thr
 
 
 def _score_tile(
-    text: str, start: int, end: int, logprobs: list, page_offset: int, threshold: float, words: list[dict],
-) -> tuple[float, int]:
+    text: str, start: int, end: int, logprobs: list | None, page_offset: int, threshold: float, words: list[dict],
+) -> tuple[float, int, int, int]:
     scores = [score for score in _aligned_token_scores(text, logprobs, threshold)
               if start < score.end and score.start < end
-              and not text[max(start, score.start):min(end, score.end)].isspace()]
-    if not scores:
-        return 0.0, 0
-    index = 0
+              and not text[max(start, score.start):min(end, score.end)].isspace()] if logprobs else []
+    index = word_count = low_count = 0
     for word in _WORD.finditer(text, start, end):
-        if len(words) == _MAX_LOW_CONFIDENCE_WORDS:
-            break
+        word_text = word[0]
+        if not any(char.isalnum() for char in word_text):
+            continue
+        word_count += 1
         while index < len(scores) and scores[index].end <= word.start():
             index += 1
         stop = index
         while stop < len(scores) and scores[stop].start < word.end():
             stop += 1
-        if stop > index:
-            word_scores = scores[index:stop]
-            prob = min(score.prob for score in word_scores)
-            if prob < threshold:
+        if stop == index:
+            continue
+        prob = min(scores[i].prob for i in range(index, stop))
+        if prob < threshold:
+            low_count += 1
+            if len(words) < _MAX_LOW_CONFIDENCE_WORDS:
                 words.append({
-                    "text": word[0][:_MAX_WORD_CHARS], "prob": prob,
+                    "text": word_text[:_MAX_WORD_CHARS], "prob": prob,
                     "start": page_offset + word.start() - start, "end": page_offset + word.end() - start,
-                    "alternatives": _word_alternatives(text, word, word_scores, threshold),
+                    "alternatives": _word_alternatives(text, word, scores[index:stop], threshold),
                 })
-    return sum(score.prob for score in scores), len(scores)
+    return sum(score.prob for score in scores), len(scores), low_count, word_count
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -570,19 +575,25 @@ class OCR:
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         review_threshold: float = DEFAULT_REVIEW_THRESHOLD,
         word_confidence_threshold: float = DEFAULT_WORD_CONFIDENCE_THRESHOLD,
+        low_word_rate_threshold: float = DEFAULT_LOW_WORD_RATE_THRESHOLD,
         staging_dir: str | Path = "/opt/khonliang/data/documents/researcher-staging",
     ):
         if min(dpi, timeout_s, max_pages, text_threshold) <= 0:
             raise ValueError("OCR dpi, timeout_s, max_pages and text_threshold must be positive")
-        for name, value in (("review_threshold", review_threshold), ("word_confidence_threshold", word_confidence_threshold)):
+        thresholds = {
+            "review_threshold": review_threshold, "word_confidence_threshold": word_confidence_threshold,
+            "low_word_rate_threshold": low_word_rate_threshold,
+        }
+        for name, value in thresholds.items():
             if type(value) not in (int, float) or not 0 <= value <= 1:
                 raise ValueError(f"ocr.{name} must be between 0 and 1")
         self.review_threshold = float(review_threshold)
         self.word_confidence_threshold = float(word_confidence_threshold)
+        self.low_word_rate_threshold = float(low_word_rate_threshold)
         self._confidence_version = (
-            "" if (self.review_threshold, self.word_confidence_threshold)
-            == (DEFAULT_REVIEW_THRESHOLD, DEFAULT_WORD_CONFIDENCE_THRESHOLD)
-            else f":review={self.review_threshold}:word={self.word_confidence_threshold}"
+            "" if (self.review_threshold, self.word_confidence_threshold, self.low_word_rate_threshold)
+            == (DEFAULT_REVIEW_THRESHOLD, DEFAULT_WORD_CONFIDENCE_THRESHOLD, DEFAULT_LOW_WORD_RATE_THRESHOLD)
+            else f":review={self.review_threshold}:word={self.word_confidence_threshold}:rate={self.low_word_rate_threshold}"
         )
         self.url = url.rstrip("/") + "/api/generate"
         self.model = model
@@ -637,8 +648,6 @@ class OCR:
                     except (aiohttp.ContentTypeError, ValueError):
                         error = await response.text()
                     if isinstance(error, dict):
-                        if error.get("engine_status") == 500:
-                            raise _OCRRepeatLimit("OCR backend reached the token repeat limit")
                         error = error.get("error")
                     if isinstance(error, str) and "repeat limit" in error.lower():
                         raise _OCRRepeatLimit("OCR backend reached the token repeat limit")
@@ -656,7 +665,7 @@ class OCR:
     async def _generate(self, session: aiohttp.ClientSession, image: str, mode: Mode) -> tuple[str, list | None]:
         payload = {
             "model": self.model, "prompt": PROMPTS[mode], "images": [image], "stream": False,
-            "logprobs": True, "top_logprobs": 3, "options": {"temperature": 0},
+            "logprobs": True, "top_logprobs": _TOP_LOGPROBS, "options": {"temperature": 0},
         }
         try:
             return await self._generate_tile(session, payload)
@@ -665,6 +674,8 @@ class OCR:
                 return await self._generate_tile(session, {
                     **payload, "options": {"temperature": 0, "repeat_penalty": 1.1},
                 })
+            except _OCRBackendUnavailable:
+                raise
             except OCRError as exc:
                 raise OCRError(f"OCR retry after token repeat limit failed: {exc}") from None
 
@@ -696,7 +707,8 @@ class OCR:
                 raise OCRError("OCR input is not a readable image") from exc
             parts: list[str] = []
             words: list[dict] = []
-            prob_sum, token_count, page_offset = 0.0, 0, 0
+            prob_sum = 0.0
+            token_count = low_count = word_count = page_offset = 0
             if tiles:
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s)
                 previous_tile_has_text = False
@@ -708,20 +720,24 @@ class OCR:
                         previous_tile_has_text = bool(text) and not text.isspace()
                         if start >= end:
                             continue
-                        if logprobs:
-                            total, count = _score_tile(
-                                text, start, end, logprobs, page_offset, self.word_confidence_threshold, words,
-                            )
-                            prob_sum += total
-                            token_count += count
+                        total, count, tile_low, tile_words = _score_tile(
+                            text, start, end, logprobs, page_offset, self.word_confidence_threshold, words,
+                        )
+                        prob_sum += total
+                        token_count += count
+                        low_count += tile_low
+                        word_count += tile_words
                         parts.append(text[start:end])
                         page_offset += end - start + 2  # Blank line between kept tiles.
             confidence = prob_sum / token_count if token_count else None
+            low_word_rate = low_count / word_count if word_count else None
             review_reason = None
             if not parts:
                 review_reason = "No text recognized; verify against the source image."
             elif confidence is not None and confidence < self.review_threshold:
                 review_reason = "Low mean token confidence; verify against the source image."
+            elif low_word_rate is not None and low_word_rate > self.low_word_rate_threshold:
+                review_reason = "High rate of low-confidence words; verify against the source image."
             elif confidence is None and script == "handwritten":
                 review_reason = "Irregular line geometry and no token confidence; verify against the source image."
             record = {
@@ -729,7 +745,8 @@ class OCR:
                 "tag": self._model_parts()[1],
                 "page_size": size, "seconds": round(time.monotonic() - started, 3),
                 "created_at": datetime.now(timezone.utc).isoformat(), "script_hint": script,
-                "confidence": confidence, "low_confidence_words": words, "needs_review": review_reason is not None,
+                "confidence": confidence, "low_confidence_words": words, "low_word_rate": low_word_rate,
+                "needs_review": review_reason is not None,
             }
             if review_reason is not None:
                 record["review_reason"] = review_reason
@@ -767,7 +784,7 @@ class OCR:
         for page in pages:
             if page in cached:
                 record = {
-                    "script_hint": "indeterminate", "confidence": None, "low_confidence_words": [],
+                    "script_hint": "indeterminate", "confidence": None, "low_confidence_words": [], "low_word_rate": None,
                     **cached[page], "page_size": sizes[page], "seconds": 0,
                     "model": existing.get("model") or self.model, "tag": tag,
                     "created_at": existing["created_at"], "cached": True,
@@ -787,7 +804,7 @@ class OCR:
                         "page_no": page, "text": "", "model": self.model, "tag": tag,
                         "page_size": None, "seconds": 0, "created_at": datetime.now(timezone.utc).isoformat(),
                         "script_hint": "indeterminate", "cached": False, "needs_review": True,
-                        "confidence": None, "low_confidence_words": [],
+                        "confidence": None, "low_confidence_words": [], "low_word_rate": None,
                         "review_reason": f"{_STORED_PAGE_ERROR}{type(exc).__name__}): {exc}",
                     }
                 fresh.append(_extraction_page(record))

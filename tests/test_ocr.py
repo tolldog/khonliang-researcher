@@ -62,7 +62,7 @@ class FakeOllama:
         assert url == "http://127.0.0.1:11435/api/generate"
         assert not allow_redirects
         assert json["stream"] is False and json["options"]["temperature"] == 0
-        assert json["logprobs"] is True and json["top_logprobs"] == 3
+        assert json["logprobs"] is True and json["top_logprobs"] == 6
         assert len(json["images"]) == 1
         self.options.append(json["options"])
         data = base64.b64decode(json["images"][0], validate=True)
@@ -215,7 +215,7 @@ def _token(text, prob, *alternatives, **kwargs):
 @pytest.mark.asyncio
 async def test_token_confidence_overrides_geometry_and_uses_configured_review_threshold(tmp_path, backend):
     text = "  Aster Jon\n"
-    scores = [_token("  Aster", 0.95), _token(" ", 0.001), _token("J", 0.52, "J", "R"),
+    scores = [_token("  Aster", 0.95), _token(" ", 0.001), _token("J", 0.52, "J", "R", "D", "G", "B", "M"),
               _token("on", 0.75), _token("\n", 0.01)]
     backend.replies.extend([Reply({"response": text, "logprobs": scores}) for _ in range(2)])
     encoded = base64.b64encode(page_image(irregular=True)).decode()
@@ -226,13 +226,41 @@ async def test_token_confidence_overrides_geometry_and_uses_configured_review_th
     assert report["script_hint"] == "handwritten" and report["needs_review"]
     assert "Low mean token confidence" in report["review_reason"]
     assert report["low_confidence_words"] == [
-        {"text": "Jon", "prob": pytest.approx(0.52), "start": 6, "end": 9, "alternatives": ["Ron"]},
+        {"text": "Jon", "prob": pytest.approx(0.52), "start": 6, "end": 9,
+         "alternatives": ["Ron", "Don", "Gon", "Bon", "Mon"]},
     ]
 
     service = OCR(cache_dir=tmp_path / "cache", review_threshold=0.70, word_confidence_threshold=0.50)
     report = await service.ocr_page(image_base64=encoded)
     assert report["script_hint"] == "handwritten" and not report["needs_review"]
     assert "review_reason" not in report and report["low_confidence_words"] == []
+
+
+@pytest.mark.asyncio
+async def test_calibrated_mean_threshold_flags_blurry_page_without_low_words(tmp_path, backend):
+    backend.replies.append(Reply({"response": "Legible", "logprobs": [_token("Legible", 0.972)]}))
+    encoded = base64.b64encode(page_image()).decode()
+    result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    assert result["confidence"] == pytest.approx(0.972)
+    assert result["low_word_rate"] == 0
+    assert result["needs_review"] and "Low mean token confidence" in result["review_reason"]
+
+
+@pytest.mark.asyncio
+async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, backend):
+    scores = [_token("unclear", 0.55)] + [_token(" certainty", 0.999)] * 25 + [_token(" !", 0.999)] * 10
+    payload = {"response": "".join(score["token"] for score in scores), "logprobs": scores}
+    backend.replies.extend([Reply(payload), Reply(payload)])
+    encoded = base64.b64encode(page_image()).decode()
+    result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    assert result["confidence"] > 0.975
+    assert result["low_word_rate"] == pytest.approx(1 / 26)
+    assert result["needs_review"] and "High rate" in result["review_reason"]
+
+    service = OCR(cache_dir=tmp_path / "cache", low_word_rate_threshold=0.04)
+    result = await service.ocr_page(image_base64=encoded)
+    assert result["low_word_rate"] == pytest.approx(1 / 26)
+    assert not result["needs_review"]
 
 
 @pytest.mark.asyncio
@@ -258,6 +286,7 @@ async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path
     expected = "Édition\nshared\n\nAster Jon\n\nunscored"
     assert result["text"] == expected
     assert result["confidence"] == pytest.approx((0.9 + 0.8 + 0.95 + 0.9 + 0.95 + 0.5) / 6)
+    assert result["low_word_rate"] == pytest.approx(1 / 5)
     assert result["low_confidence_words"] == [
         {"text": "Jon", "prob": 0.5, "start": expected.index("Jon"), "end": expected.index("Jon") + 3,
          "alternatives": ["Ron"]},
@@ -273,6 +302,7 @@ async def test_word_report_bounds_preserve_full_offsets(tmp_path, backend):
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
     words = result["low_confidence_words"]
     assert len(words) == 50
+    assert result["low_word_rate"] == 1.0
     assert words[0] == {
         "text": long_word[:64], "prob": pytest.approx(0.4), "start": 0, "end": len(long_word),
         "alternatives": ["y" * 64],

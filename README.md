@@ -115,7 +115,7 @@ Call these skills on `researcher-primary`:
 
 | Skill | Arguments | Returns |
 | --- | --- | --- |
-| `ocr_page` | Exactly one of `path`, `image_base64`, `blob_id`, or `document_id`. For a PDF, require 1-based `page_no`; omit it for an image. Optional `mode`. | Markdown `text`, page metadata, `confidence`, `low_confidence_words`, `script_hint`, `needs_review`, optional `review_reason`, and `cached`. Store inputs also return `document_id`, `version_id`, and `section`. |
+| `ocr_page` | Exactly one of `path`, `image_base64`, `blob_id`, or `document_id`. For a PDF, require 1-based `page_no`; omit it for an image. Optional `mode`. | Markdown `text`, page metadata, `confidence`, `low_confidence_words`, `low_word_rate`, `script_hint`, `needs_review`, optional `review_reason`, and `cached`. Store inputs also return `document_id`, `version_id`, and `section`. |
 | `ocr_document` | Exactly one of `path` (PDF or directory of images), `blob_id`, or `document_id`. Optional `mode` and 1-based `start_page` (default `1`). | Page counts, `needs_review_pages`, `start_page`, inclusive `end_page`, `next_start_page` (`null` when done), and `truncated`. Paths return `sidecar_path`; Store inputs return `document_id`, `version_id`, and inline `pages` with a `section` handle on each page. |
 
 For either skill, `blob_id` or `document_id` can be used with an optional
@@ -131,8 +131,9 @@ chunks add previously missing pages. A page-specific failure (for example,
 an unreadable page or truncated OCR output) publishes an empty transcription
 flagged for review and does not stop other pages in the chunk. A later call
 retries that page. A repeat-limit failure retries the tile once with
-`repeat_penalty: 1.1`; if the retry fails, the page is flagged for review as
-above. Other backend errors and timeouts fail the call without publishing
+`repeat_penalty: 1.1`. If the retry hits the repeat limit again or returns
+truncated text, the page is flagged for review as above. Backend errors
+and timeouts on either attempt fail the call without publishing
 placeholders. For pages loaded from Store, `created_at` is the extraction
 timestamp and `seconds` is `0` because no inference took place.
 
@@ -204,21 +205,35 @@ available. If only some tiles have scores, only those tokens contribute.
 This is a model score, **not** an estimate of transcription accuracy:
 confident substitutions and missing text can still require human review.
 
-`low_confidence_words` lists the first 50 whitespace-delimited words whose
-lowest token probability is below `ocr.word_confidence_threshold` (default
+`low_confidence_words` lists the first 50 words whose lowest token
+probability is below `ocr.word_confidence_threshold` (default
 `0.60`). Entries contain `text`, minimum `prob`, and zero-based, end-exclusive
 character offsets `start` and `end` in the assembled page text. `alternatives`
 lists up to five candidate words made by substituting a token alternative
 into the original word. Word and alternative previews are capped at 64
 characters; offsets still cover the whole word.
 
-Pages require review if they have no text, their confidence is below
-`ocr.review_threshold` (default `0.85`), or their confidence is `null` and
-`script_hint` is `handwritten`. `script_hint` comes from line geometry and
-glyph spacing and is informational when a model score is available.
-`indeterminate` means there was too little geometry to judge; it does not
-trigger review on its own. Ingested text retains a note for flagged pages.
-Always compare critical text against the scan, even when no flag appears.
+`low_word_rate` divides the count of low-confidence words, including those
+beyond the 50-item list, by all words on the page. A word here is a
+whitespace-delimited span containing a letter or digit. Store does not
+persist the rate; it is `null` when reusing a Store extraction or when
+there are no words.
+
+Pages require review if they have no text, their mean token confidence is
+below `ocr.review_threshold` (default `0.975`), their `low_word_rate`
+exceeds `ocr.low_word_rate_threshold` (default `0.03`), or their confidence
+is `null` and `script_hint` is `handwritten`. Script geometry is
+informational when a model score is available, and `indeterminate` does
+not trigger review on its own.
+
+These defaults come from a small, seven-page calibration. Blurry 1912
+print scored `0.972` (39 low-confidence words out of about 950); clean
+print scored `0.991`, `0.993`, and `0.995`. A typed 1898 deed scored
+`0.990` (two low-confidence words), and a typed will scored `0.994`.
+An 1854 handwritten deed scored `0.941` (33 low-confidence words out of
+about 550). The earlier `0.85` threshold separated none of those cases.
+Ingested text retains a note for flagged pages. Always compare critical
+text against the scan, even when no flag appears.
 
 **Privacy:** With the default loopback dispatcher URL and the locally hosted
 `glm-ocr:q8_0` route, OCR stays on tolltop-ai. There is no cloud or direct

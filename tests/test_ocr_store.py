@@ -251,13 +251,15 @@ async def test_stored_ocr_continues_and_publishes_after_a_page_error(
 
 
 @pytest.mark.asyncio
-async def test_store_ocr_backend_unavailable_does_not_publish(tmp_path, scan, monkeypatch):
+@pytest.mark.parametrize("repeat_first", [False, True])
+async def test_store_ocr_backend_unavailable_does_not_publish(tmp_path, scan, monkeypatch, repeat_first):
     store = FakeStore(scan())
     service = OCR(cache_dir=tmp_path / "cache", dpi=72)
     agent = agent_with_store(service, store, monkeypatch)
+    options = []
 
     class Unavailable:
-        status = 503
+        status = 502
 
         async def __aenter__(self):
             return self
@@ -265,16 +267,24 @@ async def test_store_ocr_backend_unavailable_does_not_publish(tmp_path, scan, mo
         async def __aexit__(self, *_):
             pass
 
-        def post(self, *_, **__):
+        def post(self, _url, *, json, **_):
+            options.append(json["options"])
             return self
 
         async def json(self):
-            return {"error": "Ollama unavailable"}
+            message = (
+                "prediction aborted, token repeat limit reached"
+                if repeat_first and len(options) == 1 else "Ollama unavailable"
+            )
+            return {"error": message, "engine_status": 500}
 
     monkeypatch.setattr(ocr_module.aiohttp, "ClientSession", lambda **_: Unavailable())
     result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
-    assert result["error"] == "OCR backend returned HTTP 503"
+    assert result["error"] == "OCR backend returned HTTP 502"
     assert [operation for operation, _ in store.calls] == ["blob_locate", "doc_extraction_get"]
+    assert options == [{"temperature": 0}] + (
+        [{"temperature": 0, "repeat_penalty": 1.1}] if repeat_first else []
+    )
 
 
 @pytest.mark.asyncio
@@ -297,7 +307,7 @@ async def test_repeat_limit_twice_publishes_retryable_placeholder(tmp_path, scan
             return self
 
         async def json(self):
-            return {"error": "inference failed", "engine_status": 500}
+            return {"error": "prediction aborted, token repeat limit reached", "engine_status": 500}
 
     monkeypatch.setattr(ocr_module.aiohttp, "ClientSession", lambda **_: RepeatLimit())
     result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
@@ -323,6 +333,7 @@ async def test_word_confidence_survives_store_publication_and_lookup(tmp_path, s
     expected = [{"text": "Jon", "prob": 0.5, "start": 0, "end": 3, "alternatives": ["Ron"]}]
     assert report["low_confidence_words"] == store.pages[1]["low_confidence_words"] == expected
     assert report["confidence"] == store.pages[1]["confidence"] == 0.5
+    assert report["low_word_rate"] == 1.0 and "low_word_rate" not in store.pages[1]
 
     async def unexpected_inference(*_):
         pytest.fail("Store confidence lookup should not call the model")
@@ -330,6 +341,7 @@ async def test_word_confidence_survives_store_publication_and_lookup(tmp_path, s
     monkeypatch.setattr(service, "_generate", unexpected_inference)
     cached = await agent._handlers["ocr_page"](args)
     assert cached["cached"] and cached["low_confidence_words"] == expected and cached["confidence"] == 0.5
+    assert cached["low_word_rate"] is None
 
 
 @pytest.mark.asyncio
