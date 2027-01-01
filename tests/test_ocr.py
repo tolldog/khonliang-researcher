@@ -68,7 +68,10 @@ class FakeOllama:
         data = base64.b64decode(json["images"][0], validate=True)
         with Image.open(io.BytesIO(data)) as image:
             self.calls.append((json["model"], json["prompt"], image.size))
-            return self.replies.popleft() if self.replies else Reply({"response": self.answer(image)}, status=self.status)
+            if self.replies:
+                return self.replies.popleft()
+            answer = self.answer(image)
+            return Reply({"response": answer} if isinstance(answer, str) else answer, status=self.status)
 
     def get(self, url, **_):
         assert url == "https://example.test/scan.pdf"
@@ -116,6 +119,15 @@ def page_image(*, irregular=False, layout=False, ruling=""):
     return buf.getvalue()
 
 
+def _pencil_line(draw, x, y, shade):
+    for stroke in (
+        ((0, 10), (4, 1), (8, 12)),
+        ((14, 8), (19, 3), (24, 11)),
+        ((31, 13), (38, 0), (43, 9)),
+    ):
+        draw.line([(x + dx, y + dy) for dx, dy in stroke], fill=shade, width=4)
+
+
 def margin_page(*, side, ruled, pencil):
     # Slight paper texture and JPEG encoding, with body and notes made of
     # distinct pixel tones so the fake backend can check what each crop sees.
@@ -132,10 +144,8 @@ def margin_page(*, side, ruled, pencil):
             draw.rectangle((x, y, x + 6, y + 10), fill=20)
     if pencil is not None:
         # Two handwritten-style notes, each beside a different body line.
-        draw.line([(note_x + x, y) for x, y in ((0, 111), (10, 101), (16, 113), (25, 104), (41, 110))],
-                  fill=pencil, width=4)
-        draw.line([(note_x + x, y) for x, y in ((0, 254), (8, 244), (21, 256), (28, 241), (47, 248))],
-                  fill=pencil, width=4)
+        _pencil_line(draw, note_x, 101, pencil)
+        _pencil_line(draw, note_x, 241, pencil)
     buf = io.BytesIO()
     canvas.save(buf, "JPEG", quality=96)
     return base64.b64encode(buf.getvalue()).decode()
@@ -203,6 +213,50 @@ async def test_ocr_transcribes_sparse_marginalia_after_the_body(tmp_path, backen
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mirror", [False, True])
+async def test_ocr_finds_close_margin_notes_without_a_page_height_gap(tmp_path, backend, mirror):
+    canvas = Image.new("L", (600, 560), color=228)
+    draw = ImageDraw.Draw(canvas)
+    # The short notes are ~2% of the page width from the aligned body edge,
+    # on just the first two lines. Broken ruling farther down crosses the
+    # gap's x range but neither touches the notes nor forms a removable rule.
+    for y in range(62, 380, 20):
+        for x in range(92, 452, 11):
+            draw.rectangle((x, y, x + 6, y + 10), fill=20)
+    for y in (143, 231, 347):
+        draw.line((84, y, 84, y + 12), fill=190)
+    _pencil_line(draw, 35, 60, 105)
+    _pencil_line(draw, 35, 80, 105)
+    if mirror:
+        canvas = canvas.transpose(Image.Transpose.FLIP_LEFT_RIGHT)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert tile.width < 85
+        assert 95 <= darkest <= 115
+        _, rows = tile.point(lambda px: 255 if px < 125 else 0).getprojection()
+        assert any(rows[10:24]) and any(rows[-24:-10])
+        return {
+            "response": "No. 496\n$35",
+            "logprobs": [_token("No. ", 0.999), _token("496", 0.52), _token("\n$35", 0.999)],
+        }
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\nNo. 496\n$35"
+    assert result["needs_review"]
+    assert [word["text"] for word in result["low_confidence_words"]] == ["496"]
+    word, = result["low_confidence_words"]
+    assert result["text"][word["start"]:word["end"]] == "496"
+
+
+@pytest.mark.asyncio
 async def test_margin_rule_and_paper_texture_do_not_make_a_note_tile(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     result = await service.ocr_page(image_base64=margin_page(side="left", ruled=True, pencil=None))
@@ -235,6 +289,36 @@ async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, m
     assert printed["script_hint"] == "printed" and not printed["needs_review"]
     assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
     assert len(backend.calls) == 2  # One intact table tile per image, even in text mode.
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("numbered", [True, False])
+async def test_body_keeps_list_labels_without_mistaking_marks_for_notes(tmp_path, backend, numbered):
+    def draw_page(draw):
+        for line, y in enumerate(range(70, 381, 20)):
+            for x in range(110, 470, 11):
+                draw.rectangle((x, y, x + 6, y + 10), fill=20)
+            if numbered and line % 2 == 0:
+                # Compact, three-glyph outdented paragraph numbers.
+                for x in (26, 34, 42):
+                    draw.rectangle((x, y + 4, x + 4, y + 10), fill=20)
+        if not numbered:
+            draw.ellipse((24, 94, 43, 113), fill=25)
+            draw.ellipse((24, 225, 43, 244), fill=25)
+            draw.polygon([(21, 320), (48, 317), (61, 332), (47, 337), (23, 334)], fill=130)
+            draw.line((24, 275, 50, 283), fill=40, width=3)
+
+    def transcribe(tile):
+        assert tile.width > 400  # The body crop still includes the numbered prefix.
+        if numbered:
+            prefix = tile.crop((10, 10, 35, 22))
+            assert prefix.getextrema()[0] < 40
+        return "1. First paragraph\n2. Second paragraph" if numbered else "Body without notes"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=_encoded(draw_page))
+    assert result["text"] == ("1. First paragraph\n2. Second paragraph" if numbered else "Body without notes")
 
 
 def _encoded(draw_marks) -> str:
