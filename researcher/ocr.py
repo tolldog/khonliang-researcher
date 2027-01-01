@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "12"
+PROMPT_VERSION = "13"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -790,6 +790,13 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
     sx, sy = image.width / width, image.height / height
     size = {"width": image.width, "height": image.height, "unit": "px"}
     body_mask = preview.point(lambda value: 255 if value < 180 else 0)
+    if single_tile:
+        # Photo proposals have already isolated the inscription. Don't
+        # reinterpret it as marginalia, headings, or columns.
+        if body_mask.getbbox() is None:
+            return [], size, "printed"
+        image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
+        return [_Tile(_encode_image(image), False)], size, _script_hint([body_mask])
     margin_layout = _margin_layout(preview, body_mask) if mode == "text" else None
     if margin_layout is None:
         mask, margins = body_mask, []
@@ -800,10 +807,6 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
     bounds = body_mask.getbbox()
     if bounds is None:
         return [], size, "printed"
-    if single_tile:
-        # Photo crops already isolate an inscription.
-        image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        return [_Tile(_encode_image(image), False)], size, _script_hint([mask])
     left, top, right, bottom = bounds
     heading = None
     body_top = top

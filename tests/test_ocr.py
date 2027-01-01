@@ -14,7 +14,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR, _Tile
+from researcher.ocr import OCR, _Tile, _tiles
 
 
 class Reply:
@@ -305,6 +305,16 @@ async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, bac
     service = OCR(cache_dir=tmp_path / "cache")
     result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
     assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\nNo. 496\n$35"
+
+
+def test_single_tile_preserves_isolated_inscription_with_side_ink():
+    data = base64.b64decode(margin_page(side="left", ruled=True, pencil=155))
+    (tile,), _, _ = _tiles(data, "text", single_tile=True)
+    assert not tile.margin
+    with Image.open(io.BytesIO(base64.b64decode(tile.encoded))) as crop:
+        assert crop.size == (600, 560)
+        assert crop.crop((25, 100, 72, 117)).getextrema()[0] < 170
+        assert crop.crop((150, 85, 500, 100)).getextrema()[0] < 40
 
 
 @pytest.mark.asyncio
