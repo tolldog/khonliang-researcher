@@ -544,10 +544,10 @@ async def _pdf_to_text(
         metadata = {"blob_id": blob["blob_id"], "document_id": result["document_id"],
                     "version_id": result["version_id"]}
         for row in result["pages"]:
+            i = row["page_no"]
             if row["text"]:
-                i = row["page_no"]
                 pages[i - 1] = _ocr_text(row)
-                provenance.append(_ocr_provenance(i, row))
+            provenance.append(_ocr_provenance(i, row))
     elif ocr is not None:
         for i in sparse[:limit]:
             try:

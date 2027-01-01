@@ -8,9 +8,10 @@ import fitz
 import pytest
 from PIL import Image, ImageDraw
 
+from researcher import ocr as ocr_module
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_url
-from researcher.ocr import OCR, PROMPT_VERSION
+from researcher.ocr import OCR, OCRError, PROMPT_VERSION
 
 
 DOCUMENT_ID = "doc_scan"
@@ -57,8 +58,10 @@ class FakeStore:
             for i, (page, row) in enumerate(sorted(self.pages.items()))
         ]
 
-    async def request(self, *, agent_id, operation, args):
+    async def request(self, *, agent_id, operation, args, timeout):
         assert agent_id == "store-primary"
+        if operation in {"blob_put", "doc_publish_extraction"}:
+            assert timeout >= 600
         self.calls.append((operation, args))
         if operation == "blob_locate":
             assert args.get("blob_id") == self.blob_id or args.get("document_id") == DOCUMENT_ID
@@ -157,10 +160,79 @@ async def test_cached_document_version_reuses_page_without_local_cache(tmp_path,
     assert (result["document_id"], result["version_id"], result["created_at"]) == (DOCUMENT_ID, "v7", CAPTURED_AT)
     assert store.calls == [
         ("blob_locate", args),
-        ("doc_extraction_get", {"document_id": DOCUMENT_ID, "extractor": "glm-ocr",
+        ("doc_extraction_get", {**args, "extractor": "glm-ocr",
                                "extractor_version": f"q8_0:{PROMPT_VERSION}", "pages": [1]}),
     ]
     assert not inference
+
+
+@pytest.mark.asyncio
+async def test_pinned_blob_uses_verified_bytes_and_publishes_on_pinned_registration(
+    tmp_path, scan, monkeypatch, inference,
+):
+    store = FakeStore(scan())
+    service = OCR(cache_dir=tmp_path / "cache", model="registry.test:5000/custom/reader:demo", dpi=72)
+    agent = agent_with_store(service, store, monkeypatch)
+
+    async def replace_after_verification(**kwargs):
+        if kwargs["operation"] == "doc_extraction_get":
+            store.path.write_bytes(b"Replaced after initial SHA-256 check")
+        return await store.request(**kwargs)
+
+    monkeypatch.setattr(agent, "request", replace_after_verification)
+    result = await agent._handlers["ocr_page"]({
+        "blob_id": store.blob_id, "version_id": "source-v4", "page_no": 1, "mode": "table",
+    })
+    assert result["text"] == "Synthetic archive text"
+    assert result["version_id"] == "v1"
+    assert inference == ["table"]
+    (_, lookup), (_, publish) = store.calls[1:]
+    for args in (lookup, publish):
+        assert args["document_id"] == DOCUMENT_ID
+        assert args["version_id"] == "source-v4"
+        assert args["extractor"] == "registry.test:5000/custom/reader"
+        assert args["extractor_version"] == f"demo:{PROMPT_VERSION}:table"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("via_ingest", [False, True])
+async def test_stored_ocr_continues_and_publishes_after_a_page_error(
+    tmp_path, scan, monkeypatch, inference, via_ingest,
+):
+    store = FakeStore(scan(3))
+    docs = tmp_path / "documents"
+    docs.mkdir()
+    service = OCR(cache_dir=tmp_path / "cache", allowed_roots=[docs], dpi=72)
+    entries = []
+    agent = agent_with_store(service, store, monkeypatch, entries)
+    render = ocr_module._render_pdf
+
+    def fail_middle_page(source, page_no, dpi):
+        if page_no == 2:
+            raise OCRError("Synthetic rendering error")
+        return render(source, page_no, dpi)
+
+    monkeypatch.setattr(ocr_module, "_render_pdf", fail_middle_page)
+    if via_ingest:
+        source = docs / "original.pdf"
+        source.write_bytes(store.content)
+        job = await agent._handlers["ingest_file_async"]({"path": str(source)})
+        await asyncio.gather(*agent._ingest_tasks)
+        assert (await agent._handlers["ingest_status"]({"job_id": job["job_id"]}))["phase"] == "done"
+        entry, = entries
+        assert entry.metadata["version_id"] == "v1"
+        assert entry.content.count("Synthetic archive text") == 2
+        assert [row["page_no"] for row in entry.metadata["ocr_pages"] if row["needs_review"]] == [2]
+    else:
+        result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
+        assert result["needs_review_pages"] == [2]
+        assert result["processed_pages"] == 3
+        assert result["pages"][1]["section"]["body_hash"] == hashlib.sha256(b"").hexdigest()
+    assert list(store.pages) == [1, 2, 3]
+    assert store.pages[1]["text"] == store.pages[3]["text"] == "Synthetic archive text"
+    failed = store.pages[2]
+    assert failed["text"] == "" and failed["needs_review"] and failed["confidence"] == 0.0
+    assert failed["review_reason"] == "OCR failed (OCRError): Synthetic rendering error"
 
 
 @pytest.mark.asyncio
