@@ -1,0 +1,233 @@
+import asyncio
+import base64
+import hashlib
+import io
+from json import dumps
+from contextlib import asynccontextmanager
+
+import aiohttp
+import pytest
+from PIL import Image, ImageDraw
+
+from researcher import ocr, photo
+from researcher.ocr import OCRError, OCRStore
+
+
+def vision_output():
+    return {
+        "description": {"people_count": 2, "approximate_ages": ["adult", "child"], "poses": ["seated"],
+                        "setting": "painted backdrop", "objects": ["chair"]},
+        "photo_format": {"format": "cabinet_card", "confidence": 0.9},
+        "era_estimate": {"from_year": 1880, "to_year": 1905, "confidence": 0.9, "cues": ["mount"]},
+        "text_regions": [], "studio": {"name": None, "city": None},
+    }
+
+
+class FakeStore:
+    def __init__(self, tmp_path):
+        image = Image.new("RGB", (500, 320), "white")
+        draw = ImageDraw.Draw(image)
+        for top in (108, 122, 136):
+            for left in range(55, 150, 9):
+                draw.rectangle((left, top, left + 4, top + 7), fill="black")
+        self.path = tmp_path / "synthetic.png"
+        image.save(self.path)
+        self.artifacts = {}
+        self.projects = ["synthetic"]
+        self.sensitivity = "private"
+
+    async def request(self, *, agent_id, operation, args, timeout):
+        assert agent_id == "store-primary"
+        not_found = {"error": {"code": "not_found", "message": "Synthetic record not found"}}
+        if operation == "blob_metadata":
+            if args["blob_id"] == "blob_bad":
+                return {"result": not_found}
+            return {"result": {"mime": "image/png", "sensitivity": self.sensitivity,
+                               "registrations": [{"project": project} for project in self.projects]}}
+        if operation == "blob_locate":
+            return {"result": {"path": str(self.path), "sha256": hashlib.sha256(self.path.read_bytes()).hexdigest()}}
+        if operation == "artifact_get":
+            found = self.artifacts.get(args["id"])
+            return {"result": {"text": found["content"][:args["max_chars"]]} if found else not_found}
+        if operation == "artifact_create":
+            assert args["id"] not in self.artifacts
+            self.artifacts[args["id"]] = args
+            return {"result": {"id": args["id"], "document_id": "doc_leads", "version_id": "v_leads"}}
+        if operation == "blob_search":
+            assert args["metadata"] == {"collection": "synthetic-photos"}
+            if "cursor" in args:
+                assert args["cursor"] == "more"
+                return {"result": {"hits": [{"blob_id": "blob_a"}, {"blob_id": "blob_b"}], "truncated": False}}
+            return {"result": {"hits": [{"blob_id": "blob_a"}], "truncated": True, "next_cursor": "more"}}
+        pytest.fail(f"Unexpected Store operation: {operation}")
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    store = FakeStore(tmp_path)
+    calls = []
+    output, tokens = vision_output(), {"logprob": -0.001}
+
+    class Response:
+        status = 200
+
+        async def json(self):
+            return self.body
+
+    @asynccontextmanager
+    async def post(session, url, *, json: dict, allow_redirects):
+        assert url == "http://127.0.0.1:8790/v1/submit" and not allow_redirects
+        assert json["mode"] == "sync" and json["queue"] == "default"
+        assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local"]}
+        assert json["options"]["temperature"] == 0
+        image = json["messages"][-1]["images"][0]
+        with Image.open(io.BytesIO(base64.b64decode(image))) as sent:
+            sent.load()
+        calls.append(json)
+        response = Response()
+        if json["metadata"]["role"] == "describe_photo":
+            assert json["format"]["additionalProperties"] is False
+            result = {"text": dumps(output)}
+        else:
+            assert json["model"] == "glm-ocr:q8_0" and json["logprobs"] and json["top_logprobs"] > 0
+            assert json["timeout_s"] == 40 and session.timeout.total > json["timeout_s"]
+            result = {"text": "Example Studio, Testville", "logprobs": [{"token": "Example Studio, Testville", **tokens}]}
+        response.body = {"locality": "gpu_local", "result": result}
+        yield response
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    service = photo.PhotoDescriber(OCRStore(store.request), config={
+        "photo_description": {"timeout_s": 40},
+        "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr", "timeout_s": 10},
+    })
+    return store, calls, output, tokens, service
+
+
+@pytest.mark.asyncio
+async def test_reviewable_leads_publish_separately_and_resume(backend):
+    store, calls, output, _, service = backend
+    output["photo_format"]["confidence"] = 0.4
+    result = await service.describe_photo("blob_a")
+    assert result["photo_format"]["needs_review"] and not result["era_estimate"]["needs_review"]
+    assert result["needs_review"] and result["inferred"]
+    assert result["description"] == {**output["description"], "inferred": True}
+    assert set(result["description"]) == {"people_count", "approximate_ages", "poses", "setting", "objects", "inferred"}
+    saved = next(iter(store.artifacts.values()))
+    assert saved["kind"] == "photo_description" and saved["document"]["source_locator"].startswith("blob_a#photo-description-")
+    assert saved["metadata"]["source_blob"] == "blob_a" and saved["metadata"]["sensitivity"] == "private"
+    assert "painted backdrop" in saved["content"] and '"inferred": true' in saved["content"]
+    store.projects.append("another")
+    resumed = await service.describe_photo("blob_a")
+    assert resumed["description"] == result["description"]
+    assert [(item["project"], item["status"]) for item in resumed["artifacts"]] == [
+        ("synthetic", "skipped"), ("another", "created"),
+    ]
+    assert len(calls) == 1
+    alternative = await service.describe_photo("blob_a", prompt_profile="general", model="qwen3.5:9b")
+    assert alternative["status"] == "created" and len(calls) == 2
+    assert len({row["document"]["source_locator"] for row in store.artifacts.values()}) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["identity", "interval", "confidence"])
+async def test_rejects_invalid_structured_output_without_publishing(backend, fault):
+    store, _, output, _, service = backend
+    if fault == "identity":
+        output["description"]["identity"] = "Invented Name"
+    elif fault == "interval":
+        output["era_estimate"]["to_year"] = 1850
+    else:
+        output["photo_format"]["confidence"] = 1.1
+    with pytest.raises(OCRError, match="did not satisfy"):
+        await service.describe_photo("blob_a")
+    assert not store.artifacts
+
+
+@pytest.mark.asyncio
+async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
+    _, calls, output, tokens, service = backend
+    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    output["studio"] = {"name": "Example Studio", "city": "Different City"}
+    result = await service.describe_photo("blob_a")
+    inscription, = result["inscriptions"]
+    assert inscription["text"] == "Example Studio, Testville"
+    assert inscription["confidence"] > 0.99 and inscription["inferred"]
+    assert not result["needs_review"] and not inscription["needs_review"]
+    assert result["studio"] == {"name": "Example Studio", "city": None, "inferred": True}
+    assert [request["metadata"]["role"] for request in calls] == ["describe_photo", "describe_photo_inscription"]
+
+    output["text_regions"][0]["kind"] = "handwriting"
+    result = await service.describe_photo("blob_b")
+    assert result["needs_review"] and result["inscriptions"][0]["needs_review"]
+    assert result["studio"]["name"] is None
+
+    tokens["logprob"] = -0.5
+    # A changed crop avoids the existing cached OCR record.
+    output["text_regions"] = [{"box": [70, 310, 360, 450], "kind": "studio_imprint"}]
+    result = await service.describe_photo("blob_c")
+    assert result["inscriptions"][0]["confidence"] < 0.7 and result["needs_review"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("config", [{"enabled": False}, {"enabled": True, "allowed_roots": "invalid"}])
+async def test_disabled_or_invalid_ocr_does_not_stop_visual_description(backend, config):
+    store, calls, output, _, _ = backend
+    output["text_regions"] = [{"box": [90, 320, 350, 455], "kind": "studio_imprint"}]
+    service = photo.PhotoDescriber(OCRStore(store.request), config={"ocr": config})
+    result = await service.describe_photo("blob_a")
+    assert result["description"]["people_count"] == 2
+    assert result["inscriptions"] == [] and result["needs_review"]
+    expected = "invalid" if config["enabled"] else "disabled"
+    assert expected in result["inscription_review_reason"]
+    assert len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_photo_cannot_dispatch_while_ocr_holds_slot(backend, monkeypatch):
+    _, calls, _, _, service = backend
+    attempted = asyncio.Event()
+
+    @asynccontextmanager
+    async def observed_slot():
+        attempted.set()
+        async with ocr._ollama_slot():
+            yield
+
+    monkeypatch.setattr(photo, "_ollama_slot", observed_slot)
+    async with ocr._ollama_slot():
+        task = asyncio.create_task(service.describe_photo("blob_a"))
+        await asyncio.wait_for(attempted.wait(), 3)
+        assert not calls
+    result = await asyncio.wait_for(task, 3)
+    assert result["status"] == "created" and len(calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_resumes_and_reports_each_error(backend):
+    _, calls, _, _, service = backend
+    first = await service.describe_photos(blob_ids=["blob_a", "blob_bad", "blob_b"])
+    assert [row["status"] for row in first["results"]] == ["created", "error", "created"]
+    assert first["results"][1]["blob_id"] == "blob_bad"
+    second = await service.describe_photos(collection="synthetic-photos")
+    assert [(row["blob_id"], row["status"]) for row in second["results"]] == [
+        ("blob_a", "skipped"), ("blob_b", "skipped"),
+    ]
+    assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+async def test_cloud_aliases_and_unknown_models_never_dispatch(backend):
+    store, calls, _, _, _ = backend
+    store.sensitivity = "public"
+    service = photo.PhotoDescriber(OCRStore(store.request), config={"photo_description": {
+        "local_models": ["verified-vision", "example:10b-cloud", "example:cloud"],
+        "public_cloud_models": ["externally-hosted"], "allow_public_cloud": True,
+    }})
+    for model in ("example:10b-cloud", "example:cloud", "externally-hosted"):
+        with pytest.raises(ValueError, match="Cloud transport is not available"):
+            await service.describe_photo("blob_a", model=model)
+    with pytest.raises(ValueError, match="trusted local vision allowlist"):
+        await service.describe_photo("blob_a", model="unverified-model")
+    assert not calls
+    await service.describe_photo("blob_a", model="verified-vision")
+    assert calls[0]["model"] == "verified-vision"

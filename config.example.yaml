@@ -79,6 +79,15 @@ ocr:
   allowed_roots: []  # absolute directories to allow for local OCR (deny by default)
   staging_dir: /opt/khonliang/data/documents/researcher-staging  # authenticated PDF downloads; allow in Store
 
+# Local vision for describe_photo and describe_photos. The Ollama dispatcher is
+# always fenced to tolltop-ai; no remote transport is configured.
+photo_description:
+  model: gemma4:12b
+  local_models: [gemma4:12b, qwen3.5:9b]  # exact names known to run locally
+  timeout_s: 180  # per request, including dispatcher queue time
+  allow_public_cloud: false  # reserved; there is no cloud transport
+  public_cloud_models: []    # these names cannot be submitted to local Ollama
+
 predicate_aliases:
   applicable_to: applies_to
   used_for: uses_method

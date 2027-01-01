@@ -322,7 +322,7 @@ def _encode_image(image: Image.Image) -> str:
     return base64.b64encode(buf.getbuffer()).decode("ascii")
 
 
-def _tiles(data: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
+def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[tuple[str, bool]], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise OCRError("image is too large for OCR")
@@ -342,6 +342,11 @@ def _tiles(data: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
     bounds = mask.getbbox()
     if bounds is None:
         return [], size, "printed"
+    if single_tile:
+        # Photo inscription proposals have already isolated the text region.
+        # Do not interpret a two-line studio imprint as a heading and body.
+        image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
+        return [(_encode_image(image), False)], size, _script_hint([mask])
     left, top, right, bottom = bounds
     heading = None
     body_top = top
@@ -689,6 +694,9 @@ class OCR:
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _atomic_write(entry, json.dumps(record, ensure_ascii=False) + "\n")
 
+    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
+        return _tiles(image, mode)
+
     async def _recognize(self, image: bytes, mode: Mode) -> tuple[str, dict, bool]:
         key = await asyncio.to_thread(self._cache_key, image, mode)
         entry = self.cache_dir / "pages" / f"{key}.json"
@@ -702,7 +710,7 @@ class OCR:
                 return key, record, True
             started = time.monotonic()
             try:
-                tiles, size, script = await asyncio.to_thread(_tiles, image, mode)
+                tiles, size, script = await asyncio.to_thread(self._recognition_tiles, image, mode)
             except (OSError, Image.DecompressionBombError) as exc:
                 raise OCRError("OCR input is not a readable image") from exc
             parts: list[str] = []
