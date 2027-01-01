@@ -237,7 +237,10 @@ async def test_stored_ocr_continues_and_publishes_after_a_page_error(
 
     fail_render = False
     retry = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
-    assert retry["version_id"] == "v2" and retry["cached_pages"] == 2
+    # Synthetic pages are identical images, so page 2 hits the local content
+    # cache once it renders; the point is that it is re-published with text.
+    assert retry["version_id"] == "v2" and retry["cached_pages"] == 3
+    assert store.pages[2]["text"] == "Synthetic archive text" and not store.pages[2]["needs_review"]
     assert not retry["needs_review_pages"]
     assert retry["pages"][1]["text"] == "Synthetic archive text"
     operation, args = store.calls[-1]
