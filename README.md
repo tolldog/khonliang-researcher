@@ -156,9 +156,11 @@ exact shared lines at a seam are deduplicated. Explicit tables and formulas
 keep their full width. Closely packed headings or complex layouts may still
 require review or individual crops.
 
-`script_hint` (`printed`, `typed`, or `handwritten`) uses line geometry and
-glyph spacing. It is a triage hint, not a reliable handwriting classifier.
-Handwritten or uncertain pages receive `needs_review: true` with a reason,
+`script_hint` (`printed`, `typed`, `handwritten`, or `indeterminate`) uses line
+geometry and glyph spacing. It is a triage hint, not a reliable handwriting
+classifier. `indeterminate` means there was too little text to judge, such as a
+single short line or isolated marks. Handwritten and indeterminate pages
+receive `needs_review: true` with a reason,
 and ingested text retains a review note. Pages with no recognized text are
 cached with `text: ""` and `needs_review: true`; a document sidecar still
 includes them in page order. Always check historical handwriting
