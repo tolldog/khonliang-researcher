@@ -83,9 +83,10 @@ ocr:
 # always fenced to tolltop-ai; no remote transport is configured.
 photo_description:
   model: gemma4:12b
-  timeout_s: 180  # per vision request, including dispatcher queue time
-  allow_public_cloud: false
-  public_cloud_models: []  # reserved policy list; never eligible for a private blob
+  local_models: [gemma4:12b, qwen3.5:9b]  # exact names known to run locally
+  timeout_s: 180  # per request, including dispatcher queue time
+  allow_public_cloud: false  # reserved; there is no cloud transport
+  public_cloud_models: []    # these names cannot be submitted to local Ollama
 
 predicate_aliases:
   applicable_to: applies_to

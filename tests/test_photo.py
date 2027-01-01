@@ -216,13 +216,18 @@ async def test_batch_resumes_and_reports_each_error(backend):
 
 
 @pytest.mark.asyncio
-async def test_cloud_allowlist_requires_explicit_public_marking(backend):
-    store, calls, _, _, service = backend
-    service.public_cloud_models = frozenset({"vision-cloud"})
-    service.allow_public_cloud = True
-    with pytest.raises(ValueError, match="explicitly public"):
-        await service.describe_photo("blob_a", model="vision-cloud")
-    assert not calls
+async def test_cloud_aliases_and_unknown_models_never_dispatch(backend):
+    store, calls, _, _, _ = backend
     store.sensitivity = "public"
-    await service.describe_photo("blob_a", model="vision-cloud")
-    assert calls[0]["requirements"]["locality_acceptable"] == ["gpu_local", "cpu_local"]
+    service = photo.PhotoDescriber(OCRStore(store.request), config={"photo_description": {
+        "local_models": ["verified-vision", "example:10b-cloud", "example:cloud"],
+        "public_cloud_models": ["externally-hosted"], "allow_public_cloud": True,
+    }})
+    for model in ("example:10b-cloud", "example:cloud", "externally-hosted"):
+        with pytest.raises(ValueError, match="Cloud transport is not available"):
+            await service.describe_photo("blob_a", model=model)
+    with pytest.raises(ValueError, match="trusted local vision allowlist"):
+        await service.describe_photo("blob_a", model="unverified-model")
+    assert not calls
+    await service.describe_photo("blob_a", model="verified-vision")
+    assert calls[0]["model"] == "verified-vision"

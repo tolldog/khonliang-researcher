@@ -18,12 +18,14 @@ from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from researcher.dispatch import DispatchError, submit_local_chat
+from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import (
     OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRBackendUnavailable, _OCRRepeatLimit,
     _ollama_slot, _runs, _tiles, _verified_bytes,
 )
 
 DEFAULT_MODEL = "gemma4:12b"
+DEFAULT_LOCAL_MODELS = (DEFAULT_MODEL, "qwen3.5:9b")
 ARTIFACT_KIND = "photo_description"
 REVIEW_THRESHOLD = 0.7
 _STRUCTURED_MARKER = "\n\n## Structured leads\n\n```json\n"
@@ -306,9 +308,10 @@ class PhotoDescriber:
         options = config.get("photo_description") or {}
         self.store, self.caller = store, caller
         self.default_model = options.get("model", DEFAULT_MODEL)
+        self.local_models = trusted_model_names(options.get("local_models"), DEFAULT_LOCAL_MODELS)
         self.timeout_s = options.get("timeout_s", 180)
-        # Deployment policy hook: a listed model is never tried on private inputs.
-        # There is no remote transport; all actual requests retain the local fence.
+        # Reserved operator policy for an eventual public-only transport.
+        # Neither opt-in nor an allowlist can activate remote dispatch here.
         self.public_cloud_models = frozenset(options.get("public_cloud_models", []))
         self.allow_public_cloud = options.get("allow_public_cloud", False) is True
         self.ocr_config = config.get("ocr")
@@ -322,7 +325,10 @@ class PhotoDescriber:
         if not self.ocr_config.get("enabled"):
             return None, "Inscription OCR is disabled; inspect the source image for text."
         try:
-            return _LocalInscriptionOCR(self.caller, self.ocr_config, self.timeout_s), None
+            ocr = _LocalInscriptionOCR(self.caller, self.ocr_config, self.timeout_s)
+            if is_cloud_alias(ocr.model) or ocr.model in self.public_cloud_models:
+                return None, "Inscription OCR requires a local model; inspect the source image for text."
+            return ocr, None
         except (TypeError, ValueError):
             return None, "Inscription OCR configuration is invalid; inspect the source image for text."
 
@@ -333,6 +339,12 @@ class PhotoDescriber:
             raise ValueError("Unsupported prompt_profile; choose historical or general")
         if not isinstance(model, str) or not model.strip() or len(model) > 160:
             raise ValueError("model must be a nonempty dispatcher model name")
+        if is_cloud_alias(model) or model in self.public_cloud_models:
+            if self.allow_public_cloud:
+                raise ValueError("Cloud transport is not available, even for public photos")
+            raise ValueError("Cloud models are disabled for photo description")
+        if model not in self.local_models:
+            raise ValueError("model is not in the trusted local vision allowlist")
         version, prompt = _PROFILES[profile]
         return model, f"{profile}:{version}", prompt
 
@@ -405,8 +417,6 @@ class PhotoDescriber:
         if not metadata["mime"].startswith("image/"):
             raise ValueError("describe_photo requires an image blob")
         sensitivity = metadata["sensitivity"]
-        if model in self.public_cloud_models and (sensitivity != "public" or not self.allow_public_cloud):
-            raise ValueError("Cloud model names require cloud opt-in and an explicitly public blob")
         projects = dict.fromkeys(reg["project"] for reg in metadata["registrations"])
         if not projects:
             raise ValueError("Photo has no Store registration to supply its project scope")
