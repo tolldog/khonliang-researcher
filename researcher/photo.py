@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from researcher.dispatch import DispatchError, submit_local_chat
 from researcher.ocr import (
     OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRBackendUnavailable, _OCRRepeatLimit,
-    _ollama_slot, _runs, _verified_bytes,
+    _ollama_slot, _runs, _tiles, _verified_bytes,
 )
 
 DEFAULT_MODEL = "gemma4:12b"
@@ -118,9 +118,12 @@ class _LocalInscriptionOCR(OCR):
 
     def __init__(self, caller: str, config: dict):
         options = {key: value for key, value in config.items() if key not in {"enabled", "url"}}
-        options["cache_dir"] = Path(options.get("cache_dir", "data/ocr")) / "photo-inscriptions"
+        options["cache_dir"] = Path(options.get("cache_dir", "data/ocr")) / "photo-inscriptions-v2"
         super().__init__(**options)
         self.caller = caller
+
+    def _recognition_tiles(self, image: bytes, mode):
+        return _tiles(image, mode, single_tile=True)
 
     async def _generate_tile(self, session: aiohttp.ClientSession, payload: dict) -> tuple[str, list | None]:
         try:

@@ -208,4 +208,3 @@ async def test_cloud_allowlist_requires_explicit_public_marking(backend):
     store.sensitivity = "public"
     await service.describe_photo("blob_a", model="vision-cloud")
     assert calls[0]["requirements"]["locality_acceptable"] == ["gpu_local", "cpu_local"]
-PY
