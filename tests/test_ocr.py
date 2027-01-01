@@ -14,7 +14,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR
+from researcher.ocr import OCR, _Tile
 
 
 class Reply:
@@ -116,6 +116,31 @@ def page_image(*, irregular=False, layout=False, ruling=""):
     return buf.getvalue()
 
 
+def margin_page(*, side, ruled, pencil):
+    # Slight paper texture and JPEG encoding, with body and notes made of
+    # distinct pixel tones so the fake backend can check what each crop sees.
+    canvas = Image.frombytes(
+        "L", (600, 560), bytes(222 + (x % 17 + y % 13) // 2 for y in range(560) for x in range(600)),
+    )
+    draw = ImageDraw.Draw(canvas)
+    on_left = side == "left"
+    body_x, note_x = (150, 25) if on_left else (45, 524)
+    if ruled:
+        draw.line((120, 25, 120, 530), fill=70, width=3)
+    for y in range(85, 391, 20):
+        for x in range(body_x, body_x + 360, 11):
+            draw.rectangle((x, y, x + 6, y + 10), fill=20)
+    if pencil is not None:
+        # Two handwritten-style notes, each beside a different body line.
+        draw.line([(note_x + x, y) for x, y in ((0, 111), (10, 101), (16, 113), (25, 104), (41, 110))],
+                  fill=pencil, width=4)
+        draw.line([(note_x + x, y) for x, y in ((0, 254), (8, 244), (21, 256), (28, 241), (47, 248))],
+                  fill=pencil, width=4)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+    return base64.b64encode(buf.getvalue()).decode()
+
+
 def write_pdf(path, *, irregular=False, native_text=""):
     with fitz.open() as doc:
         if native_text:
@@ -153,6 +178,39 @@ async def test_page_skill_preserves_heading_and_column_order(tmp_path, backend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("side", "ruled", "pencil"), [
+    ("left", True, 155),
+    ("left", True, 190),
+    ("right", False, 188),
+])
+async def test_ocr_transcribes_sparse_marginalia_after_the_body(tmp_path, backend, side, ruled, pencil):
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert tile.width < 85
+        assert abs(darkest - pencil) <= 10
+        _, rows = tile.point(lambda px: 255 if px <= pencil + 10 else 0).getprojection()
+        assert any(rows[:35]) and any(rows[-35:])
+        assert not any(rows[35:-35])
+        return "$35\nNo. 496"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=margin_page(side=side, ruled=ruled, pencil=pencil))
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\n$35\nNo. 496"
+
+
+@pytest.mark.asyncio
+async def test_margin_rule_and_paper_texture_do_not_make_a_note_tile(tmp_path, backend):
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=margin_page(side="left", ruled=True, pencil=None))
+    assert result["text"] == "Recognized original text"
+    assert len(backend.calls) == 1
+
+
+@pytest.mark.asyncio
 async def test_empty_tile_does_not_discard_other_transcribed_tiles(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     data = base64.b64encode(page_image(layout=True)).decode()
@@ -176,6 +234,7 @@ async def test_table_rules_do_not_masquerade_as_handwriting(tmp_path, backend, m
     )
     assert printed["script_hint"] == "printed" and not printed["needs_review"]
     assert handwritten["script_hint"] == "handwritten" and handwritten["needs_review"]
+    assert len(backend.calls) == 2  # One intact table tile per image, even in text mode.
 
 
 def _encoded(draw_marks) -> str:
@@ -267,7 +326,7 @@ async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, back
 async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path, backend, monkeypatch):
     encoded = base64.b64encode(page_image()).decode()
     monkeypatch.setattr("researcher.ocr._tiles", lambda *_: (
-        [(encoded, False), (encoded, True), (encoded, False)], {"unit": "px"}, "printed",
+        [_Tile(encoded, False), _Tile(encoded, True), _Tile(encoded, False)], {"unit": "px"}, "printed",
     ))
     backend.replies.extend([
         Reply({

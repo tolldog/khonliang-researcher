@@ -20,6 +20,7 @@ from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import accumulate
 from pathlib import Path
 from statistics import median
 from typing import Literal
@@ -37,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "5"
+PROMPT_VERSION = "6"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -328,7 +329,91 @@ def _encode_image(image: Image.Image) -> str:
     return base64.b64encode(buf.getbuffer()).decode("ascii")
 
 
-def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[tuple[str, bool]], dict, str]:
+_Box = tuple[int, int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class _Tile:
+    encoded: str
+    overlaps: bool
+    margin: bool = False
+
+
+def _margin_layout(preview: Image.Image) -> tuple[Image.Image, int, int, list[_Box]] | None:
+    """Find narrow, sparse side regions with a clear gap from body text."""
+    # Estimate paper from the brighter bulk, not from a global foreground/
+    # background split dominated by dark type. Require more contrast when
+    # the paper tones vary, to keep shadows and texture out of the projection.
+    tones = list(accumulate(preview.histogram()))
+    paper = bisect_right(tones, tones[-1] // 2)
+    shade = bisect_right(tones, tones[-1] // 5)
+    cutoff = min(225, shade - max(18, 2 * (paper - shade)))
+    ink = mask = preview.point(lambda value: 255 if value < cutoff else 0)
+    bounds = mask.getbbox()
+    if bounds is None:
+        return None
+
+    # Only vertical rules are cleared. Horizontal rules that bridge cells
+    # still block a split, and the original pixels are used for OCR.
+    vertical = _horizontal_rules(mask.transpose(Image.Transpose.TRANSPOSE))
+    if vertical is not None:
+        mask = ImageChops.subtract(mask, vertical.transpose(Image.Transpose.TRANSPOSE))
+        bounds = mask.getbbox()
+        if bounds is None:
+            return None
+    left, top, right, bottom = bounds
+    xs, _ = mask.crop(bounds).getprojection()
+    width = right - left
+    minimum_gap = max(6, math.ceil(0.012 * preview.width))
+    gaps = sorted(
+        ((a, b) for a, b in _runs(xs, ink=False) if b - a >= minimum_gap),
+        key=lambda gap: gap[1] - gap[0], reverse=True,
+    )
+
+    body_left, body_right = left, right
+    margins: list[_Box] = []
+    for on_left in (True, False):
+        for a, b in gaps:
+            side_width = a if on_left else width - b
+            if not 8 <= side_width <= 0.25 * width:
+                continue
+            note_left, note_right = (left, left + a) if on_left else (left + b, right)
+            body_start, body_end = (left + b, body_right) if on_left else (body_left, left + a)
+            if body_end - body_start < width / 2:
+                continue
+            note = mask.crop((note_left, top, note_right, bottom))
+            body = mask.crop((body_start, top, body_end, bottom))
+            note_bounds, body_bounds = note.getbbox(), body.getbbox()
+            if note_bounds is None or body_bounds is None:
+                continue
+            x0, y0, x1, y1 = note_bounds
+            # A second text column has comparable row coverage. Ignore
+            # isolated flecks and headings that don't sit alongside the body.
+            if y1 <= body_bounds[1] or y0 >= body_bounds[3]:
+                continue
+            _, note_rows = note.getprojection()
+            _, body_rows = body.getprojection()
+            if (sum(note_rows) > 0.6 * sum(body_rows)
+                    or not any(end - start >= 5 for start, end in _runs(note_rows))):
+                continue
+            if vertical is not None:
+                # A thick erased vertical rule can also punch through a
+                # horizontal table rule. Reject a gap spanned by original ink.
+                crossing = ImageOps.invert(ink.crop((left + a - 1, top, left + b + 1, bottom)))
+                if not all(crossing.getprojection()[1]):
+                    continue
+            margins.append((note_left + x0, top + y0, note_left + x1, top + y1))
+            body_left, body_right = body_start, body_end
+            break
+    if margins:
+        # The main text keeps its normal reading order. Read both margins
+        # after it, starting with whichever begins higher on the page.
+        margins.sort(key=lambda box: (box[1], box[0]))
+        return mask, body_left, body_right, margins
+    return None
+
+
+def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[_Tile], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise OCRError("image is too large for OCR")
@@ -341,24 +426,31 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
             image = image.convert("RGB")
     preview = image.convert("L")
     preview.thumbnail((760, 1800))
-    mask = preview.point(lambda value: 255 if value < 180 else 0)
-    width, height = mask.size
+    width, height = preview.size
     sx, sy = image.width / width, image.height / height
     size = {"width": image.width, "height": image.height, "unit": "px"}
-    bounds = mask.getbbox()
+    margin_layout = _margin_layout(preview) if mode == "text" else None
+    if margin_layout is None:
+        mask = body_mask = preview.point(lambda value: 255 if value < 180 else 0)
+        body_left, margins = 0, []
+    else:
+        mask, body_left, body_right, margins = margin_layout
+        body_mask = mask.crop((body_left, 0, body_right, height))
+    bounds = body_mask.getbbox()
     if bounds is None:
         return [], size, "printed"
     if single_tile:
-        # Photo inscription proposals have already isolated the text region.
-        # Do not interpret a two-line studio imprint as a heading and body.
+        # Photo crops already isolate an inscription.
         image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        return [(_encode_image(image), False)], size, _script_hint([mask])
+        return [_Tile(_encode_image(image), False)], size, _script_hint([mask])
     left, top, right, bottom = bounds
+    left += body_left
+    right += body_left
     heading = None
     body_top = top
     ink_width = right - left
     if mode == "text":
-        _, ys = mask.getprojection()
+        _, ys = body_mask.getprojection()
         # Recognize a small, isolated first block separately, before the body.
         # GLM-OCR can omit titles when given a single crop of title + body.
         gaps = [(a, b) for a, b in _runs(ys, ink=False) if top < a and b < bottom and b - a >= 3]
@@ -392,7 +484,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
 
     tiles = []
 
-    def append(box: tuple[int, int, int, int], overlaps: bool = False) -> None:
+    def append(box: _Box, overlaps: bool = False, *, margin: bool = False) -> None:
         if mask.crop(box).getbbox() is None:
             return
         x0, y0, x1, y1 = box
@@ -401,11 +493,10 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
         # Keep adjacent regions out of the crop, but give tight text margins.
         # Bound dense high-DPI tiles without distorting their aspect ratio.
         crop.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        tiles.append((_encode_image(ImageOps.expand(crop, border=10, fill="white")), overlaps))
+        tiles.append(_Tile(_encode_image(ImageOps.expand(crop, border=10, fill="white")), overlaps, margin))
 
-    if heading:
-        append(heading)
-    for x0, y0, x1, y1 in regions:
+    def append_region(box: _Box, *, margin: bool = False) -> None:
+        x0, y0, x1, y1 = box
         _, ys = mask.crop((x0, y0, x1, y1)).getprojection()
         gaps = _runs(ys, ink=False)
         band_height = min(1050, max(340, int(1350 / sy)))
@@ -414,10 +505,17 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
             goal = start + band_height
             split = next(((a + b) // 2 for a, b in reversed(gaps)
                           if a >= start + band_height * 0.75 and b <= goal and b - a >= 3), None)
-            append((x0, y0 + start, x1, y0 + (split if split is not None else goal)), overlaps)
+            append((x0, y0 + start, x1, y0 + (split if split is not None else goal)), overlaps, margin=margin)
             overlaps = split is None
             start = goal - band_height // 8 if overlaps else split
-        append((x0, y0 + start, x1, y1), overlaps)
+        append((x0, y0 + start, x1, y1), overlaps, margin=margin)
+
+    if heading:
+        append(heading)
+    for box in regions:
+        append_region(box)
+    for box in margins:
+        append_region(box, margin=True)
     return tiles, size, script
 
 
@@ -700,7 +798,7 @@ class OCR:
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _atomic_write(entry, json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
+    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[_Tile], dict, str]:
         return _tiles(image, mode)
 
     async def _recognize(self, image: bytes, mode: Mode) -> tuple[str, dict, bool]:
@@ -725,15 +823,20 @@ class OCR:
             token_count = low_count = word_count = page_offset = 0
             if tiles:
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s)
-                previous_tile_has_text = False
+                previous_tile_has_text = margin_heading = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
-                    for encoded, overlaps in tiles:
-                        text, logprobs = await self._generate(session, encoded, mode)
-                        previous = parts[-1] if overlaps and previous_tile_has_text else ""
+                    for tile in tiles:
+                        text, logprobs = await self._generate(session, tile.encoded, mode)
+                        previous = parts[-1] if tile.overlaps and previous_tile_has_text else ""
                         start, end = _tile_span(previous, text)
                         previous_tile_has_text = bool(text) and not text.isspace()
                         if start >= end:
                             continue
+                        if tile.margin and not margin_heading:
+                            label = "### Margin notes"
+                            parts.append(label)
+                            page_offset += len(label) + 2
+                            margin_heading = True
                         total, count, tile_low, tile_words = _score_tile(
                             text, start, end, logprobs, page_offset, self.word_confidence_threshold, words,
                         )
