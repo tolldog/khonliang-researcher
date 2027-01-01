@@ -88,7 +88,7 @@ photo_description:
   allow_public_cloud: false  # reserved; there is no cloud transport
   public_cloud_models: []    # these names cannot be submitted to local Ollama
 # Index existing and new Store OCR/description text in the optional SelfCatalog.
-# Requires Store commit 64f01f4 or equivalent: blob_metadata.derived must expose
+# Requires khonliang-store #31 (blob_metadata.derived ids) or equivalent: blob_metadata.derived must expose
 # project, version_id and artifact_id. Only list projects this agent should mirror.
 # The shared catalog's embeddings use local Ollama nomic-embed-text.
 blob_catalog:
