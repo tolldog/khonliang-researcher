@@ -1,0 +1,177 @@
+import base64
+import struct
+from contextlib import asynccontextmanager
+
+import aiohttp
+import pytest
+
+from researcher.blob_catalog import BlobCatalog, BlobIndexError
+
+librarian_lib = pytest.importorskip("librarian_lib")
+
+BLOB = "blob_synthetic"
+PROJECT = "archive"
+PAGE_PATH = [{"label": "Page 1", "level": 1, "ordinal": 1}]
+OCR_TEXT = "Synthetic ledger records basket weaving"
+PHOTO_TEXT = "Inferred photo leads: a brass telescope on a table"
+
+
+class FakeBus:
+    def __init__(self):
+        self.linked = True
+        self.photo = True
+        self.page_text = OCR_TEXT
+        self.ocr_version = "v_ocr_1"
+        self.body_hash = "body_1"
+        self.store_reads = []
+        self.embedding_model = "nomic-embed-text"
+
+    async def request(self, *, operation, args, timeout, agent_id=None, agent_type=None):
+        if operation == "get_catalog_spec":
+            assert agent_type == "librarian"
+            return {"result": {"version": 2, "embedding_model": self.embedding_model, "embedding_dims": 2}}
+        assert agent_id == "store-primary"
+        self.store_reads.append((operation, args.copy()))
+        if operation == "blob_search":
+            assert args["project"] == PROJECT
+            return {"result": {"hits": [{"blob_id": BLOB}, {"blob_id": BLOB}] if self.linked else [],
+                               "truncated": False}}
+        if operation == "blob_metadata":
+            assert args["blob_id"] == BLOB
+            registration = {"project": PROJECT, "document_id": "doc_ocr", "title": "Synthetic ledger"}
+            description = {"project": PROJECT, "document_id": "doc_photo", "kind": "photo_description",
+                           "artifact_id": "art_photo", "version_id": "v_photo", "model": "gemma4:12b"}
+            return {"result": {"registrations": [registration] if self.linked else [], "sensitivity": "private",
+                               "extractions": [{"document_id": "doc_ocr", "version_id": self.ocr_version,
+                                                "model": "glm-ocr:q8_0"}],
+                               "derived": [description, {**description, "document_id": "other_doc", "project": "other"}]
+                               if self.photo else []}}
+        if operation == "blob_locate":
+            assert args == {"blob_id": BLOB}
+            return {"result": {"url": "http://localhost/view/blob", "path": "/not/returned"}}
+        if operation == "artifact_excerpt":
+            assert args["document_id"] == "doc_ocr" and args["version_id"] == self.ocr_version
+            assert args["project"] == PROJECT
+            handle = {"document_id": "doc_ocr", "version_id": self.ocr_version, "heading_path": PAGE_PATH,
+                      "ordinal": 1, "body_hash": self.body_hash}
+            if args["mode"] == "outline":
+                return {"result": {"sections": [{"heading": "Page 1", "body_bytes": len(self.page_text), **handle}],
+                                   "cursor": None}}
+            assert args["path"] == PAGE_PATH and args["body_hash"] == self.body_hash
+            return {"result": {"body": self.page_text, "handle": handle}}
+        if operation == "artifact_get":
+            assert args["id"] == "art_photo"
+            return {"result": {"text": PHOTO_TEXT + "\n\n## Structured leads\n\n```json\n{}\n```\n"}}
+        pytest.fail(f"Unexpected request: {operation}")
+
+
+@pytest.fixture
+def index(tmp_path):
+    catalog = librarian_lib.SelfCatalog(str(tmp_path / "catalog.db"), source="researcher-primary",
+                                        owner_agent="researcher-primary")
+    bus = FakeBus()
+    return BlobCatalog(catalog, bus.request, {"projects": [PROJECT]}), bus
+
+
+@pytest.mark.asyncio
+async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index):
+    owner, bus = index
+    await owner.sweep_project(PROJECT)
+    ocr_row, = owner.catalog.search(PROJECT, "basket weaving")["rows"]
+    photo_row, = owner.catalog.search(PROJECT, "brass telescope")["rows"]
+    assert not owner.catalog.search("other", "brass telescope")["rows"]
+    assert ocr_row["facets"]["source_blob"] == photo_row["facets"]["source_blob"] == BLOB
+    assert ocr_row["kind"] == "ocr_page" and photo_row["kind"] == "photo_description"
+    assert photo_row["text"] == PHOTO_TEXT
+    assert photo_row["ref"]["skill"] == "blob_catalog_citation"
+    photo_cite = await owner.citation(**photo_row["ref"]["args"])
+    ocr_cite = await owner.citation(**ocr_row["ref"]["args"])
+    assert (photo_cite["blob_id"], photo_cite["url"], photo_cite["artifact_id"], photo_cite["version_id"]) == (
+        BLOB, "http://localhost/view/blob", "art_photo", "v_photo",
+    )
+    assert (ocr_cite["blob_id"], ocr_cite["page"], ocr_cite["handle"]["version_id"], ocr_cite["excerpt"]) == (
+        BLOB, 1, "v_ocr_1", OCR_TEXT,
+    )
+    bus.store_reads.clear()
+    await owner.sweep_project(PROJECT)
+    reads = [name for name, args in bus.store_reads if name == "artifact_get" or args.get("mode") == "section"]
+    assert not reads
+
+
+@pytest.mark.asyncio
+async def test_refresh_replaces_ocr_and_removes_deleted_photo_then_unlinked_blob(index):
+    owner, bus = index
+    await owner.refresh_blob(PROJECT, BLOB)
+    bus.ocr_version, bus.body_hash, bus.page_text = "v_ocr_2", "body_2", "Synthetic ledger of metal engravings"
+    bus.photo = False
+    refreshed = await owner.refresh_blob(PROJECT, BLOB)
+    assert refreshed == {"indexed": 1, "removed": 1}
+    assert not owner.catalog.search(PROJECT, "basket")["rows"]
+    assert not owner.catalog.search(PROJECT, "telescope")["rows"]
+    row, = owner.catalog.search(PROJECT, "engravings")["rows"]
+    assert row["facets"]["version_id"] == "v_ocr_2"
+    bus.linked = False
+    with pytest.raises(BlobIndexError, match="no longer registered"):
+        await owner.citation(**row["ref"]["args"])
+    await owner.sweep_project(PROJECT)
+    assert not owner.catalog.search(PROJECT, "engravings")["rows"]
+
+
+@pytest.fixture
+def fake_embeddings(monkeypatch):
+    requests = []
+
+    class Response:
+        status = 200
+
+        def __init__(self, vectors):
+            self.vectors = vectors
+
+        async def json(self):
+            return {"embeddings": self.vectors}
+
+    @asynccontextmanager
+    async def post(session, url, *, json, allow_redirects):
+        assert url == "http://127.0.0.1:11434/api/embed" and not allow_redirects
+        assert json["model"] == "nomic-embed-text"
+        inputs = json["input"]
+        requests.append(inputs)
+        yield Response([[1.0, 0.0] if "telescope" in text or text.startswith("search_query:") else [0.0, 1.0]
+                        for text in inputs])
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    return requests
+
+
+@pytest.mark.asyncio
+async def test_local_encoder_drains_catalog_and_returns_compatible_query_vector(index, fake_embeddings):
+    owner, _ = index
+    await owner.sweep_project(PROJECT)
+    assert await owner.fill_embeddings() == 2
+    assert not owner.catalog.pending_embeddings()
+    query = await owner.query_vector("equipment for stargazing")
+    assert struct.unpack("<2f", base64.b64decode(query["query_vector"])) == (1.0, 0.0)
+    assert set(fake_embeddings[0]) == {"search_document: " + OCR_TEXT, "search_document: " + PHOTO_TEXT}
+    assert fake_embeddings[1] == ["search_query: equipment for stargazing"]
+    assert await owner.fill_embeddings() == 0 and len(fake_embeddings) == 2
+
+
+@pytest.mark.asyncio
+async def test_catalog_vector_search_can_discover_photo_without_keyword_overlap(index, fake_embeddings):
+    pytest.importorskip("sqlite_vec")
+    owner, _ = index
+    await owner.sweep_project(PROJECT)
+    await owner.fill_embeddings()
+    vector = base64.b64decode((await owner.query_vector("equipment for stargazing"))["query_vector"])
+    result = owner.catalog.search(PROJECT, "equipment for stargazing", limit=1, query_vector=vector)
+    assert result["mode"] == "vector"
+    assert result["rows"][0]["kind"] == "photo_description" and result["rows"][0]["facets"]["source_blob"] == BLOB
+
+
+@pytest.mark.asyncio
+async def test_nonlocal_spec_model_is_never_dispatched(index, fake_embeddings):
+    owner, bus = index
+    bus.embedding_model = "some-cloud-model"
+    with pytest.raises(BlobIndexError, match="requires the local nomic"):
+        await owner.query_vector("private archive text")
+    assert not fake_embeddings

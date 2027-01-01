@@ -27,11 +27,15 @@ import json
 import logging
 import os
 import sys
+from contextlib import suppress
 from types import MethodType
+
+import httpx
 
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
 
+from researcher.blob_catalog import BlobCatalog, BlobIndexError
 from researcher.ingest_jobs import (
     IngestJobStore,
     IngestQueueFull,
@@ -554,7 +558,20 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     # getattr, not pipeline.catalog: some tests wire a bare stub/SimpleNamespace
     # pipeline through here with no catalog attribute at all — that must
     # behave like catalog=None (self-catalog disabled), not AttributeError.
-    catalog_skills = build_catalog_skills(getattr(pipeline, "catalog", None))
+    catalog = getattr(pipeline, "catalog", None)
+    catalog_skills = build_catalog_skills(catalog)
+    blob_catalog = None
+    blob_config = (getattr(pipeline, "config", None) or {}).get("blob_catalog") or {}
+    if catalog is not None and blob_config.get("enabled") and hasattr(agent, "request"):
+        async def request_blob_catalog(**kwargs):
+            return await agent.request(**kwargs)
+
+        blob_catalog = BlobCatalog(catalog, request_blob_catalog, blob_config)
+
+    blob_record_args = {
+        "project": {"type": "string", "required": True},
+        "record_id": {"type": "string", "required": True},
+    }
 
     def register_skills(self):
         skills = list(original_register_skills())
@@ -852,6 +869,22 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 "fr_researcher_bbe95f12.",
                 {"record_id": {"type": "string", "required": True}},
                 since="0.6.0",
+            ),
+            Skill(
+                "blob_catalog_citation",
+                "Resolve a federated OCR or photo-description card to its Store blob and pinned evidence.",
+                blob_record_args,
+            ),
+            Skill(
+                "index_blob_catalog",
+                "Refresh the OCR and photo-description cards for one blob in an enabled Store project.",
+                {"project": {"type": "string", "required": True}, "blob_id": {"type": "string", "required": True}},
+            ),
+            Skill(
+                "embed_catalog_query",
+                "Encode a query locally with the same model as blob index cards. Pass query_vector to "
+                "librarian federated_search or researcher catalog_search.",
+                {"query_text": {"type": "string", "required": True}},
             ),
             Skill(
                 "catalog_mark_stale",
@@ -1165,6 +1198,32 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             "url": entry.metadata.get("url", ""),
             "status": str(getattr(entry, "status", "")),
         }
+
+    async def handle_blob_catalog_citation(self, args):
+        if blob_catalog is None:
+            return {"error": "blob catalog is disabled"}
+        try:
+            return await blob_catalog.citation(args.get("project"), args.get("record_id"))
+        except (BlobIndexError, OCRError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    async def handle_index_blob_catalog(self, args):
+        if blob_catalog is None:
+            return {"error": "blob catalog is disabled"}
+        try:
+            return await blob_catalog.refresh_blob(args.get("project"), args.get("blob_id"))
+        except (BlobIndexError, OCRError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    async def handle_embed_catalog_query(self, args):
+        if blob_catalog is None:
+            return {"error": "blob catalog is disabled"}
+        try:
+            return await blob_catalog.query_vector(args.get("query_text"))
+        except (BlobIndexError, OCRError, ValueError) as exc:
+            return {"error": str(exc)}
+        except httpx.HTTPError:
+            return {"error": "catalog spec service is unavailable"}
 
     async def handle_catalog_backfill(self, args):
         if catalog_skills is None:
@@ -1598,6 +1657,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     exc_info=True,
                 )
 
+        if blob_catalog is not None:
+            self._blob_catalog_task = asyncio.create_task(blob_catalog.run(), name="blob-catalog")
+
         logger.info(
             "Agent %s started (%d skills, WebSocket)",
             self.agent_id,
@@ -1612,11 +1674,21 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         try:
             await self._connector.run()
         finally:
+            await _stop_blob_catalog(self)
             await self._stop_distill_worker()
             await registry.shutdown()
             await self._http.aclose()
 
+    async def _stop_blob_catalog(self):
+        task = getattr(self, "_blob_catalog_task", None)
+        if task is not None:
+            self._blob_catalog_task = None
+            task.cancel()
+            with suppress(asyncio.CancelledError):
+                await task
+
     async def shutdown(self):
+        await _stop_blob_catalog(self)
         # Stop the distillation drain loop first so it isn't mid-distill
         # against stores that are about to tear down.
         await self._stop_distill_worker()
@@ -1765,6 +1837,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     agent._handlers["distill_repo_docs"] = MethodType(handle_distill_repo_docs, agent)
     agent._handlers["catalog_query"] = MethodType(handle_catalog_query, agent)
     agent._handlers["catalog_search"] = MethodType(handle_catalog_search, agent)
+    agent._handlers["blob_catalog_citation"] = MethodType(handle_blob_catalog_citation, agent)
+    agent._handlers["index_blob_catalog"] = MethodType(handle_index_blob_catalog, agent)
+    agent._handlers["embed_catalog_query"] = MethodType(handle_embed_catalog_query, agent)
     agent._handlers["catalog_stats"] = MethodType(handle_catalog_stats, agent)
     # Registered as "list_since" (not "catalog_list_since") — the librarian's
     # own federation code calls every registered source's resync primitive

@@ -87,6 +87,15 @@ photo_description:
   timeout_s: 180  # per request, including dispatcher queue time
   allow_public_cloud: false  # reserved; there is no cloud transport
   public_cloud_models: []    # these names cannot be submitted to local Ollama
+# Index existing and new Store OCR/description text in the optional SelfCatalog.
+# Enable after Store exposes blob_metadata.derived; only list projects this agent
+# should mirror. The shared catalog's embeddings use local Ollama nomic-embed-text.
+blob_catalog:
+  enabled: false
+  projects: []
+  poll_seconds: 300
+  page_size: 20
+  embedding_batch_size: 4
 
 predicate_aliases:
   applicable_to: applies_to
