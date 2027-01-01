@@ -39,7 +39,9 @@ from researcher.ingest_jobs import (
     run_ingest_job,
 )
 from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
+from researcher.dispatch import DispatchError
 from researcher.ocr import OCRError, OCRStore, fetch_options
+from researcher.photo import PhotoDescriber
 
 logger = logging.getLogger(__name__)
 
@@ -523,12 +525,21 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     """Attach native bus handlers on top of the MCP bridge."""
     original_register_skills = agent.register_skills
     ocr = getattr(pipeline, "ocr", None)
-    if ocr is not None and hasattr(agent, "request"):
+    photos = None
+    if hasattr(agent, "request"):
         async def request_store(**kwargs):
             return await agent.request(**kwargs)
 
-        ocr.store = OCRStore(request_store)
+        store = OCRStore(request_store)
+        if ocr is not None:
+            ocr.store = store
+        photos = PhotoDescriber(store, caller=getattr(agent, "agent_id", "researcher-primary"),
+                                config=getattr(pipeline, "config", None))
 
+    photo_options = {
+        "prompt_profile": {"type": "string", "enum": ["historical", "general"], "default": "historical"},
+        "model": {"type": "string", "description": "Override the configured local vision model."},
+    }
     stored_ocr_args = {
         "blob_id": {"type": "string", "description": "Store blob ID, instead of a path."},
         "document_id": {"type": "string", "description": "Store registration ID, instead of path or blob_id."},
@@ -665,6 +676,18 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
                     "start_page": {"type": "integer", "minimum": 1, "default": 1},
                 },
+            ),
+            Skill(
+                "describe_photo",
+                "Describe one Store image blob as inferred leads, never identities. Stores a cited "
+                "description and reads visible inscriptions using local OCR. Reuses the saved recipe if present.",
+                {"blob_id": {"type": "string", "required": True}, **photo_options},
+            ),
+            Skill(
+                "describe_photos",
+                "Sequentially describe Store blobs. Provide exactly one of blob_ids or collection "
+                "(a Store registration metadata value). Resumes from saved descriptions and returns per-blob status.",
+                {"blob_ids": {"type": "list"}, "collection": {"type": "string"}, **photo_options},
             ),
             Skill(
                 "ingest_file_async",
@@ -972,6 +995,22 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"error": str(exc)}
         except (OSError, RuntimeError) as exc:
             return {"error": f"OCR input could not be read ({type(exc).__name__})"}
+
+    async def handle_describe_photo(self, args):
+        if photos is None:
+            return {"error": "Photo description requires a researcher bus connection"}
+        try:
+            return await photos.describe_photo(args.get("blob_id"), args.get("prompt_profile"), args.get("model"))
+        except (OCRError, DispatchError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    async def handle_describe_photos(self, args):
+        if photos is None:
+            return {"error": "Photo description requires a researcher bus connection"}
+        try:
+            return await photos.describe_photos(**{key: args.get(key) for key in ("blob_ids", "collection", *photo_options)})
+        except (OCRError, DispatchError, ValueError) as exc:
+            return {"error": str(exc)}
 
     async def handle_stage_payload(self, args):
         return await stage_payload(self, args)
@@ -1718,6 +1757,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     agent._handlers["stage_payload"] = MethodType(handle_stage_payload, agent)
     agent._handlers["ocr_page"] = MethodType(handle_ocr_page, agent)
     agent._handlers["ocr_document"] = MethodType(handle_ocr_document, agent)
+    agent._handlers["describe_photo"] = MethodType(handle_describe_photo, agent)
+    agent._handlers["describe_photos"] = MethodType(handle_describe_photos, agent)
     agent._handlers["ingest_from_artifact"] = MethodType(handle_ingest_from_artifact, agent)
     agent._handlers["ask_librarian"] = MethodType(handle_ask_librarian, agent)
     agent._handlers["ingest_url_with_body"] = MethodType(handle_ingest_url_with_body, agent)
