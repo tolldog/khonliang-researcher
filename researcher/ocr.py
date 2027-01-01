@@ -14,6 +14,7 @@ import re
 import tempfile
 import threading
 import time
+from bisect import bisect_left, bisect_right
 from collections import deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
@@ -36,10 +37,16 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "4"
+PROMPT_VERSION = "5"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
+DEFAULT_REVIEW_THRESHOLD = 0.85
+DEFAULT_WORD_CONFIDENCE_THRESHOLD = 0.6
+_MAX_LOW_CONFIDENCE_WORDS = 50
+_MAX_WORD_CHARS = 64
+_MAX_WORD_ALTERNATIVES = 5
+_WORD = re.compile(r"\S+")
 _MAX_PIXELS = 40_000_000
 _OLLAMA_QUEUE: deque[Future] = deque()
 _OLLAMA_QUEUE_LOCK = threading.Lock()
@@ -75,6 +82,10 @@ class OCRError(RuntimeError):
 
 class _OCRBackendUnavailable(OCRError):
     """The backend failed, rather than rejecting the particular page."""
+
+
+class _OCRRepeatLimit(OCRError):
+    """Generation hit the inference engine's repeated-token guard."""
 
 
 class OCRStore:
@@ -172,10 +183,11 @@ def _store_target(path, inline, blob_id, document_id, version_id, *, page: bool)
 
 
 def _extraction_page(row: dict) -> dict:
-    # Triage, not a model probability. Preserve both the signal and the explanation.
-    confidence = 0.0 if not row["text"].strip() else 0.5 if row["needs_review"] else 0.9
-    return {**{key: row[key] for key in ("page_no", "text", "needs_review", "script_hint", "review_reason")
-               if key in row}, "confidence": confidence}
+    return {
+        key: row[key] for key in (
+            "page_no", "text", "needs_review", "script_hint", "review_reason", "confidence", "low_confidence_words",
+        ) if key in row
+    }
 
 
 def _pdf_count(source: bytes | Path) -> int:
@@ -396,20 +408,137 @@ def _tiles(data: bytes, mode: Mode) -> tuple[list[tuple[str, bool]], dict, str]:
     return tiles, size, script
 
 
-def _join_tiles(parts: list[str], text: str, overlaps: bool) -> None:
-    if not text:
-        return
-    if overlaps and parts:
-        # Only remove exact shared lines at a known crop overlap, never global
-        # repeats (a ledger can legitimately repeat the same value many times).
-        left, right = parts[-1].splitlines(), text.splitlines()
-        line_key = lambda line: " ".join(line.split())
-        for n in range(min(len(left), len(right), 15), 0, -1):
-            if [line_key(line) for line in left[-n:]] == [line_key(line) for line in right[:n]]:
-                text = "\n".join(right[n:]).strip()
+def _tile_span(previous: str, text: str) -> tuple[int, int]:
+    """Find the kept span before calculating probabilities and page offsets."""
+    start = len(text) - len(text.lstrip())
+    end = len(text.rstrip())
+    if start < end and previous:
+        # Remove exact shared lines only at a known crop overlap. Keep
+        # original line endings so the token spans still address this text.
+        left, right = previous.splitlines(), text[start:end].splitlines(keepends=True)
+        left_keys = [" ".join(line.split()) for line in left[-15:]]
+        right_keys = [" ".join(line.split()) for line in right[:15]]
+        for n in range(min(len(left_keys), len(right_keys)), 0, -1):
+            if left_keys[-n:] == right_keys[:n]:
+                start += sum(map(len, right[:n]))
+                while start < end and text[start].isspace():
+                    start += 1
                 break
-    if text:
-        parts.append(text)
+    return start, end
+
+
+@dataclass(frozen=True, slots=True)
+class _TokenScore:
+    start: int
+    end: int
+    prob: float
+    alternatives: tuple[str, ...]
+
+
+def _aligned_token_scores(text: str, logprobs: list, threshold: float) -> list[_TokenScore]:
+    """Translate Ollama token byte ranges into character offsets in the tile."""
+    data = text.encode()
+    boundaries = None
+    if not text.isascii():
+        boundaries = [0]
+        for char in text:
+            boundaries.append(boundaries[-1] + len(char.encode()))
+    offset = 0
+    scores = []
+    for entry in logprobs:
+        if offset == len(data):
+            break  # A terminal token may be scored but not present in the output.
+        if not isinstance(entry, dict) or not isinstance(entry.get("token"), str):
+            return []
+        token_bytes = entry.get("bytes")
+        try:
+            token = bytes(token_bytes) if isinstance(token_bytes, list) and token_bytes else entry["token"].encode()
+        except (ValueError, TypeError):
+            return []
+        if not token:
+            continue
+        if not data.startswith(token, offset):
+            # Unknown alignment is safer than attaching a probability to another word.
+            return []
+        end = offset + len(token)
+        logprob = entry.get("logprob")
+        if type(logprob) in (int, float) and math.isfinite(logprob):
+            prob = math.exp(min(0, logprob))
+            if boundaries is None:
+                a, b, aligned = offset, end, True
+            else:
+                a, b = bisect_right(boundaries, offset) - 1, bisect_left(boundaries, end)
+                aligned = boundaries[a] == offset and boundaries[b] == end
+            alternatives = (
+                tuple(option["token"] for option in entry["top_logprobs"][:3]
+                      if isinstance(option, dict) and isinstance(option.get("token"), str))
+                if aligned and prob < threshold and isinstance(entry.get("top_logprobs"), list) else ()
+            )
+            scores.append(_TokenScore(a, b, prob, alternatives))
+        offset = end
+    return scores if offset == len(data) else []
+
+
+def _word_alternatives(text: str, word: re.Match, scores: list[_TokenScore], threshold: float) -> list[str]:
+    start, end = word.span()
+    alternatives = {}
+    for token in scores:
+        if token.prob >= threshold:
+            continue
+        prefix = text[token.start:start] if token.start < start else ""
+        suffix = text[end:token.end] if end < token.end else ""
+        for alt in token.alternatives:
+            # If a token straddles a word boundary, only substitute it when
+            # the part outside this word can be left unchanged.
+            if prefix:
+                if prefix.isspace():
+                    alt = alt.lstrip()
+                elif alt.startswith(prefix):
+                    alt = alt[len(prefix):]
+                else:
+                    continue
+            if suffix:
+                if suffix.isspace():
+                    alt = alt.rstrip()
+                elif alt.endswith(suffix):
+                    alt = alt[:-len(suffix)]
+                else:
+                    continue
+            candidate = text[start:max(start, token.start)] + alt + text[min(end, token.end):end]
+            if candidate != word[0] and _WORD.fullmatch(candidate):
+                alternatives[candidate[:_MAX_WORD_CHARS]] = None
+                if len(alternatives) == _MAX_WORD_ALTERNATIVES:
+                    return list(alternatives)
+    return list(alternatives)
+
+
+def _score_tile(
+    text: str, start: int, end: int, logprobs: list, page_offset: int, threshold: float, words: list[dict],
+) -> tuple[float, int]:
+    scores = [score for score in _aligned_token_scores(text, logprobs, threshold)
+              if start < score.end and score.start < end
+              and not text[max(start, score.start):min(end, score.end)].isspace()]
+    if not scores:
+        return 0.0, 0
+    index = 0
+    for word in _WORD.finditer(text, start, end):
+        if len(words) == _MAX_LOW_CONFIDENCE_WORDS:
+            break
+        while index < len(scores) and scores[index].end <= word.start():
+            index += 1
+        stop = index
+        while stop < len(scores) and scores[stop].start < word.end():
+            stop += 1
+        if stop > index:
+            word_scores = scores[index:stop]
+            prob = min(score.prob for score in word_scores)
+            if prob < threshold:
+                words.append({
+                    "text": word[0][:_MAX_WORD_CHARS], "prob": prob,
+                    "start": page_offset + word.start() - start, "end": page_offset + word.end() - start,
+                    "alternatives": _word_alternatives(text, word, word_scores, threshold),
+                })
+    return sum(score.prob for score in scores), len(scores)
 
 
 def _atomic_write(path: Path, text: str) -> None:
@@ -439,10 +568,22 @@ class OCR:
         dpi: int = 150, timeout_s: float = 180, max_pages: int = 20,
         cache_dir: str | Path = "data/ocr", allowed_roots: list[str | Path] | None = None,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
+        review_threshold: float = DEFAULT_REVIEW_THRESHOLD,
+        word_confidence_threshold: float = DEFAULT_WORD_CONFIDENCE_THRESHOLD,
         staging_dir: str | Path = "/opt/khonliang/data/documents/researcher-staging",
     ):
         if min(dpi, timeout_s, max_pages, text_threshold) <= 0:
             raise ValueError("OCR dpi, timeout_s, max_pages and text_threshold must be positive")
+        for name, value in (("review_threshold", review_threshold), ("word_confidence_threshold", word_confidence_threshold)):
+            if type(value) not in (int, float) or not 0 <= value <= 1:
+                raise ValueError(f"ocr.{name} must be between 0 and 1")
+        self.review_threshold = float(review_threshold)
+        self.word_confidence_threshold = float(word_confidence_threshold)
+        self._confidence_version = (
+            "" if (self.review_threshold, self.word_confidence_threshold)
+            == (DEFAULT_REVIEW_THRESHOLD, DEFAULT_WORD_CONFIDENCE_THRESHOLD)
+            else f":review={self.review_threshold}:word={self.word_confidence_threshold}"
+        )
         self.url = url.rstrip("/") + "/api/generate"
         self.model = model
         self.dpi = dpi
@@ -487,12 +628,20 @@ class OCR:
             raise FileNotFoundError("OCR input must be an existing regular file")
         return resolved
 
-    async def _generate(self, session: aiohttp.ClientSession, image: str, mode: Mode) -> str:
-        payload = {"model": self.model, "prompt": PROMPTS[mode], "images": [image],
-                   "stream": False, "options": {"temperature": 0}}
+    async def _generate_tile(self, session: aiohttp.ClientSession, payload: dict) -> tuple[str, list | None]:
         try:
             async with session.post(self.url, json=payload, allow_redirects=False) as response:
                 if response.status != 200:
+                    try:
+                        error = await response.json()
+                    except (aiohttp.ContentTypeError, ValueError):
+                        error = await response.text()
+                    if isinstance(error, dict):
+                        if error.get("engine_status") == 500:
+                            raise _OCRRepeatLimit("OCR backend reached the token repeat limit")
+                        error = error.get("error")
+                    if isinstance(error, str) and "repeat limit" in error.lower():
+                        raise _OCRRepeatLimit("OCR backend reached the token repeat limit")
                     raise _OCRBackendUnavailable(f"OCR backend returned HTTP {response.status}")
                 result = await response.json()
         except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
@@ -501,11 +650,29 @@ class OCR:
             raise _OCRBackendUnavailable("OCR backend did not return a transcription")
         if result.get("done_reason") == "length":
             raise OCRError("OCR backend truncated its transcription")
-        return result["response"].strip()
+        tokens = result.get("logprobs")
+        return result["response"], tokens if isinstance(tokens, list) else None
+
+    async def _generate(self, session: aiohttp.ClientSession, image: str, mode: Mode) -> tuple[str, list | None]:
+        payload = {
+            "model": self.model, "prompt": PROMPTS[mode], "images": [image], "stream": False,
+            "logprobs": True, "top_logprobs": 3, "options": {"temperature": 0},
+        }
+        try:
+            return await self._generate_tile(session, payload)
+        except _OCRRepeatLimit:
+            try:
+                return await self._generate_tile(session, {
+                    **payload, "options": {"temperature": 0, "repeat_penalty": 1.1},
+                })
+            except OCRError as exc:
+                raise OCRError(f"OCR retry after token repeat limit failed: {exc}") from None
 
     def _cache_key(self, data: bytes, mode: Mode) -> str:
         image_hash = hashlib.sha256(data).hexdigest()
-        return hashlib.sha256(f"{image_hash}\0{self.model}\0{PROMPT_VERSION}\0{mode}".encode()).hexdigest()
+        return hashlib.sha256(
+            f"{image_hash}\0{self.model}\0{PROMPT_VERSION}\0{mode}{self._confidence_version}".encode(),
+        ).hexdigest()
 
     def _save_page(self, entry: Path, record: dict) -> None:
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -528,27 +695,41 @@ class OCR:
             except (OSError, Image.DecompressionBombError) as exc:
                 raise OCRError("OCR input is not a readable image") from exc
             parts: list[str] = []
+            words: list[dict] = []
+            prob_sum, token_count, page_offset = 0.0, 0, 0
             if tiles:
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s)
                 previous_tile_has_text = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     for encoded, overlaps in tiles:
-                        text = await self._generate(session, encoded, mode)
-                        _join_tiles(parts, text, overlaps and previous_tile_has_text)
-                        previous_tile_has_text = bool(text)
+                        text, logprobs = await self._generate(session, encoded, mode)
+                        previous = parts[-1] if overlaps and previous_tile_has_text else ""
+                        start, end = _tile_span(previous, text)
+                        previous_tile_has_text = bool(text) and not text.isspace()
+                        if start >= end:
+                            continue
+                        if logprobs:
+                            total, count = _score_tile(
+                                text, start, end, logprobs, page_offset, self.word_confidence_threshold, words,
+                            )
+                            prob_sum += total
+                            token_count += count
+                        parts.append(text[start:end])
+                        page_offset += end - start + 2  # Blank line between kept tiles.
+            confidence = prob_sum / token_count if token_count else None
             review_reason = None
             if not parts:
                 review_reason = "No text recognized; verify against the source image."
-            elif script == "handwritten":
-                review_reason = "Irregular line geometry; verify against the source image."
-            elif script == "indeterminate":
-                review_reason = "Too little text to judge the script; verify against the source image."
+            elif confidence is not None and confidence < self.review_threshold:
+                review_reason = "Low mean token confidence; verify against the source image."
+            elif confidence is None and script == "handwritten":
+                review_reason = "Irregular line geometry and no token confidence; verify against the source image."
             record = {
                 "text": "\n\n".join(parts), "model": self.model,
                 "tag": self._model_parts()[1],
                 "page_size": size, "seconds": round(time.monotonic() - started, 3),
                 "created_at": datetime.now(timezone.utc).isoformat(), "script_hint": script,
-                "needs_review": review_reason is not None,
+                "confidence": confidence, "low_confidence_words": words, "needs_review": review_reason is not None,
             }
             if review_reason is not None:
                 record["review_reason"] = review_reason
@@ -574,6 +755,7 @@ class OCR:
         extractor_version = f"{tag}:{PROMPT_VERSION}"
         if mode != "text":
             extractor_version += f":{mode}"
+        extractor_version += self._confidence_version
         args = {**source.target, "extractor": extractor, "extractor_version": extractor_version}
         existing = await self.store.call("doc_extraction_get", {**args, "pages": pages}, missing_ok=True)
         cached = {
@@ -585,7 +767,8 @@ class OCR:
         for page in pages:
             if page in cached:
                 record = {
-                    "script_hint": "indeterminate", **cached[page], "page_size": sizes[page], "seconds": 0,
+                    "script_hint": "indeterminate", "confidence": None, "low_confidence_words": [],
+                    **cached[page], "page_size": sizes[page], "seconds": 0,
                     "model": existing.get("model") or self.model, "tag": tag,
                     "created_at": existing["created_at"], "cached": True,
                 }
@@ -604,11 +787,10 @@ class OCR:
                         "page_no": page, "text": "", "model": self.model, "tag": tag,
                         "page_size": None, "seconds": 0, "created_at": datetime.now(timezone.utc).isoformat(),
                         "script_hint": "indeterminate", "cached": False, "needs_review": True,
+                        "confidence": None, "low_confidence_words": [],
                         "review_reason": f"{_STORED_PAGE_ERROR}{type(exc).__name__}): {exc}",
                     }
-                extraction_page = _extraction_page(record)
-                record["confidence"] = extraction_page["confidence"]
-                fresh.append(extraction_page)
+                fresh.append(_extraction_page(record))
             rows.append(record)
         published = await self.store.call(
             "doc_publish_extraction", {**args, "model": self.model, "pages": fresh},

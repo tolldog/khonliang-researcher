@@ -2,6 +2,8 @@ import asyncio
 import base64
 import io
 import json
+import math
+from collections import deque
 from pathlib import Path
 from types import MethodType, SimpleNamespace
 
@@ -43,6 +45,8 @@ class FakeOllama:
         self.answer = lambda _: "Recognized original text"
         self.pdf = None
         self.status = 200
+        self.replies = deque()
+        self.options = []
         monkeypatch.setattr("researcher.ocr.aiohttp.ClientSession", self.session)
 
     def session(self, **_):
@@ -58,11 +62,13 @@ class FakeOllama:
         assert url == "http://127.0.0.1:11435/api/generate"
         assert not allow_redirects
         assert json["stream"] is False and json["options"]["temperature"] == 0
+        assert json["logprobs"] is True and json["top_logprobs"] == 3
         assert len(json["images"]) == 1
+        self.options.append(json["options"])
         data = base64.b64decode(json["images"][0], validate=True)
         with Image.open(io.BytesIO(data)) as image:
             self.calls.append((json["model"], json["prompt"], image.size))
-            return Reply({"response": self.answer(image)}, status=self.status)
+            return self.replies.popleft() if self.replies else Reply({"response": self.answer(image)}, status=self.status)
 
     def get(self, url, **_):
         assert url == "https://example.test/scan.pdf"
@@ -192,10 +198,97 @@ async def test_short_printed_page_is_indeterminate_not_handwritten(tmp_path, bac
         draw.line([(40, 108), (80, 100), (120, 112), (160, 101), (200, 110)], fill=0, width=3)
 
     short = await service.ocr_page(image_base64=_encoded(one_proportional_line))
-    assert short["script_hint"] == "indeterminate" and short["needs_review"]
-    assert "Too little text" in short["review_reason"]
+    assert short["script_hint"] == "indeterminate" and not short["needs_review"]
+    assert short["confidence"] is None and short["low_confidence_words"] == []
     cursive = await service.ocr_page(image_base64=_encoded(one_cursive_word))
     assert cursive["script_hint"] == "handwritten" and cursive["needs_review"]
+    assert cursive["confidence"] is None and "no token confidence" in cursive["review_reason"]
+
+
+def _token(text, prob, *alternatives, **kwargs):
+    return {
+        "token": text, "logprob": math.log(prob), "top_logprobs": [{"token": alt} for alt in alternatives],
+        **kwargs,
+    }
+
+
+@pytest.mark.asyncio
+async def test_token_confidence_overrides_geometry_and_uses_configured_review_threshold(tmp_path, backend):
+    text = "  Aster Jon\n"
+    scores = [_token("  Aster", 0.95), _token(" ", 0.001), _token("J", 0.52, "J", "R"),
+              _token("on", 0.75), _token("\n", 0.01)]
+    backend.replies.extend([Reply({"response": text, "logprobs": scores}) for _ in range(2)])
+    encoded = base64.b64encode(page_image(irregular=True)).decode()
+    service = OCR(cache_dir=tmp_path / "cache")
+    report = await service.ocr_page(image_base64=encoded)
+    assert report["text"] == "Aster Jon"
+    assert report["confidence"] == pytest.approx((0.95 + 0.52 + 0.75) / 3)
+    assert report["script_hint"] == "handwritten" and report["needs_review"]
+    assert "Low mean token confidence" in report["review_reason"]
+    assert report["low_confidence_words"] == [
+        {"text": "Jon", "prob": pytest.approx(0.52), "start": 6, "end": 9, "alternatives": ["Ron"]},
+    ]
+
+    service = OCR(cache_dir=tmp_path / "cache", review_threshold=0.70, word_confidence_threshold=0.50)
+    report = await service.ocr_page(image_base64=encoded)
+    assert report["script_hint"] == "handwritten" and not report["needs_review"]
+    assert "review_reason" not in report and report["low_confidence_words"] == []
+
+
+@pytest.mark.asyncio
+async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path, backend, monkeypatch):
+    encoded = base64.b64encode(page_image()).decode()
+    monkeypatch.setattr("researcher.ocr._tiles", lambda *_: (
+        [(encoded, False), (encoded, True), (encoded, False)], {"unit": "px"}, "printed",
+    ))
+    backend.replies.extend([
+        Reply({
+            "response": "  Édition\nshared\n",
+            "logprobs": [_token("  ", 0.01), _token("�", 0.9, bytes=[195]), _token("�", 0.8, bytes=[137]),
+                         _token("dition", 0.95), _token("\nshared\n", 0.9)],
+        }),
+        Reply({
+            "response": " shared\n  Aster Jon\n",
+            "logprobs": [_token(" shared\n", 0.01), _token("  Aster", 0.95),
+                         _token(" Jon", 0.5, " Ron"), _token("\n", 0.01)],
+        }),
+        Reply({"response": " unscored "}),
+    ])
+    result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    expected = "Édition\nshared\n\nAster Jon\n\nunscored"
+    assert result["text"] == expected
+    assert result["confidence"] == pytest.approx((0.9 + 0.8 + 0.95 + 0.9 + 0.95 + 0.5) / 6)
+    assert result["low_confidence_words"] == [
+        {"text": "Jon", "prob": 0.5, "start": expected.index("Jon"), "end": expected.index("Jon") + 3,
+         "alternatives": ["Ron"]},
+    ]
+
+
+@pytest.mark.asyncio
+async def test_word_report_bounds_preserve_full_offsets(tmp_path, backend):
+    long_word = "x" * 70
+    scores = [_token(long_word, 0.4, "y" * 80)] + [_token(" short", 0.4)] * 55
+    backend.replies.append(Reply({"response": long_word + " short" * 55, "logprobs": scores}))
+    encoded = base64.b64encode(page_image()).decode()
+    result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    words = result["low_confidence_words"]
+    assert len(words) == 50
+    assert words[0] == {
+        "text": long_word[:64], "prob": pytest.approx(0.4), "start": 0, "end": len(long_word),
+        "alternatives": ["y" * 64],
+    }
+
+
+@pytest.mark.asyncio
+async def test_repeat_limit_retries_tile_with_penalty(tmp_path, backend):
+    backend.replies.extend([
+        Reply({"error": "prediction aborted, token repeat limit reached"}, 500),
+        Reply({"response": "Recovered", "logprobs": [_token("Recovered", 0.99)]}),
+    ])
+    encoded = base64.b64encode(page_image()).decode()
+    result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    assert result["text"] == "Recovered" and result["confidence"] == pytest.approx(0.99)
+    assert backend.options == [{"temperature": 0}, {"temperature": 0, "repeat_penalty": 1.1}]
 
 
 @pytest.mark.asyncio

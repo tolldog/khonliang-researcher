@@ -73,6 +73,8 @@ ocr:
   max_pages: 20  # per document chunk; max sparse pages attempted per ingest
   cache_dir: data/ocr
   text_threshold: 32  # native alphanumeric characters needed to skip OCR
+  review_threshold: 0.85  # flag pages below this mean token probability
+  word_confidence_threshold: 0.60  # report words below this minimum token probability
   allowed_roots: []  # absolute directories to allow for local OCR (deny by default)
   staging_dir: /opt/khonliang/data/documents/researcher-staging  # authenticated PDF downloads; allow in Store
 
