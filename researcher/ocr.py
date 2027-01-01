@@ -15,7 +15,7 @@ import tempfile
 import threading
 import time
 from bisect import bisect_left, bisect_right
-from collections import deque
+from collections import Counter, deque
 from concurrent.futures import Future
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -38,7 +38,7 @@ PROMPTS = {
     "formula": "Formula Recognition:",
 }
 # Bump when prompt, layout, output assembly, or script classification changes.
-PROMPT_VERSION = "7"
+PROMPT_VERSION = "8"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
 DEFAULT_TEXT_THRESHOLD = 32
@@ -414,6 +414,44 @@ def _join_notes(mask: Image.Image, boxes: list[_Box], max_gap: float) -> list[_B
     return merged
 
 
+def _vertical_separators(mask: Image.Image) -> list[_Box]:
+    """Detect thin, persistent scan edges and ruling, including broken lines."""
+    width, height = mask.size
+    if height < 80:
+        return []
+    # Average vertically first. Only examine the few narrow, dense x bands,
+    # rather than running a second full-page rule scan.
+    density = mask.resize((width, 1), Image.Resampling.BOX).tobytes()
+    max_width = max(3, math.ceil(0.01 * width))
+    strips: list[tuple[int, int]] = []
+    for a, b in _runs([value >= 24 for value in density]):
+        if strips and a - strips[-1][1] <= 1:
+            strips[-1] = (strips[-1][0], b)
+        else:
+            strips.append((a, b))
+
+    boxes = []
+    for a, b in strips:
+        if b - a > max_width:
+            continue
+        _, rows = mask.crop((a, 0, b, height)).getprojection()
+        outer = min(a, width - b) <= 0.08 * width
+        quarter_min = (0.035 if outer else 0.0625) * height
+        if any(sum(rows[i * height // 4:(i + 1) * height // 4]) < quarter_min for i in range(4)):
+            continue
+        coverage = sum(rows)
+        if coverage < (0.25 if outer else 0.42) * height:
+            continue
+        # Close to the scan edge a sparse but persistent narrow band is
+        # enough; farther in, require longer strokes to protect typed text.
+        if not outer and coverage < 0.62 * height:
+            long_strokes = sum(y1 - y0 for y0, y1 in _runs(rows) if y1 - y0 >= max(12, height / 80))
+            if long_strokes < 0.25 * height:
+                continue
+        boxes.append((max(0, a - 1), 0, min(width, b + 1), height))
+    return boxes
+
+
 def _line_margins(
     mask: Image.Image, body_mask: Image.Image, preview: Image.Image, bounds: _Box, cutoff: int, sides: set[bool],
 ) -> list[_Box]:
@@ -435,7 +473,7 @@ def _line_margins(
         return []
 
     jitter = max(1, round(0.004 * mask.width))
-    separation = max(4, math.ceil(0.008 * mask.width))
+    separation = max(3, round(0.004 * mask.width))
     line_height = median(y1 - y0 for _, y0, _, y1 in lines)
     margins = []
     for on_left in sides:
@@ -446,14 +484,20 @@ def _line_margins(
         start, end = max(windows, key=lambda window: window[1] - window[0])
         if end - start < max(4, math.ceil(0.55 * len(lines))):
             continue
-        edge = round(median(edges[start:end]))
-        near_edge = edge - jitter if on_left else edge + jitter
-        split = near_edge - separation if on_left else near_edge + separation
+        counts = Counter(edges[start:end])
+        edge = min(counts, key=lambda x: (-counts[x], x if on_left else -x))
+        # The cluster tolerates a few pixels of type alignment jitter, but
+        # the local gap itself is measured from the most common body edge.
+        near_edge = edge - 1 if on_left else edge + 1
+        split = edge - separation if on_left else edge + separation
         x0, x1 = (left, split) if on_left else (split, right)
         if x1 - x0 < 8:
             continue
         separator = (split, near_edge) if on_left else (near_edge, split)
-        boxes = _note_lines(mask, preview, (x0, top, x1, bottom), cutoff, width * 0.25, separator)
+        boxes = [
+            box for box in _note_lines(mask, preview, (x0, top, x1, bottom), cutoff, width * 0.25, separator)
+            if any(rows[box[1] - top:box[3] - top])
+        ]
         if sum(box[3] - box[1] for box in boxes) > 0.45 * sum(rows):
             continue
         if not _regular_labels(boxes, rows, top, jitter):
@@ -461,7 +505,9 @@ def _line_margins(
     return margins
 
 
-def _margin_layout(preview: Image.Image, body_mask: Image.Image) -> tuple[Image.Image, list[_Box]] | None:
+def _margin_layout(
+    preview: Image.Image, body_mask: Image.Image,
+) -> tuple[Image.Image, Image.Image, list[_Box]] | None:
     """Find narrow, sparse side regions with a clear gap from body text."""
     # Estimate paper from the brighter bulk, not from a global foreground/
     # background split dominated by dark type. Require more contrast when
@@ -471,6 +517,13 @@ def _margin_layout(preview: Image.Image, body_mask: Image.Image) -> tuple[Image.
     shade = bisect_right(tones, tones[-1] // 5)
     cutoff = min(225, shade - max(18, 2 * (paper - shade)))
     ink = mask = preview.point(lambda value: 255 if value < cutoff else 0)
+    separators = _vertical_separators(mask)
+    if separators:
+        mask = mask.copy()
+        body_mask = body_mask.copy()
+        for box in separators:
+            mask.paste(0, box)
+            body_mask.paste(0, box)
     bounds = mask.getbbox()
     if bounds is None:
         return None
@@ -529,7 +582,7 @@ def _margin_layout(preview: Image.Image, body_mask: Image.Image) -> tuple[Image.
                 continue
             if sum(box[3] - box[1] for box in note_boxes) > 0.6 * sum(body_rows):
                 continue
-            if vertical is not None:
+            if vertical is not None or separators:
                 # A thick erased vertical rule can also punch through a
                 # horizontal table rule. Reject a gap spanned by original ink.
                 crossing = ImageOps.invert(ink.crop((left + a - 1, top, left + b + 1, bottom)))
@@ -545,7 +598,7 @@ def _margin_layout(preview: Image.Image, body_mask: Image.Image) -> tuple[Image.
         # The main text keeps its normal reading order. Read both margins
         # after it, starting with whichever begins higher on the page.
         margins.sort(key=lambda box: (box[1], box[0]))
-        return mask, margins
+        return mask, body_mask, margins
     return None
 
 
@@ -570,7 +623,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False) -> tuple[list[
     if margin_layout is None:
         mask, margins = body_mask, []
     else:
-        mask, margins = margin_layout
+        mask, body_mask, margins = margin_layout
         for box in margins:
             body_mask.paste(0, box)
     bounds = body_mask.getbbox()

@@ -257,6 +257,50 @@ async def test_ocr_finds_close_margin_notes_without_a_page_height_gap(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_ocr_finds_notes_four_pixels_from_body_on_edged_scan(tmp_path, backend):
+    canvas = Image.new("L", (760, 1200), color=226)
+    draw = ImageDraw.Draw(canvas)
+    draw.rectangle((0, 0, 2, 1199), fill=60)
+    for y in range(0, 1200, 32):
+        draw.rectangle((20, y, 23, min(y + 8, 1199)), fill=172 if y % 96 == 0 else 195)
+    for y in range(132, 1060, 34):
+        for x in range(118, 697, 13):
+            draw.rectangle((x, y, x + 7, y + 12), fill=20)
+    # The longest pen line reaches x=113, only a few pixels before the
+    # aligned body at x=118. Both notes sit next to the first two body lines.
+    for points in (
+        [(44, 145), (47, 131), (54, 144), (58, 131)],
+        [(66, 142), (75, 131), (80, 145), (84, 135)],
+        [(93, 142), (103, 131), (112, 143)],
+        [(44, 179), (47, 165), (54, 179), (58, 165)],
+        [(63, 176), (71, 167), (74, 180), (78, 171)],
+        [(84, 180), (91, 165), (97, 178)],
+    ):
+        draw.line(points, fill=73, width=3)
+    buf = io.BytesIO()
+    canvas.save(buf, "JPEG", quality=96)
+
+    def transcribe(tile):
+        darkest, _ = tile.getextrema()
+        if tile.width > 300:
+            assert tile.width < 625  # The left border and rule didn't widen the body crop.
+            assert darkest < 40
+            return "This deed conveys the property."
+        assert 78 <= tile.width <= 96
+        assert 63 <= darkest <= 83
+        _, rows = tile.point(lambda px: 255 if px < 100 else 0).getprojection()
+        assert any(rows[:27]) and any(rows[-27:])
+        middle = len(rows) // 2
+        assert not any(rows[middle - 3:middle + 3])
+        return "No. 496\n$35"
+
+    backend.answer = transcribe
+    service = OCR(cache_dir=tmp_path / "cache")
+    result = await service.ocr_page(image_base64=base64.b64encode(buf.getvalue()).decode())
+    assert result["text"] == "This deed conveys the property.\n\n### Margin notes\n\nNo. 496\n$35"
+
+
+@pytest.mark.asyncio
 async def test_margin_rule_and_paper_texture_do_not_make_a_note_tile(tmp_path, backend):
     service = OCR(cache_dir=tmp_path / "cache")
     result = await service.ocr_page(image_base64=margin_page(side="left", ruled=True, pencil=None))
