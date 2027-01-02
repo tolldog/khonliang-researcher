@@ -278,7 +278,8 @@ def _imprint_snippets(inscriptions: list[dict]) -> list[dict]:
     imprints = [item for item in inscriptions if item["kind"] == "studio_imprint" and item["text"]]
     if not imprints:
         return []
-    snippets = [{"kind": "studio_imprint", "text": item["text"]} for item in imprints]
+    snippets = [{"kind": "studio_imprint", "text": item["text"], "needs_review": item["needs_review"]}
+                for item in imprints]
     for item in inscriptions:
         if not item["text"]:
             continue
@@ -287,39 +288,74 @@ def _imprint_snippets(inscriptions: list[dict]) -> list[dict]:
         if item["kind"] == "city" or (item["kind"] == "other" and item["script_hint"] == "printed" and any(
             min(box[3], source["box"][3]) > max(box[1], source["box"][1]) for source in imprints
         )):
-            snippets.append({"kind": "city_or_address", "text": item["text"]})
+            snippets.append({"kind": "city_or_address", "text": item["text"], "needs_review": item["needs_review"]})
     return snippets
 
 
-def _normalized(text: str) -> str:
+def _fold(text: str) -> str:
     decomposed = unicodedata.normalize("NFKD", text.casefold())
-    return " ".join("".join(char for char in decomposed if not unicodedata.combining(char)).split())
+    return "".join(char for char in decomposed if not unicodedata.combining(char))
 
 
-def _studio_supported(candidate: str | None, snippets: list[dict], *, name: bool = False) -> str | None:
-    if candidate is None or not (term := _normalized(candidate)):
-        return None
+def _folded_spans(text: str) -> tuple[str, list[tuple[int, int]]]:
+    chars: list[str] = []
+    spans: list[tuple[int, int]] = []
+    start = 0
+    while start < len(text):
+        end = start + 1
+        # Include combining accents in the source span even though folding removes them.
+        while end < len(text) and unicodedata.combining(text[end]):
+            end += 1
+        for char in _fold(text[start:end]):
+            if char.isspace():
+                if not chars or chars[-1] == " ":
+                    continue
+                char = " "
+            chars.append(char)
+            spans.append((start, end))
+        start = end
+    return "".join(chars), spans
+
+
+def _studio_match(candidate: str | None, snippets: list[dict], *, name: bool = False) -> tuple[str | None, bool]:
+    if candidate is None or not (term := " ".join(_fold(candidate).split())):
+        return None, False
     # Accept complete words; e.g. York in New York is a lead, York in Yorkville isn't.
     pattern = re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)")
-    if any((not name or item["kind"] == "studio_imprint") and pattern.search(item["text"]) for item in snippets):
-        return candidate
-    return None
+    value, needs_review = None, False
+    for item in snippets:
+        if name and item["kind"] != "studio_imprint":
+            continue
+        spans = item["spans"]
+        for match in pattern.finditer(item["folded"]):
+            start, end = match.span()
+            # Do not match part of a character that expanded during folding (e.g. ½).
+            if (start > 0 and spans[start - 1] == spans[start]) or (end < len(spans) and spans[end - 1] == spans[end]):
+                continue
+            if value is None:
+                value = item["text"][spans[start][0]:spans[end - 1][1]]
+            needs_review |= item["needs_review"]
+            break
+    return value, needs_review
 
 
-def _leads(vision: _Vision, inscriptions: list[dict], studio: _Studio) -> dict:
+def _leads(
+    vision: _Vision, inscriptions: list[dict], *, studio: dict[str, str | None] | None = None,
+    studio_needs_review: bool = False,
+) -> dict:
     fmt, era = vision.photo_format, vision.era_estimate
     photo_format = {**fmt.model_dump(), "inferred": True,
                     "needs_review": fmt.format == "unknown" or fmt.confidence < REVIEW_THRESHOLD}
     era_estimate = {**era.model_dump(), "inferred": True,
                     "needs_review": era.from_year is None or not era.cues or era.confidence < REVIEW_THRESHOLD}
-    attribution = studio.model_dump()
+    attribution = studio if studio is not None else dict.fromkeys(_Studio.model_fields)
     return {
         "inferred": True, "description": {**vision.description.model_dump(), "inferred": True},
         "photo_format": photo_format, "era_estimate": era_estimate,
-        "studio": {**attribution, "inferred": True,
+        "studio": {**attribution, "inferred": True, "needs_review": studio_needs_review,
                    "provenance": "imprint_ocr" if any(attribution.values()) else None},
         "inscriptions": inscriptions,
-        "needs_review": photo_format["needs_review"] or era_estimate["needs_review"]
+        "needs_review": studio_needs_review or photo_format["needs_review"] or era_estimate["needs_review"]
         or any(item["needs_review"] for item in inscriptions),
     }
 
@@ -422,10 +458,10 @@ class PhotoDescriber:
     def _context_size(self, model: str) -> int:
         return self.model_num_ctx.get(model, _DEFAULT_PHOTO_NUM_CTX)
 
-    async def _attribute_studio(self, model: str, inscriptions: list[dict]) -> _Studio:
+    async def _attribute_studio(self, model: str, inscriptions: list[dict]) -> tuple[dict[str, str | None] | None, bool]:
         snippets = _imprint_snippets(inscriptions)
         if not snippets:
-            return _Studio(name=None, city=None, address=None)
+            return None, False
         evidence = "\n\n".join(f"{item['kind']}:\n{item['text']}" for item in snippets)
         content = f"{_STUDIO_PROMPT}\n\n{evidence}"
         async with _ollama_slot():
@@ -441,12 +477,11 @@ class PhotoDescriber:
         except ValidationError:
             raise OCRError("Vision model output did not satisfy the studio imprint schema") from None
         for item in snippets:
-            item["text"] = _normalized(item["text"])
-        return _Studio(
-            name=_studio_supported(candidate.name, snippets, name=True),
-            city=_studio_supported(candidate.city, snippets),
-            address=_studio_supported(candidate.address, snippets),
-        )
+            item["folded"], item["spans"] = _folded_spans(item["text"])
+        name, name_review = _studio_match(candidate.name, snippets, name=True)
+        city, city_review = _studio_match(candidate.city, snippets)
+        address, address_review = _studio_match(candidate.address, snippets)
+        return {"name": name, "city": city, "address": address}, name_review or city_review or address_review
 
     async def _infer(self, blob_id: str, model: str, prompt: str, box_order: str) -> dict:
         location = await self.store.call("blob_locate", {"blob_id": blob_id})
@@ -474,7 +509,7 @@ class PhotoDescriber:
         inscriptions = []
         ocr, review_reason = self._inscription_ocr
         if ocr is None:
-            return {**_leads(vision, inscriptions, _Studio(name=None, city=None, address=None)), "needs_review": True,
+            return {**_leads(vision, inscriptions), "needs_review": True,
                     "inscription_review_reason": review_reason}
         boxes = []
         # Normalize the configured model convention to the public X-Y box shape.
@@ -509,14 +544,14 @@ class PhotoDescriber:
                 or confidence < ocr.review_threshold or record.get("needs_review", False),
             })
         try:
-            studio = await self._attribute_studio(model, inscriptions)
+            studio, studio_review = await self._attribute_studio(model, inscriptions)
         except DispatchError as exc:
             if exc.stop_reason != "length":
                 raise
-            leads = _leads(vision, inscriptions, _Studio(name=None, city=None, address=None))
+            leads = _leads(vision, inscriptions, studio_needs_review=True)
             leads["studio"]["review_reason"] = "Studio attribution did not finish."
-            return {**leads, "needs_review": True}
-        return _leads(vision, inscriptions, studio)
+            return leads
+        return _leads(vision, inscriptions, studio=studio, studio_needs_review=studio_review)
 
     async def describe_photo(self, blob_id: str, prompt_profile: str | None = None, model: str | None = None) -> dict:
         started = time.monotonic()

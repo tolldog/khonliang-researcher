@@ -189,32 +189,32 @@ async def test_rejects_invalid_structured_output_without_publishing(backend, fau
 async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
     _, calls, output, tokens, service = backend
     output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
-    tokens["answer"] = "Éxample Studio, 14 King St.\nTestville"
-    tokens["studio"] = {"name": "Example Studio", "city": "testville", "address": "14 King St."}
+    tokens["answer"] = "Éxample Studio, ½ King\nSt.\nTESTVILLE\u0301"
+    tokens["studio"] = {"name": "Example Studio", "city": "testville", "address": "½ king st."}
     result = await service.describe_photo("blob_a")
     inscription, = result["inscriptions"]
-    assert inscription["text"] == "Éxample Studio, 14 King St.\nTestville"
+    assert inscription["text"] == "Éxample Studio, ½ King\nSt.\nTESTVILLE\u0301"
     assert inscription["box"] == [90, 320, 350, 455]
     assert inscription["confidence"] > 0.99 and inscription["inferred"]
     assert not result["needs_review"] and not inscription["needs_review"]
     assert result["studio"] == {
-        "name": "Example Studio", "city": "testville", "address": "14 King St.",
-        "inferred": True, "provenance": "imprint_ocr",
+        "name": "Éxample Studio", "city": "TESTVILLE\u0301", "address": "½ King\nSt.",
+        "inferred": True, "needs_review": False, "provenance": "imprint_ocr",
     }
-    assert "Studio imprint: Example Studio, testville, 14 King St." in result["prose"]
+    assert "Studio imprint: Éxample Studio, TESTVILLE\u0301, ½ King\nSt." in result["prose"]
     assert "[top, left, bottom, right]" in calls[0]["messages"][0]["content"]
 
     output["text_regions"][0]["kind"] = "handwriting"
     result = await service.describe_photo("blob_b")
     assert result["needs_review"] and result["inscriptions"][0]["needs_review"]
     assert result["studio"]["name"] is None and result["studio"]["provenance"] is None
-    tokens["studio"] = {"name": "Example Studio", "city": "Test", "address": "17 King St."}
+    tokens["studio"] = {"name": "Example Studio", "city": "Test", "address": "2 King St."}
     tokens["logprob"] = -0.5
     # A changed crop avoids the existing cached OCR record.
     output["text_regions"] = [{"box": [310, 70, 450, 360], "kind": "studio_imprint"}]
     result = await service.describe_photo("blob_c")
     assert result["inscriptions"][0]["confidence"] < 0.7 and result["needs_review"]
-    assert result["studio"]["name"] == "Example Studio"
+    assert result["studio"]["name"] == "Éxample Studio" and result["studio"]["needs_review"]
     assert result["studio"]["city"] is None and result["studio"]["address"] is None
 
 
@@ -228,6 +228,7 @@ async def test_truncated_studio_attribution_keeps_imprint_text(backend):
 
     assert result["inscriptions"][0]["text"] == "Example Studio, Testville"
     assert result["studio"]["name"] is None and result["studio"]["provenance"] is None
+    assert result["studio"]["needs_review"]
     assert result["studio"]["review_reason"] == "Studio attribution did not finish."
     assert result["needs_review"] and result["status"] == "created"
 
