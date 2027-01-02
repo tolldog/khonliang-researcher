@@ -533,8 +533,7 @@ class PhotoDescriber:
         address, address_review = _studio_match(candidate.address, snippets)
         return {"name": name, "city": city, "address": address}, name_review or city_review or address_review
 
-    async def _infer(self, blob_id: str, model: str, prompt: str, box_order: str, rotation: int) -> dict:
-        location = await self.store.call("blob_locate", {"blob_id": blob_id})
+    async def _infer(self, location: dict, model: str, prompt: str, box_order: str, rotation: int) -> dict:
         try:
             data = await asyncio.to_thread(_verified_bytes, location["path"], location["sha256"])
             photo = await asyncio.to_thread(_oriented_photo, data, rotation)
@@ -612,11 +611,15 @@ class PhotoDescriber:
         model, version, prompt = self._recipe(prompt_profile, model)
         if not isinstance(blob_id, str) or not blob_id.strip():
             raise ValueError("blob_id must be a nonempty Store blob ID")
-        metadata = await self.store.call("blob_metadata", {"blob_id": blob_id})
+        selector = {"blob_id": blob_id}
+        metadata = await self.store.blob_metadata(selector)
+        if "error" in metadata:
+            return {**selector, "error": metadata["error"]}
         if not metadata["mime"].startswith("image/"):
             raise ValueError("describe_photo requires an image blob")
         sensitivity = metadata["sensitivity"]
-        if not origin_is_trusted() and sensitivity != "public":
+        untrusted = not origin_is_trusted()
+        if untrusted and sensitivity != "public":
             return {"blob_id": blob_id, "sensitivity": "private", "redacted": "private",
                     "prose": None, "description": None, "photo_format": None,
                     "era_estimate": None, "studio": None, "inscriptions": None}
@@ -640,11 +643,15 @@ class PhotoDescriber:
                 artifacts.append({"artifact_id": artifact_id, "project": project, "status": "skipped"})
         fresh = loaded is None
         if fresh:
-            leads = await self._infer(blob_id, model, prompt, box_order, rotation)
+            location = await self.store.locate(selector, field="path")
+            if "error" in location:
+                return {**selector, "error": location["error"]}
+            leads = await self._infer(location, model, prompt, box_order, rotation)
             prose = _prose(leads)
         else:
             leads, prose = loaded
         title = f"Photo description ({model}, {version})"
+        persistence = {}
         for project in missing:
             content = prose + _STRUCTURED_MARKER + json.dumps(leads, ensure_ascii=False) + "\n```\n"
             artifact_id = ids[project]
@@ -656,7 +663,7 @@ class PhotoDescriber:
                                  "model": model, "prompt_version": version, "project": project},
                     "document": {"project": project, "owner": self.caller, "title": title,
                                  "media_type": "text/markdown", "source_locator": f"{blob_id}#photo-description-{recipe}"},
-                })
+                }, accept_errors=("forbidden",) if untrusted else ())
             except OCRError:
                 # Another caller may have won the same durable publication.
                 existing = await self._load(artifact_id)
@@ -665,9 +672,12 @@ class PhotoDescriber:
                 leads, prose = existing
                 artifacts.append({"artifact_id": artifact_id, "project": project, "status": "skipped"})
             else:
-                artifacts.append({"artifact_id": artifact_id, "project": project, "status": "created",
-                                  "document_id": written["document_id"], "version_id": written["version_id"]})
-        return {"blob_id": blob_id, "model": model, "prompt_version": version,
+                if "error" in written:
+                    persistence["persisted"] = False
+                else:
+                    artifacts.append({"artifact_id": artifact_id, "project": project, "status": "created",
+                                      "document_id": written["document_id"], "version_id": written["version_id"]})
+        return {"blob_id": blob_id, "model": model, "prompt_version": version, **persistence,
                 "status": "created" if any(row["status"] == "created" for row in artifacts) else "skipped",
                 "artifacts": artifacts,
                 "seconds": round(time.monotonic() - started, 3), "measured_inference": fresh,
@@ -698,7 +708,12 @@ class PhotoDescriber:
             except (OCRError, DispatchError, ValueError) as exc:
                 results.append({"blob_id": blob_id, "status": "error", "error": str(exc)})
             else:
-                results.append(result if result.get("redacted") == "private" else {
-                    key: result[key] for key in ("blob_id", "status", "artifacts", "needs_review", "seconds")
-                })
+                if "error" in result:
+                    results.append({**result, "status": "error"})
+                elif result.get("redacted") == "private":
+                    results.append(result)
+                else:
+                    results.append({key: result[key] for key in (
+                        "blob_id", "status", "artifacts", "needs_review", "seconds", "persisted",
+                    ) if key in result})
         return {"results": results}

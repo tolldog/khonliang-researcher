@@ -37,6 +37,8 @@ class FakeStore:
         self.artifacts = {}
         self.projects = ["synthetic"]
         self.sensitivity = "private"
+        self.location_result = None
+        self.publish_error = None
 
     async def request(self, *, agent_id, operation, args, timeout):
         assert agent_id == "store-primary"
@@ -47,11 +49,15 @@ class FakeStore:
             return {"result": {"mime": "image/png", "sensitivity": self.sensitivity,
                                "registrations": [{"project": project} for project in self.projects]}}
         if operation == "blob_locate":
+            if self.location_result is not None:
+                return {"result": self.location_result}
             return {"result": {"path": str(self.path), "sha256": hashlib.sha256(self.path.read_bytes()).hexdigest()}}
         if operation == "artifact_get":
             found = self.artifacts.get(args["id"])
             return {"result": {"text": found["content"][:args["max_chars"]]} if found else not_found}
         if operation == "artifact_create":
+            if self.publish_error is not None:
+                return {"result": {"error": {"code": self.publish_error, "message": "Store refused photo publication"}}}
             assert args["id"] not in self.artifacts
             self.artifacts[args["id"]] = args
             return {"result": {"id": args["id"], "document_id": "doc_leads", "version_id": "v_leads"}}
@@ -143,6 +149,43 @@ async def test_photo_origin_gates_cached_private_description(backend, origin):
         assert all(private[key] is None for key in ("prose", "description", "inscriptions", "studio"))
     assert public["description"]["setting"] == "painted backdrop"
     assert len(calls) == 2
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("location", "code"), [
+    ({"path": None}, "forbidden"),
+    ({}, "forbidden"),
+    ({"error": {"code": "not_found", "message": "No such blob"}}, "not_found"),
+    ({"error": {"code": "forbidden", "message": "Blob is not accessible"}}, "forbidden"),
+])
+async def test_photo_reports_unavailable_location_in_single_and_batch_requests(backend, location, code):
+    store, calls, _, _, service = backend
+    store.sensitivity = "public"
+    store.location_result = location
+    with _request_scope({"origin": "mcp"}, from_websocket=True):
+        result = await service.describe_photo("blob_a")
+        batch = await service.describe_photos(blob_ids=["blob_a"])
+    assert result["error"]["code"] == batch["results"][0]["error"]["code"] == code
+    assert batch["results"][0]["status"] == "error"
+    assert not calls and not store.artifacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "code"), [("mcp", "forbidden"), ("agent", "forbidden"), ("mcp", "unavailable")])
+async def test_photo_keeps_public_description_only_on_untrusted_write_denial(backend, origin, code):
+    store, _, _, _, service = backend
+    store.sensitivity = "public"
+    store.publish_error = code
+    with _request_scope({"origin": origin}, from_websocket=True):
+        if origin == "mcp" and code == "forbidden":
+            result = await service.describe_photo("blob_a")
+            assert result["persisted"] is False and result["artifacts"] == []
+            assert result["description"]["setting"] == "painted backdrop"
+            assert "painted backdrop" in result["prose"]
+        else:
+            with pytest.raises(OCRError, match="Store refused photo publication"):
+                await service.describe_photo("blob_a")
+    assert not store.artifacts
 
 
 @pytest.mark.asyncio

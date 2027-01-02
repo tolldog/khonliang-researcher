@@ -55,6 +55,8 @@ class FakeStore:
         self.pages = {}
         self.version = 0
         self.sensitivity = "public"
+        self.location_result = None
+        self.publish_error = None
 
     def sections(self):
         return [
@@ -69,6 +71,8 @@ class FakeStore:
         self.calls.append((operation, args))
         if operation == "blob_locate":
             assert args.get("blob_id") == self.blob_id or args.get("document_id") == DOCUMENT_ID
+            if self.location_result is not None:
+                return {"result": self.location_result}
             result = {"blob_id": self.blob_id, "path": str(self.path), "mime": "application/pdf",
                       "sha256": self.sha256, "size": len(self.content), "url": "http://127.0.0.1/blob"}
             if "version_id" in args or "document_id" in args:
@@ -90,6 +94,8 @@ class FakeStore:
                           "created_at": CAPTURED_AT, "model": "glm-ocr:q8_0", "pages": pages,
                           "sections": [s for s in self.sections() if s["page_no"] in args["pages"]]}
         elif operation == "doc_publish_extraction":
+            if self.publish_error is not None:
+                return {"result": {"error": {"code": self.publish_error, "message": "Store refused extraction"}}}
             self.pages.update((row["page_no"], row) for row in args["pages"])
             self.version += 1
             result = {"document_id": DOCUMENT_ID, "version_id": f"v{self.version}", "sections": self.sections()}
@@ -196,8 +202,49 @@ async def test_private_blob_ocr_gates_cached_text(tmp_path, scan, monkeypatch, i
     else:
         assert page["redacted"] == document["redacted"] == "private"
         assert page["text"] is None and document["pages"] is None
+        assert page["error"]["code"] == document["error"]["code"] == "forbidden"
         assert [op for op, _ in store.calls] == ["blob_locate", "blob_locate"]
     assert not inference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("location", "code"), [
+    ({"sensitivity": "public", "path": None}, "forbidden"),
+    ({"sensitivity": "public"}, "forbidden"),
+    ({"error": {"code": "not_found", "message": "No such blob"}}, "not_found"),
+    ({"error": {"code": "forbidden", "message": "Blob is not accessible"}}, "forbidden"),
+])
+async def test_ocr_returns_location_error_without_transcribing(tmp_path, scan, monkeypatch, inference, location, code):
+    store = FakeStore(scan())
+    store.location_result = location
+    agent = agent_with_store(OCR(cache_dir=tmp_path / "cache"), store, monkeypatch)
+    selector = {"blob_id": store.blob_id}
+    with _request_scope({"origin": "mcp"}, from_websocket=True):
+        page = await agent._handlers["ocr_page"]({**selector, "page_no": 1})
+        document = await agent._handlers["ocr_document"](selector)
+    assert page["error"]["code"] == document["error"]["code"] == code
+    assert "text" not in page and "pages" not in document
+    assert not inference
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "code"), [("mcp", "forbidden"), ("agent", "forbidden"), ("mcp", "unavailable")])
+async def test_ocr_keeps_public_text_only_on_untrusted_write_denial(tmp_path, scan, monkeypatch, inference, origin, code):
+    store = FakeStore(scan())
+    store.publish_error = code
+    agent = agent_with_store(OCR(cache_dir=tmp_path / "cache", dpi=72), store, monkeypatch)
+    selector = {"blob_id": store.blob_id}
+    with _request_scope({"origin": origin}, from_websocket=True):
+        page = await agent._handlers["ocr_page"]({**selector, "page_no": 1})
+        document = await agent._handlers["ocr_document"](selector)
+    if origin == "mcp" and code == "forbidden":
+        assert page["persisted"] is document["persisted"] is False
+        assert page["text"] == document["pages"][0]["text"] == "Synthetic archive text"
+        assert "version_id" not in page and "section" not in document["pages"][0]
+    else:
+        assert page["error"] == document["error"] == "Store doc_publish_extraction failed: Store refused extraction"
+    assert inference == ["text"]
+    assert not store.pages
 
 
 @pytest.mark.asyncio

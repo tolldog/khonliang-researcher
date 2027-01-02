@@ -33,6 +33,8 @@ class FakeBus:
         self.spec_unavailable = False
         self.first_unavailable = False
         self.second_visible = False
+        self.sensitivity = "private"
+        self.location = {"url": "http://localhost/view/blob", "path": "/not/returned"}
 
     async def request(self, *, operation, args, timeout, agent_id=None, agent_type=None):
         if operation == "get_catalog_spec":
@@ -62,14 +64,15 @@ class FakeBus:
             registration = {"project": PROJECT, "document_id": "doc_ocr", "title": "Synthetic ledger"}
             description = {"project": PROJECT, "document_id": "doc_photo", "kind": "photo_description",
                            "artifact_id": "art_photo", "version_id": "v_photo", "model": "gemma4:12b"}
-            return {"result": {"registrations": [registration] if self.linked else [], "sensitivity": "private",
+            return {"result": {"registrations": [registration] if self.linked else [],
+                               "sensitivity": self.sensitivity,
                                "extractions": [{"document_id": "doc_ocr", "version_id": self.ocr_version,
                                                 "model": "glm-ocr:q8_0"}],
                                "derived": [description, {**description, "document_id": "other_doc", "project": "other"}]
                                if self.photo else []}}
         if operation == "blob_locate":
             assert args == {"blob_id": BLOB}
-            return {"result": {"url": "http://localhost/view/blob", "path": "/not/returned"}}
+            return {"result": self.location}
         if operation == "artifact_excerpt":
             assert args["document_id"] == "doc_ocr" and args["version_id"] == self.ocr_version
             assert args["project"] == PROJECT
@@ -126,6 +129,42 @@ async def test_catalog_indexes_both_sources_and_resolves_pinned_citations(index,
     await owner.sweep_project(PROJECT)
     reads = [name for name, args in bus.store_reads if name == "artifact_get" or args.get("mode") == "section"]
     assert not reads
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("location", "code"), [
+    ({"url": None}, "forbidden"),
+    ({}, "forbidden"),
+    ({"error": {"code": "not_found", "message": "No such blob"}}, "not_found"),
+    ({"error": {"code": "forbidden", "message": "Blob is not accessible"}}, "forbidden"),
+])
+async def test_citation_returns_location_error_without_fetching_evidence(index, location, code):
+    owner, bus = index
+    bus.sensitivity = "public"
+    bus.location = location
+    await owner.refresh_blob(PROJECT, BLOB)
+    row, = owner.catalog.search(PROJECT, "basket weaving")["rows"]
+    bus.store_reads.clear()
+    with _request_scope({"origin": "mcp"}, from_websocket=True):
+        result = await owner.citation(**row["ref"]["args"])
+    assert result["error"]["code"] == code
+    assert [name for name, _ in bus.store_reads] == ["blob_metadata", "blob_locate"]
+
+
+@pytest.mark.asyncio
+async def test_untrusted_public_citation_needs_only_url_and_evidence_reads(index):
+    owner, bus = index
+    bus.sensitivity = "public"
+    bus.location = {"url": "http://localhost/view/public"}
+    await owner.refresh_blob(PROJECT, BLOB)
+    ocr_row, = owner.catalog.search(PROJECT, "basket weaving")["rows"]
+    photo_row, = owner.catalog.search(PROJECT, "brass telescope")["rows"]
+    with _request_scope({"origin": "mcp"}, from_websocket=True):
+        ocr_cite = await owner.citation(**ocr_row["ref"]["args"])
+        photo_cite = await owner.citation(**photo_row["ref"]["args"])
+    assert ocr_cite["url"] == photo_cite["url"] == bus.location["url"]
+    assert ocr_cite["excerpt"] == OCR_TEXT
+    assert PHOTO_TEXT in photo_cite["excerpt"]
 
 
 @pytest.mark.asyncio

@@ -123,7 +123,7 @@ class OCRStore:
         self._request = request
 
     async def call(self, operation: str, args: dict, *, missing_ok: bool = False,
-                   accept_private_denial: bool = False) -> dict | None:
+                   accept_errors: tuple[str, ...] = ()) -> dict | None:
         timeout = 600 if operation in {"blob_put", "doc_publish_extraction"} else 30
         try:
             reply = await self._request(agent_id="store-primary", operation=operation, args=args, timeout=timeout)
@@ -137,11 +137,21 @@ class OCRStore:
             if isinstance(error, dict):
                 if missing_ok and error.get("code") == "not_found":
                     return None
-                if accept_private_denial and error.get("code") == "forbidden" and result.get("redacted") == "private":
+                if error.get("code") in accept_errors:
                     return result
                 error = error.get("message") or error.get("code")
             raise OCRError(f"Store {operation} failed: {error}")
         return result
+
+    async def blob_metadata(self, selector: dict) -> dict:
+        return await self.call("blob_metadata", selector, accept_errors=("not_found", "forbidden"))
+
+    async def locate(self, selector: dict, *, field: Literal["path", "url"]) -> dict:
+        result = await self.call("blob_locate", selector, accept_errors=("not_found", "forbidden"))
+        if "error" in result or result.get(field):
+            return result
+        code = "not_found" if origin_is_trusted() else "forbidden"
+        return {**result, "error": {"code": code, "message": f"Store did not provide a blob {field}"}}
 
 
 @dataclass(frozen=True)
@@ -149,6 +159,7 @@ class _StoredInput:
     data: bytes
     mime: str
     target: dict
+    allow_unpersisted: bool
 
 
 def _mode(mode: str) -> None:
@@ -1346,17 +1357,22 @@ class OCR:
         if self.store is None:
             raise OCRError("Store OCR requires the researcher bus agent")
         untrusted = redact and not origin_is_trusted()
-        location = await self.store.call("blob_locate", selector, accept_private_denial=untrusted)
+        location = await self.store.locate(selector, field="path")
+        error = {"error": location["error"]} if "error" in location else {}
+        if error and not (untrusted and location.get("redacted") == "private"):
+            return error
         if untrusted:
             sensitivity = location.get("sensitivity")
-            if sensitivity is None:
+            if sensitivity is None and not error:
                 # Older Store versions only report sensitivity on metadata.
-                blob = await self.store.call("blob_metadata", {"blob_id": location["blob_id"]})
+                blob = await self.store.blob_metadata({"blob_id": location["blob_id"]})
+                if "error" in blob:
+                    return {"error": blob["error"]}
                 sensitivity = blob.get("sensitivity")
-            if sensitivity != "public":
+            if error or sensitivity != "public":
                 return {**{key: location[key] for key in ("blob_id", "document_id") if key in location},
                         **{key: selector[key] for key in ("document_id", "version_id") if key in selector},
-                        "sensitivity": "private", "redacted": "private"}
+                        "sensitivity": "private", "redacted": "private", **error}
         mime = location["mime"]
         if mime != "application/pdf" and not mime.startswith("image/"):
             raise ValueError("OCR input must be an image or PDF")
@@ -1365,7 +1381,7 @@ class OCR:
         target = {"document_id": document_id} if document_id else {"blob_id": selector["blob_id"]}
         if "version_id" in selector:
             target["version_id"] = selector["version_id"]
-        return _StoredInput(data, mime, target)
+        return _StoredInput(data, mime, target, allow_unpersisted=untrusted)
 
     async def _stored_pages(
         self, source: _StoredInput, pages: list[int], mode: Mode, rotation: int,
@@ -1413,7 +1429,10 @@ class OCR:
             rows.append(record)
         published = await self.store.call(
             "doc_publish_extraction", {**args, "model": self.model, "pages": fresh},
+            accept_errors=("forbidden",) if source.allow_unpersisted else (),
         ) if fresh else existing
+        if "error" in published:
+            return {"persisted": False}, rows
         sections = {s["page_no"]: {"ordinal": s["ordinal"], "body_hash": s["body_hash"]}
                     for s in published.get("sections", ())}
         for row in rows:
@@ -1437,7 +1456,9 @@ class OCR:
         if selector:
             source = await self._locate_stored(selector, redact=True)
             if isinstance(source, dict):
-                return {**source, "page_no": page_no or 1, "text": None}
+                if source.get("redacted") == "private":
+                    return {**source, "page_no": page_no or 1, "text": None}
+                return source
             if source.mime == "application/pdf":
                 if page_no is None:
                     raise ValueError("page_no is required for a PDF")
@@ -1503,7 +1524,9 @@ class OCR:
     ) -> dict:
         source = await self._locate_stored(selector, registration_id=registration_id, redact=redact)
         if isinstance(source, dict):
-            return {**source, "pages": None, "start_page": start_page}
+            if source.get("redacted") == "private":
+                return {**source, "pages": None, "start_page": start_page}
+            return source
         total = await asyncio.to_thread(_pdf_count, source.data) if source.mime == "application/pdf" else 1
         if not total:
             raise ValueError("OCR document has no pages")
@@ -1522,7 +1545,10 @@ class OCR:
 
     async def ocr_registered_pdf(self, *, blob_id: str, document_id: str) -> dict:
         """OCR ingest's first chunk against the registration returned by blob_put."""
-        return await self._stored_document({"blob_id": blob_id}, "text", 1, registration_id=document_id)
+        result = await self._stored_document({"blob_id": blob_id}, "text", 1, registration_id=document_id)
+        if "error" in result:
+            raise OCRError(f"Store blob_locate failed: {result['error']['message']}")
+        return result
 
     async def ocr_document(
         self, *, path: str | Path | None = None, blob_id: str | None = None,
