@@ -80,7 +80,7 @@ def backend(tmp_path, monkeypatch):
     async def post(session, url, *, json: dict, allow_redirects):
         assert url == "http://127.0.0.1:8790/v1/submit" and not allow_redirects
         assert json["mode"] == "sync" and json["queue"] == "default"
-        assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local"]}
+        assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local", "gpu_remote"]}
         assert json["options"]["temperature"] == 0
         role = json["metadata"]["role"]
         if role != "describe_photo_studio":

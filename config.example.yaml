@@ -63,6 +63,11 @@ ollama_url: http://localhost:11435
 # Omit to disable fallback; dispatcher HTTP errors do not trigger it.
 ollama_fallback_url: http://localhost:11434
 
+# Allowed execution locations for direct /v1/submit requests (OCR and photo).
+# Keep gpu_remote only if every remote GPU route is trusted; cloud is never allowed.
+dispatch:
+  locality_acceptable: [gpu_local, cpu_local, gpu_remote]
+
 # Dispatcher queue names. ingest and interactive can point at dedicated priority
 # queues when those queues are defined in the dispatcher.
 dispatch_queues:
@@ -86,8 +91,8 @@ ocr:
   allowed_roots: []  # absolute directories to allow for local OCR (deny by default)
   staging_dir: /opt/khonliang/data/documents/researcher-staging  # authenticated PDF downloads; allow in Store
 
-# Local vision for describe_photo and describe_photos. The Ollama dispatcher is
-# always fenced to tolltop-ai; no remote transport is configured.
+# Vision for describe_photo and describe_photos. Uses the dispatch locality
+# allowlist above and never sends photos to cloud models.
 photo_description:
   model: gemma4:12b
   local_models: [gemma4:12b, qwen3.5:9b]  # exact names known to run locally

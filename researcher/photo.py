@@ -18,7 +18,7 @@ from khonliang_bus.context import origin_is_trusted
 from PIL import Image, ImageOps
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from researcher.dispatch import DispatchError, submit_local_chat
+from researcher.dispatch import DispatchError, dispatch_localities, submit_local_chat
 from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import (
     OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRRepeatLimit, _OCRTruncated,
@@ -146,10 +146,14 @@ class _LocalInscriptionOCR(OCR):
 
     _dispatch_role = "describe_photo_inscription"
 
-    def __init__(self, caller: str, config: dict, dispatch_timeout_s: float):
+    def __init__(
+        self, caller: str, config: dict, dispatch_timeout_s: float, locality_acceptable: tuple[str, ...],
+    ):
         options = {key: value for key, value in config.items() if key not in {"enabled", "timeout_s"}}
         options["cache_dir"] = Path(options.get("cache_dir", "data/ocr")) / "photo-inscriptions-v2"
-        super().__init__(caller=caller, timeout_s=dispatch_timeout_s, **options)
+        super().__init__(
+            caller=caller, timeout_s=dispatch_timeout_s, locality_acceptable=locality_acceptable, **options,
+        )
 
     def _recognition_tiles(self, image: bytes, mode):
         return _tiles(
@@ -396,6 +400,7 @@ class PhotoDescriber:
         config = config or {}
         options = config.get("photo_description") or {}
         self.store, self.caller = store, caller
+        self._locality_acceptable = dispatch_localities(config)
         self.default_model = options.get("model", DEFAULT_MODEL)
         self.local_models = trusted_model_names(options.get("local_models"), DEFAULT_LOCAL_MODELS)
         box_orders = options.get("box_order", {})
@@ -408,7 +413,7 @@ class PhotoDescriber:
         self.model_num_ctx = parse_model_num_ctx(config.get("model_num_ctx"))
         self.timeout_s = options.get("timeout_s", 180)
         # Reserved operator policy for an eventual public-only transport.
-        # Neither opt-in nor an allowlist can activate remote dispatch here.
+        # Neither opt-in nor an allowlist can activate cloud dispatch here.
         self.public_cloud_models = frozenset(options.get("public_cloud_models", []))
         self.allow_public_cloud = options.get("allow_public_cloud", False) is True
         self.ocr_config = config.get("ocr")
@@ -422,7 +427,7 @@ class PhotoDescriber:
         if not self.ocr_config.get("enabled"):
             return None, "Inscription OCR is disabled; inspect the source image for text."
         try:
-            ocr = _LocalInscriptionOCR(self.caller, self.ocr_config, self.timeout_s)
+            ocr = _LocalInscriptionOCR(self.caller, self.ocr_config, self.timeout_s, self._locality_acceptable)
             if is_cloud_alias(ocr.model) or ocr.model in self.public_cloud_models:
                 return None, "Inscription OCR requires a local model; inspect the source image for text."
             return ocr, None
@@ -471,6 +476,7 @@ class PhotoDescriber:
                     schema=_STUDIO_SCHEMA, timeout_s=self.timeout_s,
                     options={"num_ctx": self._context_size(model), "num_predict": _STUDIO_MAX_TOKENS},
                     messages=[{"role": "user", "content": content}],
+                    locality_acceptable=self._locality_acceptable,
                 )
         try:
             candidate = _Studio.model_validate_json(result["text"])
@@ -500,6 +506,7 @@ class PhotoDescriber:
                     timeout_s=self.timeout_s,
                     options={"num_ctx": self._context_size(model), "num_predict": _VISION_MAX_TOKENS},
                     messages=[{"role": "user", "content": content, "images": [preview]}],
+                    locality_acceptable=self._locality_acceptable,
                 )
         try:
             vision = _Vision.model_validate_json(result["text"])

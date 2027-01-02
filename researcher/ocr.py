@@ -33,7 +33,7 @@ from khonliang_bus.context import origin_is_trusted
 from PIL import Image, ImageChops, ImageOps
 from pymupdf import mupdf
 
-from researcher.dispatch import DispatchError, submit_local_chat
+from researcher.dispatch import DEFAULT_LOCALITIES, DispatchError, dispatch_localities, submit_local_chat
 
 Mode = Literal["text", "table", "formula"]
 PROMPTS = {
@@ -1119,6 +1119,7 @@ class OCR:
         word_confidence_threshold: float = DEFAULT_WORD_CONFIDENCE_THRESHOLD,
         low_word_rate_threshold: float = DEFAULT_LOW_WORD_RATE_THRESHOLD,
         staging_dir: str | Path = "/opt/khonliang/data/documents/researcher-staging",
+        locality_acceptable: tuple[str, ...] = DEFAULT_LOCALITIES,
     ):
         if min(dpi, timeout_s, max_pages, text_threshold) <= 0:
             raise ValueError("OCR dpi, timeout_s, max_pages and text_threshold must be positive")
@@ -1143,6 +1144,7 @@ class OCR:
         )
         self.model = model
         self.caller = caller
+        self._locality_acceptable = locality_acceptable
         self.dpi = dpi
         self.timeout_s = timeout_s
         self.max_pages = max_pages
@@ -1174,6 +1176,7 @@ class OCR:
             return None
         return cls(
             caller=caller or config.get("bus_agent_id") or "researcher-primary",
+            locality_acceptable=dispatch_localities(config),
             **{key: value for key, value in options.items() if key != "enabled"},
         )
 
@@ -1199,6 +1202,7 @@ class OCR:
             result = await submit_local_chat(
                 session, caller=self.caller, role=self._dispatch_role, model=self.model,
                 messages=messages, timeout_s=self.timeout_s, options=options, top_logprobs=_TOP_LOGPROBS,
+                locality_acceptable=self._locality_acceptable,
             )
         except DispatchError as exc:
             if exc.repeat_limit:

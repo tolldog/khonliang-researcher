@@ -251,9 +251,13 @@ about 550). The earlier `0.85` threshold separated none of those cases.
 Ingested text retains a note for flagged pages. Always compare critical
 text against the scan, even when no flag appears.
 
-OCR submits tiles to the loopback dispatcher at `http://127.0.0.1:8790/v1/submit`
-and requires a `gpu_local` or `cpu_local` route for the configured model
+OCR submits tiles to `http://127.0.0.1:8790/v1/submit` with the configured model
 (default `glm-ocr:q8_0`). Remove any old `ocr.url` setting when upgrading.
+For OCR and photo description, `dispatch.locality_acceptable` defaults to
+`[gpu_local, cpu_local, gpu_remote]`. Use `[gpu_local, cpu_local]` to keep
+execution on the dispatcher host. Only allow `gpu_remote` if all of the
+dispatcher's remote GPU routes are trusted. The dispatcher must attest an
+allowed locality in its reply; `cloud` and unknown values are rejected.
 `ocr.max_submit_bytes` defaults to 1 MiB. OCR uses JPEG when a PNG tile
 would exceed this budget after base64 encoding and room for the request
 envelope. Only raise this value if the dispatcher accepts larger requests.

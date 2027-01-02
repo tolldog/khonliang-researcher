@@ -30,6 +30,7 @@ from khonliang.pool import ModelPool
 from khonliang.research.pool import ResearchPool
 from khonliang.research.models import ResearchTask
 
+from researcher.dispatch import dispatch_localities
 from researcher.fetcher import (
     FetchBlockedError,
     FetchResult,
@@ -4039,6 +4040,7 @@ def load_config(config_path: str = "config.yaml") -> Dict[str, Any]:
     config["models"] = config.get("models") or {}
     parse_summarizer_models(config["models"])
     parse_model_num_ctx(config.get("model_num_ctx"))
+    dispatch_localities(config)
     return config
 
 
