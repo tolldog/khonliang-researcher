@@ -1,0 +1,197 @@
+import base64
+import hashlib
+import io
+from contextlib import asynccontextmanager
+from json import dumps
+from types import SimpleNamespace
+
+import aiohttp
+import pytest
+from khonliang_bus.context import _request_scope
+from PIL import Image, ImageDraw
+
+from researcher.ocr import OCRStore, OCRError
+from researcher.triage import BlobClassifier, Labels, plan_for_labels
+
+
+_LABELS = {
+    "content": "photo_mount_back", "orientation": 90, "rotated_text_regions": False,
+    "margin_notes": False, "tables_or_forms": False, "typeface": "roman", "text_density": "sparse",
+    "confidence": "high",
+}
+
+
+@pytest.fixture
+def backend(tmp_path, monkeypatch):
+    path = tmp_path / "sample.jpg"
+    image = Image.new("RGB", (1600, 800), "white")
+    ImageDraw.Draw(image).rectangle((400, 100, 1000, 700), fill="black")
+    exif = image.getexif()
+    exif[274] = 6
+    image.save(path, exif=exif)
+    calls, dispatch, artifacts = [], [], []
+    state = {"path": path, "output": _LABELS.copy(), "sensitivity": "public"}
+
+    async def request(*, agent_id, operation, args, timeout):
+        assert agent_id == "store-primary"
+        calls.append((operation, dict(args)))
+        if operation == "blob_metadata":
+            result = {"mime": "image/jpeg", "sensitivity": state["sensitivity"],
+                      "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+        elif operation == "blob_locate":
+            result = {"path": str(path)}
+        elif operation == "artifact_list":
+            items = [item for item in reversed(artifacts) if all(
+                item["metadata"][key] == value for key, value in args["metadata"].items()
+            )]
+            result = {"artifacts": items[:args["limit"]]}
+        elif operation == "artifact_get":
+            result = {"text": artifacts[int(args["id"])]["content"]}
+        elif operation == "artifact_create":
+            result = {"id": str(len(artifacts)), **args}
+            artifacts.append(result)
+        elif operation == "blob_search":
+            result = ({"hits": [{"blob_id": "b"}, {"blob_id": "a"}], "truncated": False}
+                      if "cursor" in args else {"hits": [{"blob_id": "a"}], "truncated": True,
+                                               "next_cursor": "more"})
+        else:
+            raise AssertionError(operation)
+        return {"result": result}
+
+    @asynccontextmanager
+    async def post(session, url, *, json, allow_redirects):
+        assert url == "http://127.0.0.1:8790/v1/submit" and not allow_redirects
+        dispatch.append(json)
+
+        async def response():
+            return {"locality": "gpu_local", "result": {"text": dumps(state["output"])}}
+
+        yield SimpleNamespace(status=200, json=response)
+
+    monkeypatch.setattr(aiohttp.ClientSession, "post", post)
+    config = {"dispatch": {"locality_acceptable": ["gpu_local"]}, "model_num_ctx": {"gemma4:12b": 6144},
+              "ocr": {"model": "glm-ocr:custom"}, "photo_description": {"model": "qwen3.5:9b"}}
+    store = OCRStore(request)
+    return BlobClassifier(store, config=config), store, config, state, calls, dispatch, artifacts
+
+
+@pytest.mark.parametrize(("content", "steps"), [
+    ("printed_text", ["ocr"]), ("handwritten_text", ["ocr"]), ("mixed_text", ["ocr"]),
+    ("photograph", ["describe_photo"]), ("photo_mount_back", ["ocr", "describe_photo"]),
+    ("map_or_drawing", []), ("blank", []), ("other", []),
+])
+def test_plan_for_each_content(content, steps):
+    labels = Labels(**{**_LABELS, "content": content, "orientation": 0})
+    expected_models = {"ocr": "configured-ocr", "describe_photo": "configured-vision"}
+    plan, models, review = plan_for_labels(labels, ocr_model="configured-ocr", photo_model="configured-vision")
+    assert plan == [{"step": step, "model": expected_models[step]} for step in steps]
+    assert models == [expected_models[step] for step in steps]
+    assert review is False
+
+
+def test_plan_orders_rotation_and_flags_marginalia_fraktur_and_other_angles():
+    labels = Labels(**{**_LABELS, "typeface": "fraktur", "margin_notes": True, "rotated_text_regions": True})
+    plan, models, review = plan_for_labels(labels, ocr_model="same", photo_model="same")
+    assert plan == [
+        {"step": "rotate", "degrees": 90},
+        {"step": "ocr", "model": "same", "fraktur": True, "marginalia": True},
+        {"step": "describe_photo", "model": "same"},
+        {"step": "rotated_region_ocr", "recommendation_only": True},
+    ]
+    assert models == ["same"] and review
+    uncertain_blank = Labels(**{**_LABELS, "content": "blank", "confidence": "low"})
+    assert plan_for_labels(uncertain_blank, ocr_model="ocr", photo_model="vision") == ([], [], True)
+
+
+@pytest.mark.asyncio
+async def test_dispatch_schema_oriented_thumbnail_and_durable_cache(backend):
+    classifier, store, config, state, calls, dispatch, artifacts = backend
+    first = await classifier.classify_blob("a")
+    assert first["aspect_ratio"] == 0.5 and first["cached"] is False
+    request, = dispatch
+    assert request["model"] == first["model"] == "gemma4:12b"
+    assert request["requirements"] == {"locality_acceptable": ["gpu_local"]}
+    assert request["options"]["num_ctx"] == 6144
+    schema = request["format"]
+    assert set(schema["required"]) == set(_LABELS) and schema["additionalProperties"] is False
+    assert schema["properties"]["orientation"]["enum"] == [0, 90, 180, 270]
+    assert schema["properties"]["margin_notes"]["type"] == "boolean"
+    with Image.open(io.BytesIO(base64.b64decode(request["messages"][-1]["images"][0]))) as thumbnail:
+        assert thumbnail.size == (512, 1024) and thumbnail.format == "JPEG"
+    assert first["models_needed"] == ["glm-ocr:custom", "qwen3.5:9b"]
+
+    restarted = BlobClassifier(store, config={**config, "ocr": {"model": "glm-ocr:updated"}})
+    calls.clear()
+    cached = await restarted.classify_blob("a")
+    assert cached["labels"] == first["labels"] and cached["cached"] is True
+    assert cached["models_needed"] == ["glm-ocr:updated", "qwen3.5:9b"]
+    assert [operation for operation, _ in calls] == ["blob_metadata", "artifact_list", "artifact_get"]
+    assert len(dispatch) == len(artifacts) == 1
+
+    state["output"]["orientation"] = 270
+    refreshed = await restarted.classify_blob("a", force=True)
+    assert refreshed["labels"]["orientation"] == 270 and refreshed["cached"] is False
+    assert (await restarted.classify_blob("a")) == {**refreshed, "cached": True}
+    other_model = await restarted.classify_blob("a", "qwen3.5:9b")
+    assert other_model["cached"] is False and other_model["model"] == "qwen3.5:9b"
+    assert len(dispatch) == len(artifacts) == 3
+
+
+@pytest.mark.asyncio
+async def test_near_uniform_blank_overrides_model(backend):
+    classifier, _, _, state, _, dispatch, _ = backend
+    image = Image.new("RGB", (500, 800), "wheat")
+    ImageDraw.Draw(image).point((4, 9), fill="black")
+    image.save(state["path"])
+    result = await classifier.classify_blob("a")
+    assert result["labels"] == {**_LABELS, "content": "blank", "orientation": 0, "typeface": "none",
+                                "text_density": "none"}
+    assert result["plan"] == result["models_needed"] == []
+    assert len(dispatch) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("value", [True, "90", 45])
+async def test_invalid_orientation_is_not_cached(backend, value):
+    classifier, _, _, state, _, _, artifacts = backend
+    state["output"]["orientation"] = value
+    with pytest.raises(OCRError, match="triage schema"):
+        await classifier.classify_blob("a")
+    assert not artifacts
+
+
+@pytest.mark.asyncio
+async def test_allowlist_rejects_nonvision_model_even_if_configured_for_photo(backend):
+    _, store, _, _, calls, dispatch, _ = backend
+    classifier = BlobClassifier(store, config={"triage": {"model": "glm-ocr:q8_0"},
+                                               "photo_description": {"local_models": ["glm-ocr:q8_0"]}})
+    with pytest.raises(ValueError, match="vision allowlist"):
+        await classifier.classify_blob("a")
+    assert not calls and not dispatch
+
+
+@pytest.mark.asyncio
+async def test_private_origin_cannot_read_cached_result(backend):
+    classifier, _, _, state, calls, dispatch, _ = backend
+    state["sensitivity"] = "private"
+    with _request_scope({"origin": "agent"}, from_websocket=True):
+        assert (await classifier.classify_blob("a"))["labels"] == _LABELS
+    calls.clear()
+    redacted = await classifier.classify_blob("a")
+    assert redacted == {"blob_id": "a", "sensitivity": "private", "redacted": "private"}
+    assert calls == [("blob_metadata", {"blob_id": "a"})] and len(dispatch) == 1
+
+
+@pytest.mark.asyncio
+async def test_batch_paginates_and_summarizes_distinct_blobs(backend):
+    classifier, _, _, _, calls, _, _ = backend
+    report = await classifier.classify_blobs(project="project", collection="collection")
+    assert [row["blob_id"] for row in report["results"]] == ["a", "b"]
+    assert report["summary"] == {"content": {"photo_mount_back": 2}, "orientation": {90: 2},
+                                 "typeface": {"roman": 2},
+                                 "models_needed": {"glm-ocr:custom": 2, "qwen3.5:9b": 2},
+                                 "steps": {"rotate": 2, "ocr": 2, "describe_photo": 2}}
+    searches = [args for operation, args in calls if operation == "blob_search"]
+    initial = {"project": "project", "metadata": {"collection": "collection"}, "limit": 100,
+               "sensitivity": "public"}
+    assert searches == [initial, {**initial, "cursor": "more"}]

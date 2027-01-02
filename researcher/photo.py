@@ -22,7 +22,7 @@ from researcher.dispatch import DispatchError, dispatch_localities, submit_local
 from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import (
     OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRRepeatLimit, _OCRTruncated,
-    _encode_local_jpeg, _ollama_slot, _runs, _tiles, _verified_bytes,
+    _encode_local_jpeg, _ollama_slot, _rotate_image, _runs, _tiles, _validate_rotation, _verified_bytes,
 )
 from researcher.roles import parse_model_num_ctx
 
@@ -172,9 +172,10 @@ class _LocalInscriptionOCR(OCR):
             caller=caller, timeout_s=dispatch_timeout_s, locality_acceptable=locality_acceptable, **options,
         )
 
-    def _recognition_tiles(self, image: bytes, mode):
+    def _recognition_tiles(self, image: bytes, mode, rotation: int = 0):
         return _tiles(
-            image, mode, single_tile=True, max_tile_bytes=self._max_tile_bytes, encode=_encode_local_jpeg,
+            image, mode, single_tile=True, max_tile_bytes=self._max_tile_bytes,
+            encode=_encode_local_jpeg, rotation=rotation,
         )
 
     def _generation_options(self, size: dict) -> dict:
@@ -182,7 +183,7 @@ class _LocalInscriptionOCR(OCR):
         return {"num_predict": min(_INSCRIPTION_MAX_TOKENS, _INSCRIPTION_BASE_TOKENS + extra)}
 
 
-def _oriented_photo(data: bytes) -> Image.Image:
+def _oriented_photo(data: bytes, rotation: int = 0) -> Image.Image:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise ValueError("Photo exceeds the pixel limit")
@@ -190,8 +191,8 @@ def _oriented_photo(data: bytes) -> Image.Image:
             photo = ImageOps.exif_transpose(source).convert("RGBA")
             rgb = Image.new("RGB", photo.size, "white")
             rgb.paste(photo, mask=photo.getchannel("A"))
-            return rgb
-        return ImageOps.exif_transpose(source).convert("RGB")
+            return _rotate_image(rgb, rotation)
+        return _rotate_image(ImageOps.exif_transpose(source).convert("RGB"), rotation)
 
 
 def _encode_preview(photo: Image.Image) -> str:
@@ -532,11 +533,11 @@ class PhotoDescriber:
         address, address_review = _studio_match(candidate.address, snippets)
         return {"name": name, "city": city, "address": address}, name_review or city_review or address_review
 
-    async def _infer(self, blob_id: str, model: str, prompt: str, box_order: str) -> dict:
+    async def _infer(self, blob_id: str, model: str, prompt: str, box_order: str, rotation: int) -> dict:
         location = await self.store.call("blob_locate", {"blob_id": blob_id})
         try:
             data = await asyncio.to_thread(_verified_bytes, location["path"], location["sha256"])
-            photo = await asyncio.to_thread(_oriented_photo, data)
+            photo = await asyncio.to_thread(_oriented_photo, data, rotation)
         except (OSError, Image.DecompressionBombError) as exc:
             raise OCRError("Photo is not a readable image") from exc
         del data
@@ -603,8 +604,11 @@ class PhotoDescriber:
             return leads
         return _leads(vision, inscriptions, studio=studio, studio_needs_review=studio_review)
 
-    async def describe_photo(self, blob_id: str, prompt_profile: str | None = None, model: str | None = None) -> dict:
+    async def describe_photo(
+        self, blob_id: str, prompt_profile: str | None = None, model: str | None = None, *, rotation: int = 0,
+    ) -> dict:
         started = time.monotonic()
+        _validate_rotation(rotation)
         model, version, prompt = self._recipe(prompt_profile, model)
         if not isinstance(blob_id, str) or not blob_id.strip():
             raise ValueError("blob_id must be a nonempty Store blob ID")
@@ -622,6 +626,7 @@ class PhotoDescriber:
         box_order = self.box_orders.get(model, "xyxy")
         recipe = hashlib.sha256(json.dumps([
             _PHOTO_RECIPE_VERSION, blob_id, model, version, box_order, self._context_size(model), sensitivity,
+            *([rotation] if rotation else []),
         ]).encode()).hexdigest()[:24]
         ids = {project: "photo_" + hashlib.sha256(f"{project}\0{recipe}".encode()).hexdigest()[:32]
                for project in projects}
@@ -635,7 +640,7 @@ class PhotoDescriber:
                 artifacts.append({"artifact_id": artifact_id, "project": project, "status": "skipped"})
         fresh = loaded is None
         if fresh:
-            leads = await self._infer(blob_id, model, prompt, box_order)
+            leads = await self._infer(blob_id, model, prompt, box_order, rotation)
             prose = _prose(leads)
         else:
             leads, prose = loaded

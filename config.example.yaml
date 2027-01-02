@@ -101,6 +101,10 @@ photo_description:
   timeout_s: 180  # per request, including dispatcher queue time
   allow_public_cloud: false  # reserved; there is no cloud transport
   public_cloud_models: []    # these names cannot be submitted to local Ollama
+# Classify Store images before choosing OCR or photo description.
+triage:
+  model: gemma4:12b  # or qwen3.5:9b; must be in photo_description.local_models
+  timeout_s: 180
 # Index existing and new Store OCR/description text in the optional SelfCatalog.
 # Requires khonliang-store #31 (blob_metadata.derived ids) or equivalent: blob_metadata.derived must expose
 # project, version_id and artifact_id. Only list projects this agent should mirror.

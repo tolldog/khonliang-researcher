@@ -49,6 +49,7 @@ from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
 from researcher.ocr import OCRError, OCRStore, fetch_options
 from researcher.photo import PhotoDescriber
 from researcher.self_catalog import entry_sensitivity_facets
+from researcher.triage import BlobClassifier
 
 logger = logging.getLogger(__name__)
 
@@ -56,7 +57,7 @@ logger = logging.getLogger(__name__)
 # Graph/FTS-only reads (such as concept_expand) and batch control use no model.
 _MODEL_SKILLS = frozenset({
     "brief_idea", "brief_on", "browse_feeds", "consume_research_request",
-    "describe_photo", "describe_photos", "distill_paper", "distill_paper_async",
+    "classify_blob", "classify_blobs", "describe_photo", "describe_photos", "distill_paper", "distill_paper_async",
     "distill_pending", "distill_repo_docs", "embed_catalog_query",
     "evaluate_capability", "fetch_paper", "fetch_papers_batch", "index_blob_catalog",
     "ingest_file", "ingest_file_async", "ingest_from_artifact", "ingest_github",
@@ -557,7 +558,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     """Attach native bus handlers on top of the MCP bridge."""
     original_register_skills = agent.register_skills
     ocr = getattr(pipeline, "ocr", None)
-    photos = None
+    photos = triage = None
     store = None
     if hasattr(agent, "request"):
         async def request_store(**kwargs):
@@ -567,9 +568,16 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         pipeline._origin_store = store
         if ocr is not None:
             ocr.store = store
-        photos = PhotoDescriber(store, caller=getattr(agent, "agent_id", "researcher-primary"),
-                                config=getattr(pipeline, "config", None))
-
+        caller = getattr(agent, "agent_id", "researcher-primary")
+        config = getattr(pipeline, "config", None)
+        photos = PhotoDescriber(store, caller=caller, config=config)
+        triage = BlobClassifier(store, caller=caller, config=config)
+    rotation_option = {"type": "integer", "enum": [0, 90, 180, 270], "default": 0,
+                       "description": "Clockwise degrees after EXIF orientation."}
+    triage_options = {
+        "model": {"type": "string", "description": "Override the configured local vision model."},
+        "force": {"type": "boolean", "default": False, "description": "Reclassify even if already cached."},
+    }
     photo_options = {
         "prompt_profile": {"type": "string", "enum": ["historical", "general"], "default": "historical"},
         "model": {"type": "string", "description": "Override the configured local vision model."},
@@ -711,6 +719,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     **stored_ocr_args,
                     "page_no": {"type": "integer"},
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
+                    "rotation": rotation_option,
                 },
             ),
             Skill(
@@ -725,19 +734,32 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                     **stored_ocr_args,
                     "mode": {"type": "string", "enum": ["text", "table", "formula"], "default": "text"},
                     "start_page": {"type": "integer", "minimum": 1, "default": 1},
+                    "rotation": rotation_option,
                 },
             ),
             Skill(
                 "describe_photo",
                 "Describe one Store image blob as inferred leads, never identities. Stores a cited "
                 "description and reads visible inscriptions using local OCR. Reuses the saved recipe if present.",
-                {"blob_id": {"type": "string", "required": True}, **photo_options},
+                {"blob_id": {"type": "string", "required": True}, **photo_options, "rotation": rotation_option},
             ),
             Skill(
                 "describe_photos",
                 "Sequentially describe Store blobs. Provide exactly one of blob_ids or collection "
                 "(a Store registration metadata value). Resumes from saved descriptions and returns per-blob status.",
                 {"blob_ids": {"type": "list"}, "collection": {"type": "string"}, **photo_options},
+            ),
+            Skill(
+                "classify_blob",
+                "Classify one Store image and recommend rotation, OCR or photo description. Reuses saved labels.",
+                {"blob_id": {"type": "string", "required": True}, **triage_options},
+            ),
+            Skill(
+                "classify_blobs",
+                "Sequentially classify Store images and summarize labels and recommended steps. "
+                "Provide blob_ids or filter by project, collection, or both.",
+                {"blob_ids": {"type": "list"}, "project": {"type": "string"}, "collection": {"type": "string"},
+                 **triage_options},
             ),
             Skill(
                 "ingest_file_async",
@@ -1037,7 +1059,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"error": "mode must be a string"}
         try:
             return await ocr.ocr_page(
-                path=path, image_base64=image, page_no=args.get("page_no"), mode=mode,
+                path=path, image_base64=image, page_no=args.get("page_no"), mode=mode, rotation=args.get("rotation", 0),
                 **{key: args.get(key) for key in stored_ocr_args},
             )
         except (ValueError, OCRError, PermissionError) as exc:
@@ -1056,7 +1078,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"error": "mode must be a string"}
         try:
             return await ocr.ocr_document(
-                path=path, mode=mode, start_page=args.get("start_page", 1),
+                path=path, mode=mode, start_page=args.get("start_page", 1), rotation=args.get("rotation", 0),
                 **{key: args.get(key) for key in stored_ocr_args},
             )
         except (ValueError, OCRError, PermissionError) as exc:
@@ -1068,7 +1090,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
         if photos is None:
             return {"error": "Photo description requires a researcher bus connection"}
         try:
-            return await photos.describe_photo(args.get("blob_id"), args.get("prompt_profile"), args.get("model"))
+            return await photos.describe_photo(
+                args.get("blob_id"), args.get("prompt_profile"), args.get("model"), rotation=args.get("rotation", 0),
+            )
         except (OCRError, DispatchError, ValueError) as exc:
             return {"error": str(exc)}
 
@@ -1077,6 +1101,25 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return {"error": "Photo description requires a researcher bus connection"}
         try:
             return await photos.describe_photos(**{key: args.get(key) for key in ("blob_ids", "collection", *photo_options)})
+        except (OCRError, DispatchError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    async def handle_classify_blob(self, args):
+        if triage is None:
+            return {"error": "Image triage requires a researcher bus connection"}
+        try:
+            return await triage.classify_blob(args.get("blob_id"), args.get("model"), args.get("force", False))
+        except (OCRError, DispatchError, ValueError) as exc:
+            return {"error": str(exc)}
+
+    async def handle_classify_blobs(self, args):
+        if triage is None:
+            return {"error": "Image triage requires a researcher bus connection"}
+        try:
+            return await triage.classify_blobs(
+                blob_ids=args.get("blob_ids"), project=args.get("project"), collection=args.get("collection"),
+                model=args.get("model"), force=args.get("force", False),
+            )
         except (OCRError, DispatchError, ValueError) as exc:
             return {"error": str(exc)}
 
@@ -2106,6 +2149,8 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     agent._handlers["ocr_document"] = MethodType(handle_ocr_document, agent)
     agent._handlers["describe_photo"] = MethodType(handle_describe_photo, agent)
     agent._handlers["describe_photos"] = MethodType(handle_describe_photos, agent)
+    agent._handlers["classify_blob"] = MethodType(handle_classify_blob, agent)
+    agent._handlers["classify_blobs"] = MethodType(handle_classify_blobs, agent)
     agent._handlers["ingest_from_artifact"] = MethodType(handle_ingest_from_artifact, agent)
     agent._handlers["ask_librarian"] = MethodType(handle_ask_librarian, agent)
     agent._handlers["ingest_url_with_body"] = MethodType(handle_ingest_url_with_body, agent)

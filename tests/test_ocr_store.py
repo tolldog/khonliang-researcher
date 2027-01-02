@@ -143,6 +143,40 @@ async def test_blob_page_verifies_and_publishes(tmp_path, scan, monkeypatch, inf
 
 
 @pytest.mark.asyncio
+async def test_rotation_preserves_legacy_key_and_separates_store_extraction(tmp_path, scan, monkeypatch, inference):
+    store = FakeStore(scan())
+    pages = {}
+
+    async def request(**kwargs):
+        if version := kwargs["args"].get("extractor_version"):
+            store.pages = pages.setdefault(version, {})
+        return await FakeStore.request(store, **kwargs)
+
+    monkeypatch.setattr(store, "request", request)
+    service = OCR(cache_dir=tmp_path / "cache", dpi=72)
+    agent = agent_with_store(service, store, monkeypatch)
+    selector = {"blob_id": store.blob_id, "page_no": 1}
+    with fitz.open(store.path) as pdf:
+        png = ocr_module._render(pdf[0], 72)
+    legacy_key = hashlib.sha256(
+        f"{hashlib.sha256(png).hexdigest()}\0{service.model}\0{PROMPT_VERSION}\0text".encode(),
+    ).hexdigest()
+    assert service._cache_key(png, "text", 0) == legacy_key
+    assert service._cache_key(png, "text", 90) != legacy_key
+
+    first = await agent._handlers["ocr_page"](selector)
+    zero = await agent._handlers["ocr_page"]({**selector, "rotation": 0})
+    turned = await agent._handlers["ocr_page"]({**selector, "rotation": 90})
+    batch = await agent._handlers["ocr_document"]({"blob_id": store.blob_id, "rotation": 90})
+    assert list(pages) == [f"q8_0:{PROMPT_VERSION}", f"q8_0:{PROMPT_VERSION}:rotation=90"]
+    assert first["text"] == zero["text"] and zero["cached"]
+    assert first["page_size"] == zero["page_size"] == {"width": 200, "height": 150, "unit": "px"}
+    assert not turned["cached"]
+    assert batch["pages"][0]["cached"]
+    assert turned["page_size"] == batch["pages"][0]["page_size"] == {"width": 150, "height": 200, "unit": "px"}
+    assert inference == ["text", "text"]
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
 async def test_private_blob_ocr_gates_cached_text(tmp_path, scan, monkeypatch, inference, origin):
     store = FakeStore(scan())

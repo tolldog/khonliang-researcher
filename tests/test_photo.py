@@ -171,6 +171,29 @@ async def test_reviewable_leads_publish_separately_and_resume(backend):
 
 
 @pytest.mark.asyncio
+async def test_rotation_keeps_legacy_recipe_at_zero_and_rotates_preview(backend):
+    store, calls, _, _, service = backend
+    recipe = hashlib.sha256(dumps([
+        photo._PHOTO_RECIPE_VERSION, "blob_a", "gemma4:12b", "historical:5", "yxyx", 8192, "private",
+    ]).encode()).hexdigest()[:24]
+    legacy_id = "photo_" + hashlib.sha256(f"synthetic\0{recipe}".encode()).hexdigest()[:32]
+    original = await service.describe_photo("blob_a")
+    zero = await service.describe_photo("blob_a", rotation=0)
+    rotated = await service.describe_photo("blob_a", rotation=90)
+
+    assert original["artifacts"][0]["artifact_id"] == zero["artifacts"][0]["artifact_id"] == legacy_id
+    assert zero["status"] == "skipped" and zero["prose"] == original["prose"]
+    assert rotated["artifacts"][0]["artifact_id"] != legacy_id
+    assert len(calls) == 2
+    encoded = calls[1]["messages"][0]["images"][0]
+    with Image.open(io.BytesIO(base64.b64decode(encoded))) as preview:
+        assert preview.size == (320, 500)
+        assert preview.getpixel((208, 57))[0] < 20  # source mark at (57, 111) turned clockwise
+        assert preview.getpixel((111, 443))[0] > 240
+    assert len(store.artifacts) == 2
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fault", ["identity", "interval", "confidence"])
 async def test_rejects_invalid_structured_output_without_publishing(backend, fault):
     store, _, output, _, service = backend
