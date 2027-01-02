@@ -21,7 +21,7 @@ def vision_output():
                         "setting": "painted backdrop", "objects": ["chair"]},
         "photo_format": {"format": "cabinet_card", "confidence": 0.9},
         "era_estimate": {"from_year": 1880, "to_year": 1905, "confidence": 0.9, "cues": ["mount"]},
-        "text_regions": [], "studio": {"name": None, "city": None},
+        "text_regions": [],
     }
 
 
@@ -82,19 +82,33 @@ def backend(tmp_path, monkeypatch):
         assert json["mode"] == "sync" and json["queue"] == "default"
         assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local"]}
         assert json["options"]["temperature"] == 0
-        image = json["messages"][-1]["images"][0]
-        with Image.open(io.BytesIO(base64.b64decode(image))) as sent:
-            sent.load()
+        role = json["metadata"]["role"]
+        if role != "describe_photo_studio":
+            image = json["messages"][-1]["images"][0]
+            with Image.open(io.BytesIO(base64.b64decode(image))) as sent:
+                sent.load()
         calls.append(json)
         response = Response()
-        if json["metadata"]["role"] == "describe_photo":
+        if role == "describe_photo":
             assert json["format"]["additionalProperties"] is False
             result = {"text": dumps(output)}
+        elif role == "describe_photo_studio":
+            result = {"text": dumps(tokens.get("studio", {"name": None, "city": None, "address": None}))}
+            if tokens.get("truncate_studio"):
+                result["stop_reason"] = "length"
         else:
             assert json["model"] == "glm-ocr:q8_0" and json["logprobs"] and json["top_logprobs"] > 0
             assert json["timeout_s"] == 40 and session.timeout.total > json["timeout_s"]
             answer = tokens.get("answer", "Example Studio, Testville")
             result = {"text": answer, "logprobs": [{"token": answer, "logprob": tokens["logprob"]}]}
+            if tokens.pop("truncate_next", False):
+                result["stop_reason"] = "length"
+            if remaining := tokens.get("repeat_remaining", 0):
+                tokens["repeat_remaining"] = remaining - 1
+                response.status = 502
+                response.body = {"error": {"code": "dispatcher.engine_error", "message": "token repeat limit hit"}}
+                yield response
+                return
         response.body = {"locality": "gpu_local", "result": result}
         yield response
 
@@ -175,27 +189,48 @@ async def test_rejects_invalid_structured_output_without_publishing(backend, fau
 async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
     _, calls, output, tokens, service = backend
     output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
-    output["studio"] = {"name": "Example Studio", "city": "Different City"}
+    tokens["answer"] = "Éxample Studio, ½ King\nSt.\nTESTVILLE\u0301"
+    tokens["studio"] = {"name": "Example Studio", "city": "testville", "address": "½ king st."}
     result = await service.describe_photo("blob_a")
     inscription, = result["inscriptions"]
-    assert inscription["text"] == "Example Studio, Testville"
+    assert inscription["text"] == "Éxample Studio, ½ King\nSt.\nTESTVILLE\u0301"
     assert inscription["box"] == [90, 320, 350, 455]
     assert inscription["confidence"] > 0.99 and inscription["inferred"]
     assert not result["needs_review"] and not inscription["needs_review"]
-    assert result["studio"] == {"name": "Example Studio", "city": None, "inferred": True}
-    assert [request["metadata"]["role"] for request in calls] == ["describe_photo", "describe_photo_inscription"]
+    assert result["studio"] == {
+        "name": "Éxample Studio", "city": "TESTVILLE\u0301", "address": "½ King\nSt.",
+        "inferred": True, "needs_review": False, "provenance": "imprint_ocr",
+    }
+    assert "Studio imprint: Éxample Studio, TESTVILLE\u0301, ½ King\nSt." in result["prose"]
     assert "[top, left, bottom, right]" in calls[0]["messages"][0]["content"]
 
     output["text_regions"][0]["kind"] = "handwriting"
     result = await service.describe_photo("blob_b")
     assert result["needs_review"] and result["inscriptions"][0]["needs_review"]
-    assert result["studio"]["name"] is None
-
+    assert result["studio"]["name"] is None and result["studio"]["provenance"] is None
+    tokens["studio"] = {"name": "Example Studio", "city": "Test", "address": "2 King St."}
     tokens["logprob"] = -0.5
     # A changed crop avoids the existing cached OCR record.
     output["text_regions"] = [{"box": [310, 70, 450, 360], "kind": "studio_imprint"}]
     result = await service.describe_photo("blob_c")
     assert result["inscriptions"][0]["confidence"] < 0.7 and result["needs_review"]
+    assert result["studio"]["name"] == "Éxample Studio" and result["studio"]["needs_review"]
+    assert result["studio"]["city"] is None and result["studio"]["address"] is None
+
+
+@pytest.mark.asyncio
+async def test_truncated_studio_attribution_keeps_imprint_text(backend):
+    _, _, output, tokens, service = backend
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
+    tokens.update(studio={"name": "Example Studio", "city": "Testville", "address": None}, truncate_studio=True)
+
+    result = await service.describe_photo("blob_a")
+
+    assert result["inscriptions"][0]["text"] == "Example Studio, Testville"
+    assert result["studio"]["name"] is None and result["studio"]["provenance"] is None
+    assert result["studio"]["needs_review"]
+    assert result["studio"]["review_reason"] == "Studio attribution did not finish."
+    assert result["needs_review"] and result["status"] == "created"
 
 
 @pytest.mark.asyncio
@@ -216,6 +251,7 @@ async def test_box_order_override_updates_prompt_and_bypasses_a_saved_recipe(bac
     old = await original.describe_photo("blob_a")
     service = photo.PhotoDescriber(OCRStore(store.request), config={
         "photo_description": {"timeout_s": 40, "box_order": {"gemma4:12b": "xyxy"}},
+        "model_num_ctx": {"gemma4:12b": 12288},
         "ocr": {"enabled": True, "cache_dir": tmp_path / "ocr"},
     })
     output["text_regions"][0]["box"] = [90, 320, 350, 455]
@@ -223,7 +259,41 @@ async def test_box_order_override_updates_prompt_and_bypasses_a_saved_recipe(bac
     assert result["status"] == "created"
     assert result["artifacts"][0]["artifact_id"] != old["artifacts"][0]["artifact_id"]
     assert result["inscriptions"][0]["box"] == [90, 320, 350, 455]
-    assert "[left, top, right, bottom]" in calls[-1]["messages"][0]["content"]
+    first, second = (call for call in calls if call["metadata"]["role"] == "describe_photo")
+    assert "[left, top, right, bottom]" in second["messages"][0]["content"]
+    assert first["options"]["num_ctx"] == 8192 and second["options"]["num_ctx"] == 12288
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["truncated", "repeat_limit"])
+async def test_runaway_inscription_keeps_the_photo_and_other_text(backend, failure):
+    store, calls, output, tokens, service = backend
+    with Image.open(store.path) as image:
+        draw = ImageDraw.Draw(image)
+        for top in (108, 122, 136, 150):
+            for left in range(275, 370, 9):
+                draw.rectangle((left, top, left + 4, top + 7), fill="black")
+        image.save(store.path)
+    output["text_regions"] = [
+        {"kind": "handwriting", "box": [300, 90, 470, 320]},
+        {"kind": "studio_imprint", "box": [275, 500, 570, 810]},
+    ]
+    if failure == "truncated":
+        tokens["truncate_next"] = True
+    else:
+        tokens["repeat_remaining"] = 2
+
+    result = await service.describe_photo("blob_a")
+
+    first, second = result["inscriptions"]
+    assert first["text"] is None and first["needs_review"]
+    assert first["review_reason"] == "OCR runaway/truncated"
+    assert second["text"] == "Example Studio, Testville"
+    assert result["needs_review"] and result["description"]["people_count"] == 2
+    assert result["status"] == "created"
+    budgets = [call["options"]["num_predict"] for call in calls
+               if call["metadata"]["role"] == "describe_photo_inscription"]
+    assert 0 < budgets[0] < budgets[-1] <= 512
 
 
 def test_margin_finds_address_separate_from_the_logo():

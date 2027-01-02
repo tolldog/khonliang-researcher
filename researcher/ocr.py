@@ -111,6 +111,10 @@ class _OCRRepeatLimit(OCRError):
     """Generation hit the inference engine's repeated-token guard."""
 
 
+class _OCRTruncated(OCRError):
+    """Generation hit its output token limit without finishing."""
+
+
 class OCRStore:
     """Raw Store skill requests, with the bus and skill envelopes unwrapped."""
 
@@ -1200,22 +1204,29 @@ class OCR:
             if exc.repeat_limit:
                 raise _OCRRepeatLimit("OCR backend reached the token repeat limit") from None
             if exc.stop_reason == "length":
-                raise OCRError("OCR backend truncated its transcription") from None
+                raise _OCRTruncated("OCR backend truncated its transcription") from None
             if exc.status is not None:
                 raise _OCRBackendUnavailable(f"OCR backend returned HTTP {exc.status}") from None
             raise _OCRBackendUnavailable(str(exc)) from None
         tokens = result.get("logprobs")
         return result["text"], tokens if isinstance(tokens, list) else None
 
-    async def _generate(self, session: aiohttp.ClientSession, image: str, mode: Mode) -> tuple[str, list | None]:
+    def _generation_options(self, size: dict) -> dict | None:
+        return None
+
+    async def _generate(
+        self, session: aiohttp.ClientSession, image: str, mode: Mode, *, options: dict | None = None,
+    ) -> tuple[str, list | None]:
         messages = [{"role": "user", "content": PROMPTS[mode], "images": [image]}]
         try:
-            return await self._generate_tile(session, messages)
+            return await self._generate_tile(session, messages, options=options)
         except _OCRRepeatLimit:
             try:
-                return await self._generate_tile(session, messages, options={"repeat_penalty": 1.1})
-            except _OCRBackendUnavailable:
+                return await self._generate_tile(session, messages, options={**(options or {}), "repeat_penalty": 1.1})
+            except (_OCRBackendUnavailable, _OCRTruncated):
                 raise
+            except _OCRRepeatLimit as exc:
+                raise _OCRRepeatLimit(f"OCR retry after token repeat limit failed: {exc}") from None
             except OCRError as exc:
                 raise OCRError(f"OCR retry after token repeat limit failed: {exc}") from None
 
@@ -1255,10 +1266,14 @@ class OCR:
             if tiles:
                 # Leave time to receive the response after the dispatch deadline.
                 timeout = aiohttp.ClientTimeout(total=self.timeout_s + 5)
+                options = self._generation_options(size)
                 previous_tile_has_text = margin_heading = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     for tile in tiles:
-                        text, logprobs = await self._generate(session, tile.encoded, mode)
+                        if options is None:
+                            text, logprobs = await self._generate(session, tile.encoded, mode)
+                        else:
+                            text, logprobs = await self._generate(session, tile.encoded, mode, options=options)
                         previous = parts[-1] if tile.overlaps and previous_tile_has_text else ""
                         start, end, previous_tile_has_text = _tile_span(previous, text)
                         if start >= end:
