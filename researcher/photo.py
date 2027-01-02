@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import io
 import json
@@ -21,7 +20,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from researcher.dispatch import DispatchError, submit_local_chat
 from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import (
-    OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRBackendUnavailable, _OCRRepeatLimit,
+    OCR, OCRError, OCRStore, _MAX_PIXELS, _encode_local_jpeg,
     _ollama_slot, _runs, _tiles, _verified_bytes,
 )
 
@@ -120,32 +119,19 @@ _VISION_SCHEMA = _Vision.model_json_schema()
 
 
 class _LocalInscriptionOCR(OCR):
-    """Keep OCR's scoring, cache and repeat retry; fence photo crops on the same local queue."""
+    """Recognize already-isolated photo inscriptions without splitting them again."""
+
+    _dispatch_role = "describe_photo_inscription"
 
     def __init__(self, caller: str, config: dict, dispatch_timeout_s: float):
-        options = {key: value for key, value in config.items() if key not in {"enabled", "url", "timeout_s"}}
+        options = {key: value for key, value in config.items() if key not in {"enabled", "timeout_s"}}
         options["cache_dir"] = Path(options.get("cache_dir", "data/ocr")) / "photo-inscriptions-v2"
-        # OCR applies this aiohttp deadline per request (one tile or a retry),
-        # not to the entire session. Dispatcher time already includes queue wait.
-        super().__init__(timeout_s=dispatch_timeout_s + 5, **options)
-        self.caller = caller
-        self.dispatch_timeout_s = dispatch_timeout_s
+        super().__init__(caller=caller, timeout_s=dispatch_timeout_s, **options)
 
     def _recognition_tiles(self, image: bytes, mode):
-        return _tiles(image, mode, single_tile=True, encode=_encode_local_jpeg)
-
-    async def _generate_tile(self, session: aiohttp.ClientSession, payload: dict) -> tuple[str, list | None]:
-        try:
-            result = await submit_local_chat(
-                session, caller=self.caller, role="describe_photo_inscription", model=payload["model"],
-                messages=[{"role": "user", "content": payload["prompt"], "images": payload["images"]}],
-                timeout_s=self.dispatch_timeout_s, options=payload["options"], top_logprobs=payload["top_logprobs"],
-            )
-        except DispatchError as exc:
-            if exc.repeat_limit:
-                raise _OCRRepeatLimit("OCR backend reached the token repeat limit") from None
-            raise _OCRBackendUnavailable(str(exc)) from None
-        return result["text"], result.get("logprobs")
+        return _tiles(
+            image, mode, single_tile=True, max_tile_bytes=self._max_tile_bytes, encode=_encode_local_jpeg,
+        )
 
 
 def _oriented_photo(data: bytes) -> Image.Image:
@@ -158,26 +144,6 @@ def _oriented_photo(data: bytes) -> Image.Image:
             rgb.paste(photo, mask=photo.getchannel("A"))
             return rgb
         return ImageOps.exif_transpose(source).convert("RGB")
-
-
-def _encode_local_jpeg(image: Image.Image) -> str:
-    # /v1/submit caps its JSON body at 1 MiB. Leave room for base64 and
-    # the request schema so detailed crops don't fail before inference.
-    with io.BytesIO() as encoded:
-        for quality in (90, 75, 60):
-            encoded.seek(0)
-            encoded.truncate()
-            image.save(encoded, "JPEG", quality=quality)
-            if encoded.tell() <= 700_000:
-                return base64.b64encode(encoded.getbuffer()).decode("ascii")
-        preview = image.copy()
-        preview.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
-        encoded.seek(0)
-        encoded.truncate()
-        preview.save(encoded, "JPEG", quality=60)
-        if encoded.tell() > 700_000:
-            raise OCRError("Photo image exceeds the local dispatcher request limit")
-        return base64.b64encode(encoded.getbuffer()).decode("ascii")
 
 
 def _encode_preview(photo: Image.Image) -> str:

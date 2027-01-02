@@ -8,9 +8,14 @@ SUBMIT_URL = "http://127.0.0.1:8790/v1/submit"
 
 
 class DispatchError(RuntimeError):
-    def __init__(self, message: str, *, repeat_limit: bool = False):
+    def __init__(
+        self, message: str, *, status: int | None = None,
+        repeat_limit: bool = False, stop_reason: str | None = None,
+    ):
         super().__init__(message)
+        self.status = status
         self.repeat_limit = repeat_limit
+        self.stop_reason = stop_reason
 
 
 async def submit_local_chat(
@@ -35,9 +40,15 @@ async def submit_local_chat(
                     body = await response.json()
                 except (aiohttp.ContentTypeError, ValueError):
                     body = None
+                error = body.get("error") if isinstance(body, dict) else None
+                detail = (
+                    error.get("message") if isinstance(error, dict)
+                    and error.get("code") == "dispatcher.engine_error" else None
+                )
                 raise DispatchError(
                     f"Local dispatcher returned HTTP {response.status}",
-                    repeat_limit="repeat limit" in str(body).lower(),
+                    status=response.status,
+                    repeat_limit=isinstance(detail, str) and "repeat limit" in detail.lower(),
                 )
             body = await response.json()
     except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
@@ -47,6 +58,6 @@ async def submit_local_chat(
     result = body.get("result")
     if not isinstance(result, dict) or not isinstance(result.get("text"), str):
         raise DispatchError("Local dispatcher did not return text")
-    if result.get("stop_reason") in {"length", "cancelled"}:
-        raise DispatchError("Local dispatcher did not complete generation")
+    if (stop_reason := result.get("stop_reason")) in {"length", "cancelled"}:
+        raise DispatchError("Local dispatcher did not complete generation", stop_reason=stop_reason)
     return result

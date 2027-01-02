@@ -63,13 +63,13 @@ ollama_url: http://localhost:11435
 # Omit to disable fallback; dispatcher HTTP errors do not trigger it.
 ollama_fallback_url: http://localhost:11434
 
-# Local OCR for bus skills and sparse PDF pages. No direct Ollama fallback.
+# Local OCR for bus skills and sparse PDF pages via dispatcher /v1/submit.
 ocr:
   enabled: false
-  url: http://127.0.0.1:11435
   model: glm-ocr:q8_0
   dpi: 150
-  timeout_s: 180  # per Ollama request, including dispatcher wait and model load
+  timeout_s: 180  # per tile attempt, including dispatcher wait and model load
+  max_submit_bytes: 1048576  # OCR request body budget; do not exceed the dispatcher limit
   max_pages: 20  # per document chunk; max sparse pages attempted per ingest
   cache_dir: data/ocr
   text_threshold: 32  # native alphanumeric characters needed to skip OCR

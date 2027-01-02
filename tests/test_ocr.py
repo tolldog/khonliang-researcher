@@ -5,6 +5,7 @@ import json
 import math
 from collections import deque
 from pathlib import Path
+from random import Random
 from types import MethodType, SimpleNamespace
 
 import fitz
@@ -14,7 +15,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR, _Tile, _tiles
+from researcher.ocr import OCR, OCRError, _OCRBackendUnavailable, _Tile, _tiles
 
 
 class Reply:
@@ -39,12 +40,13 @@ class Reply:
         assert self.status == 200
 
 
-class FakeOllama:
+class FakeDispatcher:
     def __init__(self, monkeypatch):
         self.calls = []
         self.answer = lambda _: "Recognized original text"
         self.pdf = None
         self.status = 200
+        self.locality = "gpu_local"
         self.replies = deque()
         self.options = []
         monkeypatch.setattr("researcher.ocr.aiohttp.ClientSession", self.session)
@@ -59,19 +61,26 @@ class FakeOllama:
         pass
 
     def post(self, url, *, json, allow_redirects):
-        assert url == "http://127.0.0.1:11435/api/generate"
+        assert url == "http://127.0.0.1:8790/v1/submit"
         assert not allow_redirects
-        assert json["stream"] is False and json["options"]["temperature"] == 0
+        assert json["mode"] == "sync" and json["options"]["temperature"] == 0
+        assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local"]}
         assert json["logprobs"] is True and json["top_logprobs"] == 6
-        assert len(json["images"]) == 1
+        message, = json["messages"]
+        assert message["role"] == "user"
+        encoded, = message["images"]
         self.options.append(json["options"])
-        data = base64.b64decode(json["images"][0], validate=True)
+        data = base64.b64decode(encoded, validate=True)
         with Image.open(io.BytesIO(data)) as image:
-            self.calls.append((json["model"], json["prompt"], image.size))
+            self.calls.append((json["model"], message["content"], image.size))
             if self.replies:
-                return self.replies.popleft()
-            answer = self.answer(image)
-            return Reply({"response": answer} if isinstance(answer, str) else answer, status=self.status)
+                reply = self.replies.popleft()
+            else:
+                answer = self.answer(image)
+                reply = Reply({"text": answer} if isinstance(answer, str) else answer, status=self.status)
+            if reply.status != 200:
+                return reply
+            return Reply({"locality": self.locality, "result": reply.data})
 
     def get(self, url, **_):
         assert url == "https://example.test/scan.pdf"
@@ -81,7 +90,7 @@ class FakeOllama:
 
 @pytest.fixture
 def backend(monkeypatch):
-    return FakeOllama(monkeypatch)
+    return FakeDispatcher(monkeypatch)
 
 
 def page_image(*, irregular=False, layout=False, ruling=""):
@@ -242,7 +251,7 @@ async def test_ocr_finds_close_margin_notes_without_a_page_height_gap(tmp_path, 
         _, rows = tile.point(lambda px: 255 if px < 125 else 0).getprojection()
         assert any(rows[10:24]) and any(rows[-24:-10])
         return {
-            "response": "No. 496\n$35",
+            "text": "No. 496\n$35",
             "logprobs": [_token("No. ", 0.999), _token("496", 0.52), _token("\n$35", 0.999)],
         }
 
@@ -465,7 +474,7 @@ async def test_token_confidence_overrides_geometry_and_uses_configured_review_th
     text = "  Aster Jon\n"
     scores = [_token("  Aster", 0.95), _token(" ", 0.001), _token("J", 0.52, "J", "R", "D", "G", "B", "M"),
               _token("on", 0.75), _token("\n", 0.01)]
-    backend.replies.extend([Reply({"response": text, "logprobs": scores}) for _ in range(2)])
+    backend.replies.extend([Reply({"text": text, "logprobs": scores}) for _ in range(2)])
     encoded = base64.b64encode(page_image(irregular=True)).decode()
     service = OCR(cache_dir=tmp_path / "cache")
     report = await service.ocr_page(image_base64=encoded)
@@ -486,7 +495,7 @@ async def test_token_confidence_overrides_geometry_and_uses_configured_review_th
 
 @pytest.mark.asyncio
 async def test_calibrated_mean_threshold_flags_blurry_page_without_low_words(tmp_path, backend):
-    backend.replies.append(Reply({"response": "Legible", "logprobs": [_token("Legible", 0.972)]}))
+    backend.replies.append(Reply({"text": "Legible", "logprobs": [_token("Legible", 0.972)]}))
     encoded = base64.b64encode(page_image()).decode()
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
     assert result["confidence"] == pytest.approx(0.972)
@@ -497,7 +506,7 @@ async def test_calibrated_mean_threshold_flags_blurry_page_without_low_words(tmp
 @pytest.mark.asyncio
 async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, backend):
     scores = [_token("unclear", 0.55)] + [_token(" certainty", 0.999)] * 25 + [_token(" !", 0.999)] * 10
-    payload = {"response": "".join(score["token"] for score in scores), "logprobs": scores}
+    payload = {"text": "".join(score["token"] for score in scores), "logprobs": scores}
     backend.replies.extend([Reply(payload), Reply(payload)])
     encoded = base64.b64encode(page_image()).decode()
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
@@ -514,22 +523,22 @@ async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, back
 @pytest.mark.asyncio
 async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path, backend, monkeypatch):
     encoded = base64.b64encode(page_image()).decode()
-    monkeypatch.setattr("researcher.ocr._tiles", lambda *_: (
+    monkeypatch.setattr("researcher.ocr._tiles", lambda *_, **_kwargs: (
         [_Tile(encoded, False), _Tile(encoded, True), _Tile(encoded, False)], {"unit": "px"}, "printed",
     ))
     backend.replies.extend([
         Reply({
-            "response": "  ```markdown\nÉdition\nshared\n```",
+            "text": "  ```markdown\nÉdition\nshared\n```",
             "logprobs": [_token("  ```markdown\n", 0.01), _token("�", 0.9, bytes=[195]),
                          _token("�", 0.8, bytes=[137]), _token("dition", 0.95),
                          _token("\nshared\n", 0.9), _token("```", 0.01)],
         }),
         Reply({
-            "response": " shared\n  Aster Jon\n",
+            "text": " shared\n  Aster Jon\n",
             "logprobs": [_token(" shared\n", 0.01), _token("  Aster", 0.95),
                          _token(" Jon", 0.5, " Ron"), _token("\n", 0.01)],
         }),
-        Reply({"response": " unscored "}),
+        Reply({"text": " unscored "}),
     ])
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
     expected = "Édition\nshared\n\nAster Jon\n\nunscored"
@@ -546,7 +555,7 @@ async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path
 async def test_word_report_bounds_preserve_full_offsets(tmp_path, backend):
     long_word = "x" * 70
     scores = [_token(long_word, 0.4, "y" * 80)] + [_token(" short", 0.4)] * 55
-    backend.replies.append(Reply({"response": long_word + " short" * 55, "logprobs": scores}))
+    backend.replies.append(Reply({"text": long_word + " short" * 55, "logprobs": scores}))
     encoded = base64.b64encode(page_image()).decode()
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
     words = result["low_confidence_words"]
@@ -561,13 +570,51 @@ async def test_word_report_bounds_preserve_full_offsets(tmp_path, backend):
 @pytest.mark.asyncio
 async def test_repeat_limit_retries_tile_with_penalty(tmp_path, backend):
     backend.replies.extend([
-        Reply({"error": "prediction aborted, token repeat limit reached"}, 500),
-        Reply({"response": "Recovered", "logprobs": [_token("Recovered", 0.99)]}),
+        Reply({"error": {
+            "code": "dispatcher.engine_error", "message": "prediction aborted, token repeat limit reached",
+            "details": {"engine_status": 500},
+        }}, 502),
+        Reply({"text": "Recovered", "logprobs": [_token("Recovered", 0.99)]}),
     ])
     encoded = base64.b64encode(page_image()).decode()
     result = await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
     assert result["text"] == "Recovered" and result["confidence"] == pytest.approx(0.99)
     assert backend.options == [{"temperature": 0}, {"temperature": 0, "repeat_penalty": 1.1}]
+
+
+@pytest.mark.asyncio
+async def test_truncated_dispatch_tile_is_not_returned_as_a_transcription(tmp_path, backend):
+    backend.replies.append(Reply({"text": "Partial", "stop_reason": "length"}))
+    encoded = base64.b64encode(page_image()).decode()
+    with pytest.raises(OCRError, match="truncated"):
+        await OCR(cache_dir=tmp_path / "cache").ocr_page(image_base64=encoded)
+    assert backend.options == [{"temperature": 0}]
+
+
+@pytest.mark.asyncio
+async def test_nonlocal_dispatch_reply_is_rejected(tmp_path, backend):
+    backend.locality = "gpu_remote"
+    service = OCR(cache_dir=tmp_path / "cache")
+    with pytest.raises(_OCRBackendUnavailable, match="did not attest a local execution"):
+        await service.ocr_page(image_base64=base64.b64encode(page_image()).decode())
+
+
+@pytest.mark.parametrize("budget_mib, image_format", [(None, "JPEG"), (4, "PNG")])
+def test_dense_tiles_fit_dispatcher_budget_without_shrinking(budget_mib, image_format):
+    width, height = 1560, 880
+    noise = Random(42).randbytes(width * height)
+    image = Image.frombytes("L", (width, height), noise)
+    source = io.BytesIO()
+    image.save(source, "PNG")
+    options = {"enabled": True}
+    if budget_mib is not None:
+        options["max_submit_bytes"] = budget_mib * 1024 * 1024
+    service = OCR.from_config({"ocr": options})
+    (tile,), _, _ = service._recognition_tiles(source.getvalue(), "table")
+    assert len(tile.encoded) + 2048 < (budget_mib or 1) * 1024 * 1024
+    with Image.open(io.BytesIO(base64.b64decode(tile.encoded))) as sent:
+        assert sent.format == image_format
+        assert sent.width >= width and sent.height >= height
 
 
 @pytest.mark.asyncio
@@ -720,6 +767,12 @@ async def test_concurrent_identical_pages_share_one_inference(tmp_path, backend)
     assert first["text"] == second["text"] == "Recognized original text"
     assert first["cached"] != second["cached"]
     assert len(backend.calls) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_retired_ocr_url_names_the_key_to_remove(enabled):
+    with pytest.raises(ValueError, match=r"Remove ocr\.url from the configuration"):
+        OCR.from_config({"ocr": {"enabled": enabled, "url": "http://example.invalid"}})
 
 
 def test_malformed_string_roots_do_not_allow_the_filesystem():
