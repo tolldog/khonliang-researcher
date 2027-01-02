@@ -105,7 +105,9 @@ def agent_with_store(service, store, monkeypatch, entries=None):
     agent = SimpleNamespace(register_skills=lambda: [], _handlers={}, publish=publish)
     monkeypatch.setattr(agent, "request", store.request, raising=False)
     knowledge = SimpleNamespace(add=(entries if entries is not None else []).append)
-    _extend_with_native_handlers(agent, SimpleNamespace(ocr=service, knowledge=knowledge, config={}))
+    _extend_with_native_handlers(agent, SimpleNamespace(
+        ocr=service, knowledge=knowledge, config={}, sync_passages=lambda entry: None,
+    ))
     return agent
 
 
