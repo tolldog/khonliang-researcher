@@ -472,7 +472,7 @@ class ResearchPipeline:
         self.digest = digest
         self.pool = pool
         self.config = config or {}
-        self.ocr = OCR.from_config(self.config)
+        self.ocr = OCR.from_config(self.config, caller=caller)
         self.event_publisher: Callable[[str, dict[str, Any]], Awaitable[None]] | None = None
         # Per-paper distill ownership locks, in the shared knowledge DB so all
         # drainers (embedded worker + on-demand start_distillation + standalone

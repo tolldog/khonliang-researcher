@@ -45,8 +45,6 @@ async def evaluate(args: argparse.Namespace) -> int:
     if args.config:
         data = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
         options.update(data.get("ocr") or {})
-    if args.url:
-        options["url"] = args.url
     if args.model:
         options["model"] = args.model
     font = args.script_font or SCRIPT_FONT
@@ -86,7 +84,6 @@ async def evaluate(args: argparse.Namespace) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, help="Read the ocr block of a YAML config")
-    parser.add_argument("--url", help="Override the dispatcher base URL")
     parser.add_argument("--model", help="Override the Ollama model tag")
     parser.add_argument("--script-font", type=Path, help="Cursive/script .ttf or .otf file")
     parser.add_argument("--show-text", action="store_true", help="Show reference and OCR text")

@@ -1,4 +1,4 @@
-"""Local GLM-OCR via the dispatcher's native Ollama endpoint."""
+"""Local GLM-OCR via the dispatcher."""
 
 from __future__ import annotations
 
@@ -32,6 +32,8 @@ import httpx
 from PIL import Image, ImageChops, ImageOps
 from pymupdf import mupdf
 
+from researcher.dispatch import DispatchError, submit_local_chat
+
 Mode = Literal["text", "table", "formula"]
 PROMPTS = {
     "text": "Text Recognition:",
@@ -58,6 +60,8 @@ _OCR_FENCE = re.compile(
 )
 _OCR_MARKDOWN_WRAPPER = re.compile(r"<markdown>(?P<body>.*?)</markdown>", re.IGNORECASE | re.DOTALL)
 _MAX_PIXELS = 40_000_000
+# Allow room for base64 and the JSON envelope in the dispatcher's 1 MiB body limit.
+_MAX_TILE_BYTES = 700_000
 _OLLAMA_QUEUE: deque[tuple[Future, bool]] = deque()
 _OLLAMA_QUEUE_LOCK = threading.Lock()
 # PyMuPDF does not support simultaneous execution on different threads.
@@ -330,10 +334,30 @@ def _script_hint(masks: list[Image.Image]) -> str:
     return "printed"
 
 
+def _encode_local_jpeg(image: Image.Image) -> str:
+    with io.BytesIO() as encoded:
+        for quality in (90, 75, 60):
+            encoded.seek(0)
+            encoded.truncate()
+            image.save(encoded, "JPEG", quality=quality)
+            if encoded.tell() <= _MAX_TILE_BYTES:
+                return base64.b64encode(encoded.getbuffer()).decode("ascii")
+        preview = image.copy()
+        preview.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
+        encoded.seek(0)
+        encoded.truncate()
+        preview.save(encoded, "JPEG", quality=60)
+        if encoded.tell() > _MAX_TILE_BYTES:
+            raise OCRError("Image exceeds the local dispatcher request limit")
+        return base64.b64encode(encoded.getbuffer()).decode("ascii")
+
+
 def _encode_image(image: Image.Image) -> str:
-    buf = io.BytesIO()
-    image.save(buf, format="PNG")
-    return base64.b64encode(buf.getbuffer()).decode("ascii")
+    with io.BytesIO() as encoded:
+        image.save(encoded, format="PNG")
+        if encoded.tell() <= _MAX_TILE_BYTES:
+            return base64.b64encode(encoded.getbuffer()).decode("ascii")
+    return _encode_local_jpeg(image)
 
 
 _Box = tuple[int, int, int, int]
@@ -1070,8 +1094,10 @@ def _read_cache(path: Path) -> dict | None:
 class OCR:
     """One configured local OCR backend for the ingest paths and bus skills."""
 
+    _dispatch_role = "ocr"
+
     def __init__(
-        self, *, url: str = "http://127.0.0.1:11435", model: str = "glm-ocr:q8_0",
+        self, *, model: str = "glm-ocr:q8_0", caller: str = "researcher-primary",
         dpi: int = 150, timeout_s: float = 180, max_pages: int = 20,
         cache_dir: str | Path = "data/ocr", allowed_roots: list[str | Path] | None = None,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
@@ -1097,8 +1123,8 @@ class OCR:
             == (DEFAULT_REVIEW_THRESHOLD, DEFAULT_WORD_CONFIDENCE_THRESHOLD, DEFAULT_LOW_WORD_RATE_THRESHOLD)
             else f":review={self.review_threshold}:word={self.word_confidence_threshold}:rate={self.low_word_rate_threshold}"
         )
-        self.url = url.rstrip("/") + "/api/generate"
         self.model = model
+        self.caller = caller
         self.dpi = dpi
         self.timeout_s = timeout_s
         self.max_pages = max_pages
@@ -1120,11 +1146,14 @@ class OCR:
         return self.model, "latest"
 
     @classmethod
-    def from_config(cls, config: dict) -> OCR | None:
+    def from_config(cls, config: dict, *, caller: str | None = None) -> OCR | None:
         options = config.get("ocr")
         if not isinstance(options, dict) or not options.get("enabled", False):
             return None
-        return cls(**{key: value for key, value in options.items() if key != "enabled"})
+        return cls(
+            caller=caller or config.get("bus_agent_id") or "researcher-primary",
+            **{key: value for key, value in options.items() if key != "enabled"},
+        )
 
     def resolve_input(self, path: str | Path) -> Path:
         candidate = Path(path).expanduser()
@@ -1141,41 +1170,32 @@ class OCR:
             raise FileNotFoundError("OCR input must be an existing regular file")
         return resolved
 
-    async def _generate_tile(self, session: aiohttp.ClientSession, payload: dict) -> tuple[str, list | None]:
+    async def _generate_tile(
+        self, session: aiohttp.ClientSession, messages: list[dict], *, options: dict | None = None,
+    ) -> tuple[str, list | None]:
         try:
-            async with session.post(self.url, json=payload, allow_redirects=False) as response:
-                if response.status != 200:
-                    try:
-                        error = await response.json()
-                    except (aiohttp.ContentTypeError, ValueError):
-                        error = await response.text()
-                    if isinstance(error, dict):
-                        error = error.get("error")
-                    if isinstance(error, str) and "repeat limit" in error.lower():
-                        raise _OCRRepeatLimit("OCR backend reached the token repeat limit")
-                    raise _OCRBackendUnavailable(f"OCR backend returned HTTP {response.status}")
-                result = await response.json()
-        except (aiohttp.ClientError, TimeoutError, ValueError) as exc:
-            raise _OCRBackendUnavailable(f"OCR backend request failed ({type(exc).__name__})") from None
-        if not isinstance(result, dict) or not isinstance(result.get("response"), str):
-            raise _OCRBackendUnavailable("OCR backend did not return a transcription")
-        if result.get("done_reason") == "length":
-            raise OCRError("OCR backend truncated its transcription")
+            result = await submit_local_chat(
+                session, caller=self.caller, role=self._dispatch_role, model=self.model,
+                messages=messages, timeout_s=self.timeout_s, options=options, top_logprobs=_TOP_LOGPROBS,
+            )
+        except DispatchError as exc:
+            if exc.repeat_limit:
+                raise _OCRRepeatLimit("OCR backend reached the token repeat limit") from None
+            if exc.stop_reason == "length":
+                raise OCRError("OCR backend truncated its transcription") from None
+            if exc.status is not None:
+                raise _OCRBackendUnavailable(f"OCR backend returned HTTP {exc.status}") from None
+            raise _OCRBackendUnavailable(str(exc)) from None
         tokens = result.get("logprobs")
-        return result["response"], tokens if isinstance(tokens, list) else None
+        return result["text"], tokens if isinstance(tokens, list) else None
 
     async def _generate(self, session: aiohttp.ClientSession, image: str, mode: Mode) -> tuple[str, list | None]:
-        payload = {
-            "model": self.model, "prompt": PROMPTS[mode], "images": [image], "stream": False,
-            "logprobs": True, "top_logprobs": _TOP_LOGPROBS, "options": {"temperature": 0},
-        }
+        messages = [{"role": "user", "content": PROMPTS[mode], "images": [image]}]
         try:
-            return await self._generate_tile(session, payload)
+            return await self._generate_tile(session, messages)
         except _OCRRepeatLimit:
             try:
-                return await self._generate_tile(session, {
-                    **payload, "options": {"temperature": 0, "repeat_penalty": 1.1},
-                })
+                return await self._generate_tile(session, messages, options={"repeat_penalty": 1.1})
             except _OCRBackendUnavailable:
                 raise
             except OCRError as exc:
@@ -1215,7 +1235,8 @@ class OCR:
             prob_sum = 0.0
             token_count = low_count = word_count = page_offset = 0
             if tiles:
-                timeout = aiohttp.ClientTimeout(total=self.timeout_s)
+                # Leave time to receive the response after the dispatch deadline.
+                timeout = aiohttp.ClientTimeout(total=self.timeout_s + 5)
                 previous_tile_has_text = margin_heading = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     for tile in tiles:

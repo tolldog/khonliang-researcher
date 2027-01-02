@@ -276,7 +276,9 @@ async def test_store_ocr_backend_unavailable_does_not_publish(tmp_path, scan, mo
                 "prediction aborted, token repeat limit reached"
                 if repeat_first and len(options) == 1 else "Ollama unavailable"
             )
-            return {"error": message, "engine_status": 500}
+            return {"error": {
+                "code": "dispatcher.engine_error", "message": message, "details": {"engine_status": 500},
+            }}
 
     monkeypatch.setattr(ocr_module.aiohttp, "ClientSession", lambda **_: Unavailable())
     result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
@@ -307,7 +309,10 @@ async def test_repeat_limit_twice_publishes_retryable_placeholder(tmp_path, scan
             return self
 
         async def json(self):
-            return {"error": "prediction aborted, token repeat limit reached", "engine_status": 500}
+            return {"error": {
+                "code": "dispatcher.engine_error", "message": "prediction aborted, token repeat limit reached",
+                "details": {"engine_status": 500},
+            }}
 
     monkeypatch.setattr(ocr_module.aiohttp, "ClientSession", lambda **_: RepeatLimit())
     result = await agent._handlers["ocr_document"]({"blob_id": store.blob_id})
