@@ -275,8 +275,9 @@ The single-photo result has two representations:
   `setting` (string or `null`), `objects` (strings), and `inferred: true`.
 
 Other fields include `photo_format` (format and confidence), `era_estimate`
-(year range, confidence and cues), `studio` (name/city when supported by OCR),
-and `inscriptions`. Each inscription gives its kind, optional OCR `text`,
+(year range, confidence and cues), `studio` (name, city, and street address
+when supported by OCR, with `imprint_ocr` provenance), and `inscriptions`.
+Each inscription gives its kind, optional OCR `text`,
 confidence, inferred/review flags, and a normalized `[left, top, right, bottom]`
 box on a 0–1000 scale. If no text is legible, `text` is `null` and
 `needs_review` is true. All descriptions are leads, not identities or facts;

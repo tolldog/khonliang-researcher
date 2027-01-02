@@ -1221,6 +1221,8 @@ class OCR:
                 return await self._generate_tile(session, messages, options={**(options or {}), "repeat_penalty": 1.1})
             except (_OCRBackendUnavailable, _OCRTruncated):
                 raise
+            except _OCRRepeatLimit as exc:
+                raise _OCRRepeatLimit(f"OCR retry after token repeat limit failed: {exc}") from None
             except OCRError as exc:
                 raise OCRError(f"OCR retry after token repeat limit failed: {exc}") from None
 
