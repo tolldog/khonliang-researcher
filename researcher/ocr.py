@@ -45,6 +45,7 @@ PROMPTS = {
 PROMPT_VERSION = "14"
 _STORED_PAGE_ERROR = "OCR failed ("
 IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"})
+DEFAULT_OCR_MODEL = "glm-ocr:q8_0"
 DEFAULT_TEXT_THRESHOLD = 32
 DEFAULT_REVIEW_THRESHOLD = 0.975
 DEFAULT_WORD_CONFIDENCE_THRESHOLD = 0.6
@@ -155,6 +156,22 @@ def _mode(mode: str) -> None:
         raise ValueError("mode must be text, table, or formula")
 
 
+_CLOCKWISE = {90: Image.Transpose.ROTATE_270, 180: Image.Transpose.ROTATE_180, 270: Image.Transpose.ROTATE_90}
+
+
+def _validate_rotation(rotation: int) -> None:
+    if type(rotation) is not int or (rotation != 0 and rotation not in _CLOCKWISE):
+        raise ValueError("rotation must be 0, 90, 180, or 270 clockwise")
+
+
+def _rotate_image(image: Image.Image, rotation: int) -> Image.Image:
+    return image.transpose(_CLOCKWISE[rotation]) if rotation else image
+
+
+def _rotation_version(rotation: int) -> str:
+    return f":rotation={rotation}" if rotation else ""
+
+
 def _render(page: fitz.Page, dpi: int) -> bytes:
     if page.rect.width * page.rect.height * (dpi / 72) ** 2 > _MAX_PIXELS:
         raise OCRError("PDF page is too large to render at the configured DPI")
@@ -182,18 +199,22 @@ def _verified_bytes(path: str, expected_sha256: str) -> bytes:
     return data
 
 
-def _stored_page_sizes(source: _StoredInput, pages: list[int], dpi: int) -> dict[int, dict]:
+def _stored_page_sizes(source: _StoredInput, pages: list[int], dpi: int, rotation: int) -> dict[int, dict]:
+    def size(width: int, height: int) -> dict:
+        if rotation in (90, 270):
+            width, height = height, width
+        return {"width": width, "height": height, "unit": "px"}
+
     if source.mime == "application/pdf":
         with PDF_LOCK, _open_pdf(source.data) as doc:
             scale = fitz.Matrix(dpi / 72, dpi / 72)
             sizes = {page: (doc[page - 1].rect * scale).irect for page in pages}
-            return {page: {"width": rect.width, "height": rect.height, "unit": "px"}
-                    for page, rect in sizes.items()}
+            return {page: size(rect.width, rect.height) for page, rect in sizes.items()}
     with Image.open(io.BytesIO(source.data)) as image:
         width, height = image.size
         if image.getexif().get(274) in (5, 6, 7, 8):
             width, height = height, width
-        return {1: {"width": width, "height": height, "unit": "px"}}
+        return {1: size(width, height)}
 
 
 def _store_target(path, inline, blob_id, document_id, version_id, *, page: bool) -> dict:
@@ -816,7 +837,7 @@ def _margin_layout(
 
 def _tiles(
     data: bytes, mode: Mode, *, single_tile: bool = False, max_tile_bytes: int = _DEFAULT_MAX_TILE_BYTES,
-    encode: Callable[[Image.Image, int], str] = _encode_image,
+    encode: Callable[[Image.Image, int], str] = _encode_image, rotation: int = 0,
 ) -> tuple[list[_Tile], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
@@ -828,6 +849,7 @@ def _tiles(
             image.paste(rgba, mask=rgba.getchannel("A"))
         elif image.mode not in {"L", "RGB"}:
             image = image.convert("RGB")
+    image = _rotate_image(image, rotation)
     preview = image.convert("L")
     preview.thumbnail((760, 1800))
     width, height = preview.size
@@ -1110,7 +1132,7 @@ class OCR:
     _dispatch_role = "ocr"
 
     def __init__(
-        self, *, model: str = "glm-ocr:q8_0", caller: str = "researcher-primary",
+        self, *, model: str = DEFAULT_OCR_MODEL, caller: str = "researcher-primary",
         dpi: int = 150, timeout_s: float = 180, max_pages: int = 20,
         max_submit_bytes: int = _DEFAULT_MAX_SUBMIT_BYTES,
         cache_dir: str | Path = "data/ocr", allowed_roots: list[str | Path] | None = None,
@@ -1234,21 +1256,20 @@ class OCR:
             except OCRError as exc:
                 raise OCRError(f"OCR retry after token repeat limit failed: {exc}") from None
 
-    def _cache_key(self, data: bytes, mode: Mode) -> str:
+    def _cache_key(self, data: bytes, mode: Mode, rotation: int = 0) -> str:
         image_hash = hashlib.sha256(data).hexdigest()
-        return hashlib.sha256(
-            f"{image_hash}\0{self.model}\0{PROMPT_VERSION}\0{mode}{self._confidence_version}".encode(),
-        ).hexdigest()
+        version = f"{mode}{self._confidence_version}{_rotation_version(rotation)}"
+        return hashlib.sha256(f"{image_hash}\0{self.model}\0{PROMPT_VERSION}\0{version}".encode()).hexdigest()
 
     def _save_page(self, entry: Path, record: dict) -> None:
         self.cache_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         _atomic_write(entry, json.dumps(record, ensure_ascii=False) + "\n")
 
-    def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[_Tile], dict, str]:
-        return _tiles(image, mode, max_tile_bytes=self._max_tile_bytes)
+    def _recognition_tiles(self, image: bytes, mode: Mode, rotation: int = 0) -> tuple[list[_Tile], dict, str]:
+        return _tiles(image, mode, max_tile_bytes=self._max_tile_bytes, rotation=rotation)
 
-    async def _recognize(self, image: bytes, mode: Mode) -> tuple[str, dict, bool]:
-        key = await asyncio.to_thread(self._cache_key, image, mode)
+    async def _recognize(self, image: bytes, mode: Mode, rotation: int = 0) -> tuple[str, dict, bool]:
+        key = await asyncio.to_thread(self._cache_key, image, mode, rotation)
         entry = self.cache_dir / "pages" / f"{key}.json"
         record = await asyncio.to_thread(_read_cache, entry)
         if record is not None:
@@ -1260,7 +1281,7 @@ class OCR:
                 return key, record, True
             started = time.monotonic()
             try:
-                tiles, size, script = await asyncio.to_thread(self._recognition_tiles, image, mode)
+                tiles, size, script = await asyncio.to_thread(self._recognition_tiles, image, mode, rotation)
             except (OSError, Image.DecompressionBombError) as exc:
                 raise OCRError("OCR input is not a readable image") from exc
             parts: list[str] = []
@@ -1346,19 +1367,21 @@ class OCR:
             target["version_id"] = selector["version_id"]
         return _StoredInput(data, mime, target)
 
-    async def _stored_pages(self, source: _StoredInput, pages: list[int], mode: Mode) -> tuple[dict, list[dict]]:
+    async def _stored_pages(
+        self, source: _StoredInput, pages: list[int], mode: Mode, rotation: int,
+    ) -> tuple[dict, list[dict]]:
         extractor, tag = self._model_parts()
         extractor_version = f"{tag}:{PROMPT_VERSION}"
         if mode != "text":
             extractor_version += f":{mode}"
-        extractor_version += self._confidence_version
+        extractor_version += self._confidence_version + _rotation_version(rotation)
         args = {**source.target, "extractor": extractor, "extractor_version": extractor_version}
         existing = await self.store.call("doc_extraction_get", {**args, "pages": pages}, missing_ok=True)
         cached = {
             row["page_no"]: row for row in existing["pages"]
             if not (row.get("review_reason") or "").startswith(_STORED_PAGE_ERROR)
         } if existing else {}
-        sizes = await asyncio.to_thread(_stored_page_sizes, source, list(cached), self.dpi) if cached else {}
+        sizes = await asyncio.to_thread(_stored_page_sizes, source, list(cached), self.dpi, rotation) if cached else {}
         rows, fresh = [], []
         for page in pages:
             if page in cached:
@@ -1374,7 +1397,7 @@ class OCR:
                         await asyncio.to_thread(_render_pdf, source.data, page, self.dpi)
                         if source.mime == "application/pdf" else source.data
                     )
-                    _, result, reused_local = await self._recognize(image, mode)
+                    _, result, reused_local = await self._recognize(image, mode, rotation)
                     record = {**result, "page_no": page, "cached": reused_local}
                 except _OCRBackendUnavailable:
                     raise
@@ -1403,10 +1426,11 @@ class OCR:
     async def ocr_page(
         self, *, path: str | Path | None = None, image_base64: str | None = None,
         blob_id: str | None = None, document_id: str | None = None, version_id: str | None = None,
-        page_no: int | None = None, mode: Mode = "text",
+        page_no: int | None = None, mode: Mode = "text", rotation: int = 0,
     ) -> dict:
         """Return a Markdown transcription of an image or one 1-based PDF page."""
         _mode(mode)
+        _validate_rotation(rotation)
         selector = _store_target(path, image_base64, blob_id, document_id, version_id, page=True)
         if page_no is not None and (type(page_no) is not int or page_no < 1):
             raise ValueError("page_no must be a positive integer")
@@ -1422,7 +1446,7 @@ class OCR:
                     raise ValueError(f"page_no exceeds the PDF's {total} pages")
             elif page_no is not None:
                 raise ValueError("page_no is only for PDF input")
-            identity, (row,) = await self._stored_pages(source, [page_no or 1], mode)
+            identity, (row,) = await self._stored_pages(source, [page_no or 1], mode, rotation)
             return {**row, **identity}
         if path is not None:
             source = await asyncio.to_thread(self._input_file, path)
@@ -1443,7 +1467,7 @@ class OCR:
                 image = await asyncio.to_thread(base64.b64decode, image_base64, validate=True)
             except (binascii.Error, ValueError) as exc:
                 raise ValueError("image_base64 must be a base64-encoded image") from exc
-        _, result, cached = await self._recognize(image, mode)
+        _, result, cached = await self._recognize(image, mode, rotation)
         return {**result, "page_no": page_no or 1, "cached": cached}
 
     async def ocr_pdf_bytes(self, data: bytes, page_no: int) -> dict:
@@ -1475,7 +1499,7 @@ class OCR:
 
     async def _stored_document(
         self, selector: dict, mode: Mode, start_page: int, *, registration_id: str | None = None,
-        redact: bool = False,
+        redact: bool = False, rotation: int = 0,
     ) -> dict:
         source = await self._locate_stored(selector, registration_id=registration_id, redact=redact)
         if isinstance(source, dict):
@@ -1486,7 +1510,7 @@ class OCR:
         if start_page > total:
             raise ValueError(f"start_page must be between 1 and {total}")
         end_page = min(total, start_page + self.max_pages - 1)
-        identity, rows = await self._stored_pages(source, list(range(start_page, end_page + 1)), mode)
+        identity, rows = await self._stored_pages(source, list(range(start_page, end_page + 1)), mode, rotation)
         return {
             **identity, "pages": rows, "total_pages": total, "processed_pages": len(rows),
             "cached_pages": sum(row["cached"] for row in rows),
@@ -1503,15 +1527,16 @@ class OCR:
     async def ocr_document(
         self, *, path: str | Path | None = None, blob_id: str | None = None,
         document_id: str | None = None, version_id: str | None = None,
-        mode: Mode = "text", start_page: int = 1,
+        mode: Mode = "text", start_page: int = 1, rotation: int = 0,
     ) -> dict:
         """Transcribe a chunk starting at a 1-based page and persist its results."""
         _mode(mode)
+        _validate_rotation(rotation)
         selector = _store_target(path, None, blob_id, document_id, version_id, page=False)
         if type(start_page) is not int or start_page < 1:
             raise ValueError("start_page must be a positive integer")
         if selector:
-            return await self._stored_document(selector, mode, start_page, redact=True)
+            return await self._stored_document(selector, mode, start_page, redact=True, rotation=rotation)
         pdf, images, total = await asyncio.to_thread(self._document_sources, path, start_page)
         end_page = min(total, start_page + self.max_pages - 1)
         rows, keys, cached_pages = [], [], 0
@@ -1520,7 +1545,7 @@ class OCR:
                 image = await asyncio.to_thread(_render_pdf, pdf, page_no, self.dpi)
             else:
                 image = await asyncio.to_thread(images[page_no - start_page].read_bytes)
-            key, record, cached = await self._recognize(image, mode)
+            key, record, cached = await self._recognize(image, mode, rotation)
             keys.append(key)
             rows.append({"page_no": page_no, **record})
             cached_pages += cached

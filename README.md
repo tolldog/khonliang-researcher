@@ -278,6 +278,61 @@ SIL Open Font License fixture; no system script font is needed. Use
 `--script-font /path/to/cursive.ttf` to override it or `--show-text` for the
 reference and transcription.
 
+## Triage Store images
+
+Use `classify_blob(blob_id, model?, force?)` to classify one Store image, or
+`classify_blobs(blob_ids?, project?, collection?, model?, force?)` to classify a
+batch sequentially. Provide blob IDs or a Store registration filter (`project`,
+`collection`, or both). The batch returns per-blob results and `summary`
+counts by content, orientation, typeface, recommended model and plan step.
+Private blobs follow the same origin restrictions as photo description.
+
+Triage classifies an EXIF-oriented thumbnail of at most 1024 px on its
+longest side with local vision. Near-uniform images without connected ink are
+labeled `blank` without a model call. `triage.model` defaults to `gemma4:12b`;
+`qwen3.5:9b` is also supported, subject to `photo_description.local_models`.
+The result includes these labels:
+
+| Label | Values |
+| --- | --- |
+| `content` | `printed_text`, `handwritten_text`, `mixed_text`, `photograph`, `photo_mount_back`, `map_or_drawing`, `blank`, `other` |
+| `orientation` | `0`, `90`, `180`, `270`: clockwise degrees needed to make the displayed image upright |
+| `rotated_text_regions`, `margin_notes`, `tables_or_forms` | Booleans |
+| `typeface` | `roman`, `fraktur`, `cursive_handwriting`, `none`, `mixed` |
+| `text_density` | `none`, `sparse`, `dense` |
+| `confidence` | `low`, `medium`, `high` |
+
+The model reports which edge currently points up; `model_rotation` is its
+clockwise correction before any probe. For sideways text, triage compares
+OCR confidence and the amount of recognized text on two rotated center crops
+when local OCR is enabled. For other sideways images it compares the two
+rotated previews in both panel orders. `orientation_method` is `model` (no
+probe), `probe_ocr`, or `probe_pairwise`. `orientation_scores` gives scores
+keyed by correction on a 0–1 scale, or is empty when unavailable.
+`needs_review` flags unclear orientation, missing or close evidence,
+disagreement between panel orders, or a probe that changes `model_rotation`.
+`aspect_ratio` is the EXIF-oriented width divided by height before correction.
+Labels and aspect ratio are cached in Store by blob SHA, model, and
+`recipe_version`; `cached` indicates a reuse and `force: true` refreshes the
+cache. Plans are built from the current OCR and photo model settings.
+
+The ordered `plan` starts with `rotate` (with `degrees`) if needed. Printed,
+handwritten and mixed text, and photo mount backs get `ocr`; photo fronts and
+mount backs get `describe_photo`. Blank images have an empty plan.
+`models_needed` lists the distinct downstream models, not the triage model.
+An OCR step with `marginalia: true` notes that regular text OCR already looks
+for margin notes; it is not an OCR argument. Fraktur adds an OCR
+recommendation with `fraktur: true` and marks the result `needs_review`, as
+does low confidence. `rotated_region_ocr` is a recommendation only;
+there is no handler for differently oriented text regions yet.
+
+Pass the plan's `degrees` as `rotation` to `ocr_page`, `ocr_document`, or
+`describe_photo` (do not rotate the source separately). Rotation is clockwise
+after EXIF correction, before layout or cropping, and has a separate cache
+entry. For `ocr_document` it applies to every page in the request. Omitting
+`rotation` or using `0` preserves existing cache entries. Photo description
+boxes refer to the corrected image.
+
 ## Describe historical photos
 
 `researcher-primary` accepts `describe_photo(blob_id, prompt_profile?, model?)`
