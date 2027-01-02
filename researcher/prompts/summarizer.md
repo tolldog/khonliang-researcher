@@ -4,8 +4,8 @@ Output ONLY valid JSON with this schema:
 
 ```json
 {
-  "title": "Paper title",
-  "authors": ["Author 1", "Author 2"],
+  "title": "<title as written in the paper>",
+  "authors": ["<author name as written in the paper>"],
   "abstract": "1-2 sentence summary of the paper's contribution",
   "key_findings": ["Finding 1", "Finding 2", "Finding 3"],
   "methods": ["Method or technique used"],
@@ -17,6 +17,8 @@ Output ONLY valid JSON with this schema:
 ```
 
 Rules:
+- Angle-bracket and numbered values above only show the shape; never output them.
+- authors: names exactly as the paper gives them; [] when it names none
 - key_findings: 3-5 bullet points, each a single concrete sentence
 - methods: list the specific algorithms, frameworks, or techniques
 - results: include numbers (accuracy, speedup, etc.) when available
@@ -28,5 +30,5 @@ Rules:
   "multi-agent", "nlp", "finance", "knowledge-graphs", "robotics",
   "computer-vision", "distributed-systems". Pick what fits the paper;
   do not default to a domain just because it is a popular ML topic.
-- keywords: specific terms for search (e.g., "GRPO", "Dec-POMDP",
-  "consensus voting")
+- keywords: specific terms from the paper for search: the names of its
+  algorithms, models, datasets and techniques

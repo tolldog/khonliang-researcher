@@ -22,7 +22,8 @@ from researcher.pipeline import create_pipeline
 from researcher.server import create_research_server
 from researcher.worker import DistillWorker
 
-BODY = "word " * 400  # over the zero_triples 1000-char floor
+# Over the zero_triples 1000-char floor, and names what _extractor returns.
+BODY = "Hash-RAG uses deep hashing. " + "word " * 400
 SUMMARY = {"title": "p", "key_findings": ["x"]}
 
 

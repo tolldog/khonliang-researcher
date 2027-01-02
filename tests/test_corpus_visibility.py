@@ -85,7 +85,7 @@ async def test_passages_of_private_sources_stay_hidden(tmp_path, origin):
         pipeline.store_paper_triples(entry_id, [
             {"subject": "Zorblax", "predicate": "covers", "object": phrase,
              "passages": [passage_ids[entry_id]]},
-        ])
+        ], source_texts=(entry.content,))
 
     server = create_research_server(pipeline)
     with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():

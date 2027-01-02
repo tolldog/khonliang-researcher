@@ -4,11 +4,13 @@ Output ONLY a JSON object whose "triples" key holds the list of triples:
 
 ```json
 {"triples": [
-  {"subject": "MAGRPO", "predicate": "improves_on", "object": "GRPO", "confidence": 0.9},
-  {"subject": "MAGRPO", "predicate": "uses_method", "object": "group relative policy optimization", "confidence": 1.0},
-  {"subject": "paper", "predicate": "evaluates_on", "object": "HumanEval", "confidence": 0.95}
+  {"subject": "<method the paper introduces>", "predicate": "improves_on", "object": "<earlier method it extends>", "confidence": 0.9},
+  {"subject": "<method the paper introduces>", "predicate": "evaluates_on", "object": "<benchmark named in the summary>", "confidence": 0.95}
 ]}
 ```
+
+The angle-bracket values only show the shape. Never output them, and never
+output an entity the summary does not name.
 
 Allowed predicates:
 - improves_on: X is an improvement or extension of Y
@@ -22,7 +24,8 @@ Allowed predicates:
 
 Rules:
 - 5-15 triples per paper
-- Subject/object should be specific named entities or concepts, not generic terms
+- Subject/object must be specific named entities or concepts taken from the
+  summary, not generic terms ("previous approaches", "other frameworks")
 - Confidence 0.0-1.0 based on how explicitly the relationship is stated
 - Prefer concrete relationships over vague ones
 - If the summary's statements end with passage labels like [P3, P7], add

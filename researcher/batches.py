@@ -215,12 +215,18 @@ async def _op_reextract_triples(pipeline: "ResearchPipeline", entry_id: str) -> 
     resp = await pipeline.extractor.handle(summary.content)
     if not resp.get("success"):
         return Outcome(FAILED, resp.get("error") or "extraction failed")
-    triples = resp.get("triples") or []
+    from researcher.grounding import ground_triples, vocabulary
+
+    paper = pipeline.knowledge.get(entry_id)
+    sources = (summary.content or "", (paper.content if paper else "") or "")
+    triples, _ = ground_triples(
+        (t for t in resp.get("triples") or [] if isinstance(t, dict)), vocabulary(*sources)
+    )
     if not triples:
         # Replacing with nothing would wipe whatever the paper had.
-        return Outcome(FAILED, "extractor returned no triples")
+        return Outcome(FAILED, "extractor returned no grounded triples")
     pipeline.clear_paper_triples(entry_id)
-    pipeline.store_paper_triples(entry_id, triples)
+    pipeline.store_paper_triples(entry_id, triples, source_texts=sources)
     return Outcome(OK)
 
 

@@ -92,6 +92,20 @@ def backfill_passages(ctx, force, limit):
     )
 
 
+@cli.command("prune-ungrounded-triples")
+@click.option("--apply", is_flag=True, help="Remove them (default: only report)")
+@click.pass_context
+def prune_ungrounded_triples(ctx, apply):
+    """Find triples whose terms the paper and its summary never mention."""
+    stats = _get_pipeline(ctx).prune_ungrounded_triples(apply=apply)
+    click.echo(
+        f"papers {stats['papers']} | triples {stats['triples']} | ungrounded {stats['ungrounded']} "
+        f"in {stats['papers_affected']} papers | removed {stats['removed']}"
+    )
+    for (subject, obj), n in stats["top"]:
+        click.echo(f"  {n:4d}  {subject} -> {obj}")
+
+
 @cli.command("fetch-list")
 @click.argument("url")
 @click.option("--auto-fetch", is_flag=True, help="Auto-fetch all discovered papers")

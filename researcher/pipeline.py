@@ -1623,9 +1623,24 @@ class ResearchPipeline:
                                success=True)
         self._catalog_upsert_paper(entry, result)
 
-    def store_paper_triples(self, entry_id: str, triples: List[Dict[str, Any]]) -> None:
+    def store_paper_triples(
+        self, entry_id: str, triples: List[Dict[str, Any]], *, source_texts: Sequence[str]
+    ) -> int:
         """Add extractor triples under the paper's ``paper:<id>`` source, and
-        link each to the passages it was drawn from (replacing old links)."""
+        link each to the passages it was drawn from (replacing old links).
+
+        Only triples grounded in ``source_texts`` (what the extractor read:
+        the summary, the paper) are stored; returns how many were dropped."""
+        from researcher.grounding import ground_triples, vocabulary
+
+        triples, dropped = ground_triples(
+            (t for t in triples if isinstance(t, dict)), vocabulary(*source_texts)
+        )
+        if dropped:
+            logger.info(
+                "Dropped %d ungrounded triple(s) for %s: %s", len(dropped), entry_id,
+                "; ".join(f"{t.get('subject')} {t.get('predicate')} {t.get('object')}" for t in dropped[:5]),
+            )
         links = getattr(self, "triple_passages", None)
         if links is not None:
             links.remove_entry(entry_id)
@@ -1647,6 +1662,58 @@ class ResearchPipeline:
                         triple["object"],
                         triple["passages"],
                     )
+        return len(dropped)
+
+    def prune_ungrounded_triples(self, *, apply: bool = False) -> Dict[str, Any]:
+        """Report (and with ``apply`` remove) papers' triples that fail the
+        grounding rule against the paper's text and stored summary.
+
+        Only this paper's ``paper:<id>`` token is removed, so a fact another
+        source also asserts survives. Papers without stored text are skipped."""
+        from collections import Counter
+
+        from researcher.grounding import term_grounded, vocabulary
+
+        stats: Dict[str, Any] = {"papers": 0, "triples": 0, "ungrounded": 0,
+                                 "papers_affected": 0, "removed": 0}
+        top: Counter = Counter()
+        rows: Dict[str, List[tuple]] = {}
+        for subject, predicate, obj, src in self._triples_for_sources_like("paper:"):
+            rows.setdefault(src[len("paper:"):], []).append((subject, predicate, obj, src))
+        for entry_id, triples in rows.items():
+            paper = self.knowledge.get(entry_id)
+            if paper is None or not paper.content:
+                continue
+            summary = self.knowledge.get(f"{entry_id}_summary")
+            vocab = vocabulary(paper.content, summary.content if summary else "")
+            stats["papers"] += 1
+            stats["triples"] += len(triples)
+            bad = [t for t in triples if not (term_grounded(t[0], vocab) and term_grounded(t[2], vocab))]
+            if not bad:
+                continue
+            stats["ungrounded"] += len(bad)
+            stats["papers_affected"] += 1
+            top.update((s, o) for s, _, o, _ in bad)
+            if apply:
+                # remove_source is True only when the triple itself goes; count tokens retracted.
+                for t in bad:
+                    self.triples.remove_source(*t)
+                stats["removed"] += len(bad)
+        stats["top"] = top.most_common(15)
+        return stats
+
+    def _triples_for_sources_like(self, prefix: str) -> List[tuple]:
+        """Read-only ``(subject, predicate, object, source)`` rows whose source starts with ``prefix``."""
+        conn = sqlite3.connect(f"file:{self.triples.db_path}?mode=ro", uri=True)
+        try:
+            return conn.execute(
+                "SELECT t.subject, t.predicate, t.object, ts.source "
+                "FROM triples t JOIN triple_sources ts ON ts.triple_id = t.id "
+                "WHERE substr(ts.source, 1, ?) = ?",
+                (len(prefix), prefix),
+            ).fetchall()
+        finally:
+            conn.close()
 
     def clear_paper_triples(self, entry_id: str) -> int:
         """Drop the paper's ``paper:<id>`` source from its triples; a fact
@@ -1721,7 +1788,10 @@ class ResearchPipeline:
             )
             self.knowledge.add(summary_entry)
 
-        self.store_paper_triples(entry.id, result.triples)
+        self.store_paper_triples(
+            entry.id, result.triples,
+            source_texts=(json.dumps(result.summary or {}), entry.content or ""),
+        )
 
         # Mark original entry as distilled — the terminal, persisted state.
         self.knowledge.set_status(entry.id, EntryStatus.DISTILLED)

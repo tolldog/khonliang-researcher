@@ -199,7 +199,7 @@ async def test_triples_cite_their_passages_and_expand_leads_with_them(pipeline):
     extractor_inputs = []
 
     async def summarize(message, context=None):
-        return {"success": True, "summary": {"title": "T", "key_findings": ["Zorblax wins [P3]"]}}
+        return {"success": True, "summary": {"title": "T", "key_findings": ["Zorblax beats BM25 by hashing [P3]"]}}
 
     async def extract(message, **k):
         extractor_inputs.append(message)
