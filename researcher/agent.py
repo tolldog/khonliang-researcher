@@ -574,6 +574,9 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     # behave like catalog=None (self-catalog disabled), not AttributeError.
     catalog = getattr(pipeline, "catalog", None)
     catalog_skills = build_catalog_skills(catalog)
+    if catalog_skills is not None:
+        from librarian_lib import fold_search_text
+
     blob_catalog = None
     blob_config = (getattr(pipeline, "config", None) or {}).get("blob_catalog") or {}
     if catalog is not None and blob_config.get("enabled") and hasattr(agent, "request"):
@@ -1248,17 +1251,20 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 return False
         return True
 
-    def text_matches(rows, query_text):
-        terms = (query_text or "").split()
-        if not terms:
-            return []
-        # Match exactly the catalog's ASCII case folding and LIKE wildcards.
-        # Only public text reaches the predicate.
+    def text_matches(rows, patterns):
+        # Match the catalog's LIKE wildcards on folded text. Only public
+        # text reaches the predicate.
         conn = sqlite3.connect(":memory:")
         try:
-            return [row for row in rows if all(
-                conn.execute("SELECT ? LIKE ?", (row["text"], f"%{term}%")).fetchone()[0] for term in terms
-            )]
+            matches = []
+            for row in rows:
+                text = fold_search_text(row["text"])
+                if all(
+                    conn.execute("SELECT ? LIKE ?", (text, pattern)).fetchone()[0]
+                    for pattern in patterns
+                ):
+                    matches.append(row)
+            return matches
         finally:
             conn.close()
 
@@ -1324,12 +1330,21 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
             return result
 
         async def visible_hits(query_vector):
+            patterns = ()
+            if query_vector is None:
+                patterns = tuple(
+                    f"%{folded}%"
+                    for term in (query_text or "").split()
+                    if (folded := fold_search_text(term))
+                )
+                if not patterns:
+                    return []
             rows = []
             with catalog_pages(project, vector=query_vector) as pages:
                 for batch in pages:
                     await redact_catalog_rows({"rows": batch})
                     public = [row for row in batch if row.get("redacted") != "private"]
-                    rows.extend(public if query_vector is not None else text_matches(public, query_text))
+                    rows.extend(public if query_vector is not None else text_matches(public, patterns))
                     if limit >= 0 and len(rows) >= limit:
                         return rows[:limit]
             return rows

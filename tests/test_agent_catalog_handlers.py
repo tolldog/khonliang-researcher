@@ -96,7 +96,15 @@ async def test_catalog_query_returns_upserted_records(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_catalog_search_text_fallback(tmp_path):
+@pytest.mark.parametrize(
+    ("text", "query"),
+    [
+        ("Consensus voting for multi-agent systems", "CONSENSUS"),
+        ("Schünemann lived on this Straße", "Schunemann STRASSE"),
+        ("Schünemann lived on this Straße", "Sch_ne% STRASSE"),
+    ],
+)
+async def test_catalog_search_text_fallback(tmp_path, text, query):
     pipeline, catalog = _pipeline_with_catalog(tmp_path)
     agent = _build_fake_agent(pipeline)
 
@@ -109,15 +117,16 @@ async def test_catalog_search_text_fallback(tmp_path):
             record_id="p1",
             schema_version=1,
             kind="paper",
-            text="Consensus voting for multi-agent systems",
+            text=text,
             facets={"sensitivity": "public"},
         )
     )
 
     handler = agent._handlers["catalog_search"]
-    result = await handler({"project": "khonliang", "query_text": "consensus"})
+    with _request_scope({"origin": "mcp", "trace_id": "trace"}, from_websocket=True):
+        result = await handler({"project": "khonliang", "query_text": query})
     assert result["mode"] == "text_fallback"
-    assert result["count"] == 1
+    assert [row["text"] for row in result["rows"]] == [text]
 
 
 @pytest.mark.asyncio
