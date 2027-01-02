@@ -96,6 +96,27 @@ async def test_failed_section_call_fails_the_tree():
         )
 
 
+@pytest.mark.asyncio
+async def test_a_section_reply_that_fails_once_is_retried():
+    section = _Section(fail_on="[P5]")
+    real = section.handle
+    failed = []
+
+    async def flaky(text):
+        if "[P5]" in text and not failed:
+            failed.append(text)
+            return {"success": False, "error": "section summary missing 'summary'"}
+        section.fail_on = None
+        return await real(text)
+
+    section.handle = flaky
+    tree = await build_summary_tree(_passages(), section, reduce_chars=100_000,
+                                    slots=asyncio.Semaphore(1))
+    assert len(failed) == 1  # the failing reply, then one successful retry of it
+    assert [text for text in section.inputs if "[P5]" in text] == failed
+    assert tree.leaves
+
+
 def test_split_citations_strips_labels_into_passage_ids():
     labels = {"P1": "a", "P2": "b", "P3": "c"}
     summary = {
@@ -211,6 +232,28 @@ async def test_triples_cite_their_passages_and_expand_leads_with_them(pipeline):
     assert pipeline.triple_passages.passages_for("Zorblax", 5) == []
     pipeline.strike(entry_id)
     assert pipeline.triple_passages.remove_entry(entry_id) == 0
+
+
+@pytest.mark.asyncio
+async def test_a_section_that_keeps_failing_falls_back_to_one_call(pipeline):
+    body = "".join(f"\n{n} {name}\n{_SECTION_BODY}\n" for n, name in
+                   enumerate(["Introduction", "Method", "Results", "Discussion"], 1))
+    entry_id = await pipeline.ingest_url_with_body("https://example.org/f", body, title="F")
+    real = pipeline.summarizer
+    seen = {}
+
+    async def summarize(message, context=None):
+        seen["message"], seen["context"] = message, context
+        return {"success": True, "summary": {"title": "F", "key_findings": ["One call"]}}
+
+    pipeline.summarizer = SimpleNamespace(input_chars=real.input_chars, handle=summarize)
+    pipeline.section_summarizer = _Section(budget=4000, fail_on="[P2]")
+    pipeline.extractor = SimpleNamespace(handle=_ok_extract)
+    pipeline.assessor = SimpleNamespace(handle=_ok_extract)
+
+    assert (await pipeline.distill(entry_id)).success
+    assert seen["context"] is None and seen["message"] == body  # the untreed path
+    assert "summary_tree" not in pipeline.knowledge.get(f"{entry_id}_summary").metadata
 
 
 @pytest.mark.asyncio

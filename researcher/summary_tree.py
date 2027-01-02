@@ -139,9 +139,12 @@ async def build_summary_tree(
 
     async def summarize(path: str, text: str, allowed: set) -> TreeNode:
         nonlocal calls
-        async with slots:
-            resp = await section_role.handle(text[:budget])
-        calls += 1
+        for _ in range(2):  # a malformed model reply is usually not repeated
+            async with slots:
+                resp = await section_role.handle(text[:budget])
+            calls += 1
+            if resp.get("success"):
+                break
         if not resp.get("success"):
             raise SummaryTreeError(f"section {path}: {resp.get('error') or 'failed'}")
         return TreeNode(path, resp["summary"], _points(resp.get("points"), allowed))

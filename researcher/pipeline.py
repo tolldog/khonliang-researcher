@@ -1282,9 +1282,15 @@ class ResearchPipeline:
             max(0.0, float(cfg.get("backoff_s", 3600))),
         )
 
-    def _mark_distill_failed(self, entry_id: str, error: str) -> None:
-        """Set FAILED and record the attempt, so the queue can retry the
-        entry after a backoff until ``distill_retry.max_attempts``."""
+    def _mark_distill_failed(
+        self, entry_id: str, error: str, *, previous: Optional[EntryStatus] = None
+    ) -> None:
+        """Record the attempt and set FAILED, so the queue can retry the
+        entry after a backoff until ``distill_retry.max_attempts``.
+
+        ``previous`` DISTILLED means the failed run never touched the paper's
+        earlier summary and triples: the paper goes back to DISTILLED (the
+        attempt stays recorded) instead of FAILED over intact output."""
         entry = self.knowledge.get(entry_id)
         if entry is not None:
             meta = dict(entry.metadata or {})
@@ -1293,7 +1299,10 @@ class ResearchPipeline:
             meta["last_distill_failed_at"] = time.time()
             entry.metadata = meta
             self.knowledge.add(entry)
-        self.knowledge.set_status(entry_id, EntryStatus.FAILED)
+        self.knowledge.set_status(
+            entry_id,
+            EntryStatus.DISTILLED if previous == EntryStatus.DISTILLED else EntryStatus.FAILED,
+        )
 
     def _clear_distill_failures(self, entry_id: str) -> None:
         """Drop the failure record once a distill succeeds, so a later
@@ -1419,6 +1428,8 @@ class ResearchPipeline:
             return DistillResult(entry_id=entry_id, title="NOT FOUND", not_found=True)
 
         result = DistillResult(entry_id=entry_id, title=entry.title)
+        previous = entry.status
+        storing = False
 
         # Take the distill lock. If a LIVE owner already holds it, another drainer
         # is on this paper — skip rather than double-distill (bug abfe679b).
@@ -1484,6 +1495,7 @@ class ResearchPipeline:
                 self._mark_distill_failed(
                     entry_id,
                     result.error or summary_resp.get("error") or "summarization failed",
+                    previous=previous,
                 )
                 return result
             result.summary = summary_resp["summary"]
@@ -1534,6 +1546,7 @@ class ResearchPipeline:
                     result.assessments[r[0]] = r[1]
 
             # Store results — marks the source entry DISTILLED
+            storing = True
             self._store_distillation(entry, result)
             self._clear_distill_failures(entry_id)
         except Exception as exc:
@@ -1543,10 +1556,14 @@ class ResearchPipeline:
             # leaves PROCESSING — reclaimed via the lock when the dead owner is
             # noticed.
             logger.warning("Distillation failed for %s", entry_id, exc_info=True)
-            # A mid-_store crash may have persisted partial summary/triples;
-            # clear them so a FAILED row leaves no stale artifacts behind.
-            self._clear_distillation_artifacts(entry_id)
-            self._mark_distill_failed(entry_id, repr(exc))
+            if storing:
+                # A mid-_store crash may have persisted partial summary/triples;
+                # clear them so a FAILED row leaves no stale artifacts behind.
+                self._clear_distillation_artifacts(entry_id)
+                self._mark_distill_failed(entry_id, repr(exc))
+            else:
+                # Nothing was written: a re-distill keeps the previous output.
+                self._mark_distill_failed(entry_id, repr(exc), previous=previous)
             return result
         finally:
             # Runs before the enclosing return actually hands control back, so
@@ -1654,14 +1671,20 @@ class ResearchPipeline:
         stored = passages.get_passages(entry.id)
         if len(stored) < 2 or content_length <= self.summarizer.input_chars(content_length):
             return None
-        from researcher.summary_tree import build_summary_tree
+        from researcher.summary_tree import SummaryTreeError, build_summary_tree
 
-        return await build_summary_tree(
-            stored,
-            section,
-            reduce_chars=self.summarizer.input_chars(content_length, sections=True),
-            slots=self._distill_llm_slots(),
-        )
+        try:
+            return await build_summary_tree(
+                stored,
+                section,
+                reduce_chars=self.summarizer.input_chars(content_length, sections=True),
+                slots=self._distill_llm_slots(),
+            )
+        except SummaryTreeError as exc:
+            # One section the model would not summarize must not fail the
+            # paper: summarize it in one call (truncated, no passage citations).
+            logger.warning("Summary tree failed for %s, summarizing in one call: %s", entry.id, exc)
+            return None
 
     def _set_passage_summaries(self, entry_id: str, summaries: Dict[str, str]) -> None:
         """Make ``summaries`` the paper's passage summaries; clears the rest."""

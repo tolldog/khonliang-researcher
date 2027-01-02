@@ -278,6 +278,37 @@ async def test_distill_failure_clears_partial_artifacts(tmp_path):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("failure", ["raises", "unsuccessful"])
+async def test_failed_redistill_keeps_the_previous_distillation(tmp_path, failure):
+    # Re-distilling a DISTILLED paper and failing before anything is stored
+    # must leave its summary and triples, not wipe a good result.
+    pipeline = create_pipeline(_make_config(tmp_path))
+    _add(pipeline, "p1", EntryStatus.INGESTED)
+    pipeline.summarizer = SimpleNamespace(handle=_ok_summary)
+
+    async def one_triple(*a, **k):
+        return {"success": True, "triples": [{"subject": "A", "predicate": "relates_to", "object": "B"}]}
+    pipeline.extractor = SimpleNamespace(handle=one_triple)
+    assert (await pipeline.distill("p1")).success
+
+    async def bad_summary(*a, **k):
+        if failure == "raises":
+            raise RuntimeError("summarizer exploded")
+        return {"success": False, "error": "model fell over"}
+    pipeline.summarizer = SimpleNamespace(handle=bad_summary)
+
+    result = await pipeline.distill("p1")
+
+    assert result.success is False
+    entry = pipeline.knowledge.get("p1")
+    assert entry.status == EntryStatus.DISTILLED
+    assert entry.metadata["distill_attempts"] == 1  # the failure is still recorded
+    assert pipeline.knowledge.get("p1_summary") is not None
+    assert [t.subject for t in pipeline.triples.get(limit=None) if "paper:p1" in t.sources] == ["A"]
+    assert pipeline.locks.is_locked_live("p1") is False
+
+
+@pytest.mark.asyncio
 async def test_distill_skips_when_live_locked(tmp_path):
     pipeline = create_pipeline(_make_config(tmp_path))
     _add(pipeline, "p1", EntryStatus.INGESTED)
