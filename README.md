@@ -302,13 +302,15 @@ The result includes these labels:
 | `text_density` | `none`, `sparse`, `dense` |
 | `confidence` | `low`, `medium`, `high` |
 
-The model reports which edge currently points up; triage converts that
-answer to a clockwise correction. For sideways text, triage compares OCR
-confidence on two rotated center crops. For sideways photos and sparsely
-inscribed mounts, it compares the two rotated previews in one vision request.
-`orientation_method` is `model` (no probe), `probe_ocr`, or `probe_pairwise`.
-`orientation_scores` gives the two probe scores on a 0–1 scale, or is empty
-when no probe runs. Close or missing probe scores set `needs_review`.
+The model reports which edge currently points up; `model_rotation` is its
+clockwise correction before any probe. For sideways text, triage compares
+OCR confidence and the amount of recognized text on two rotated center crops
+when local OCR is enabled. For other sideways images it compares the two
+rotated previews in both panel orders. `orientation_method` is `model` (no
+probe), `probe_ocr`, or `probe_pairwise`. `orientation_scores` gives scores
+keyed by correction on a 0–1 scale, or is empty when unavailable.
+`needs_review` flags unclear orientation, missing or close evidence,
+disagreement between panel orders, or a probe that changes `model_rotation`.
 `aspect_ratio` is the EXIF-oriented width divided by height before correction.
 Labels and aspect ratio are cached in Store by blob SHA, model, and
 `recipe_version`; `cached` indicates a reuse and `force: true` refreshes the
