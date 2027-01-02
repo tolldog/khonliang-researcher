@@ -1215,7 +1215,7 @@ class OCR:
         return None
 
     async def _generate(
-        self, session: aiohttp.ClientSession, image: str, mode: Mode, options: dict | None,
+        self, session: aiohttp.ClientSession, image: str, mode: Mode, *, options: dict | None = None,
     ) -> tuple[str, list | None]:
         messages = [{"role": "user", "content": PROMPTS[mode], "images": [image]}]
         try:
@@ -1268,7 +1268,10 @@ class OCR:
                 previous_tile_has_text = margin_heading = False
                 async with aiohttp.ClientSession(timeout=timeout) as session:
                     for tile in tiles:
-                        text, logprobs = await self._generate(session, tile.encoded, mode, options)
+                        if options is None:
+                            text, logprobs = await self._generate(session, tile.encoded, mode)
+                        else:
+                            text, logprobs = await self._generate(session, tile.encoded, mode, options=options)
                         previous = parts[-1] if tile.overlaps and previous_tile_has_text else ""
                         start, end, previous_tile_has_text = _tile_span(previous, text)
                         if start >= end:

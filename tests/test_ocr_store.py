@@ -113,7 +113,7 @@ def agent_with_store(service, store, monkeypatch, entries=None):
 def inference(monkeypatch):
     calls = []
 
-    async def generate(self, session, image, mode):
+    async def generate(self, session, image, mode, *, options=None):
         calls.append(mode)
         return "Synthetic archive text", None
 
@@ -358,7 +358,7 @@ async def test_word_confidence_survives_store_publication_and_lookup(tmp_path, s
     service = OCR(cache_dir=tmp_path / "cache", dpi=72)
     agent = agent_with_store(service, store, monkeypatch)
 
-    async def generate(*_):
+    async def generate(*_, options=None):
         return "Jon", [{"token": "Jon", "logprob": math.log(0.5), "top_logprobs": [{"token": "Ron"}]}]
 
     monkeypatch.setattr(service, "_generate", generate)
@@ -369,7 +369,7 @@ async def test_word_confidence_survives_store_publication_and_lookup(tmp_path, s
     assert report["confidence"] == store.pages[1]["confidence"] == 0.5
     assert report["low_word_rate"] == 1.0 and "low_word_rate" not in store.pages[1]
 
-    async def unexpected_inference(*_):
+    async def unexpected_inference(*_, options=None):
         pytest.fail("Store confidence lookup should not call the model")
 
     monkeypatch.setattr(service, "_generate", unexpected_inference)
