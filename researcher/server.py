@@ -1478,8 +1478,10 @@ Most tools accept detail="compact|brief|full":
 
         By default only papers without passages; ``force`` re-syncs every
         paper (existing passage ids are kept). ``limit`` > 0 caps how many
-        papers are processed in this call.
+        papers are processed in this call. Trusted origins only.
         """
+        if not origin_is_trusted():
+            return "Only a trusted origin can backfill passages."
         stats = pipeline.backfill_passages(force=force, limit=limit or None)
         return (
             f"papers {stats['papers']} | skipped {stats['skipped']} | passages {stats['passages']} "

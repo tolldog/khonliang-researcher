@@ -103,6 +103,13 @@ async def test_passages_of_private_sources_stay_hidden(tmp_path, origin):
         # Indistinguishable from an id that does not exist.
         assert private == missing.replace("nonexistent", passage_ids["private"])
 
+    pipeline.knowledge.add(KnowledgeEntry("fresh", Tier.IMPORTED, "Fresh", "Fresh paragraph.", "research",
+                                          "https://example.test/fresh", tags=["paper"],
+                                          metadata={"url": "https://example.test/fresh"}))
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
+        backfill = (await server.call_tool("backfill_passages", {}))[-1]["result"]
+    assert bool(pipeline.passages.get_passages("fresh")) == (origin == "agent"), backfill
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sensitivity", [None, "public"])
