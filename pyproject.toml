@@ -41,7 +41,7 @@ dependencies = [
 # ../khonliang-librarian-lib`, same sibling-checkout convention every
 # other khonliang-* dependency in this file already uses).
 [project.optional-dependencies]
-catalog = ["khonliang-librarian-lib[vec]>=0.1.0"]
+catalog = ["khonliang-librarian-lib[vec]>=0.1.1"]
 test = ["pytest>=8.0", "pytest-asyncio>=0.24"]
 
 [project.scripts]
