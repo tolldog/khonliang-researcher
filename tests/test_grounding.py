@@ -53,6 +53,11 @@ def test_copied_example_entities_are_dropped_and_paraphrases_kept():
     ("画像分類", "本研究は画像分類を扱う", True),
     ("<B, C>", "the pair <B, C> commutes", True),
     ("retrieval", "dense retrie-\n\nval over passages", False),
+    # quantities are plain words: a paraphrase may miss one
+    ("600 billion token public extract", "a public extract of 600B tokens from the web", True),
+    ("30,000 hours LED lifetime", "LED lifetime: 30,000 hours", True),
+    ("1852", "married in 1852", True),
+    ("1854", "married in 1852", False),
 ])
 def test_adversarial_terms(term, text, grounded):
     assert term_grounded(term, vocabulary(text)) is grounded

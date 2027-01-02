@@ -7,11 +7,13 @@ summary. It does not prove the paper asserts the relation between them.
 
 A term is split into identifiers and plain words:
 
-- identifiers (any token with a digit, an upper-case acronym, a word of at most
-  two letters) must appear exactly, unstemmed; a term with a digit must also
-  appear as one contiguous span (``Llama 3.1`` is not ``Llama 1.3``);
-- plain words may match after accent folding and plural stripping, and a
-  term of three or more distinct plain words may miss one (a paraphrase).
+- identifiers (letters mixed with digits, an upper-case acronym, a word of at
+  most two letters) must appear exactly, unstemmed; a model id or version must
+  also appear as one contiguous span (``Llama 3.1`` is not ``Llama 1.3``);
+- plain words and bare numbers may match after accent folding and plural
+  stripping; a term of three or more distinct ones may miss one, and of
+  eight or more a quarter (paraphrases such as "600 billion token public
+  extract", or a finding restated as a clause).
 
 A term with no token at all ("new model", "++") is never grounded. Neither is
 a prompt placeholder (``<benchmark named in the summary>``) or ``paper`` as an
@@ -33,6 +35,8 @@ _WRAP = re.compile(r"(\w)-[ \t]*\n[ \t]*(\w)")  # one line break, not a paragrap
 _HYPHENATED = re.compile(r"[^\W_]+(?:-[^\W_]+)+")
 _CITATION = re.compile(r"\[P\d+(?:\s*,\s*P\d+)*\]")
 _PLACEHOLDER = re.compile(r"\s*<\s*[A-Za-z]+(?:\s+[A-Za-z]+){2,}\s*>\s*$")
+# A model id or version (GPT-4o, Llama 3.1, X100S): must match as one span.
+_VERSIONED = re.compile(r"\d[.\-]\d|[^\W\d_]-?\d|\d[^\W\d_]")
 _STOP = frozenset({
     "the", "and", "for", "with", "from", "into", "via", "its", "their", "this", "that",
     "are", "was", "use", "using", "based", "new", "paper", "approach", "method",
@@ -73,6 +77,8 @@ def vocabulary(*texts: str) -> Vocabulary:
         exact = _TOKEN.findall(_nfc(text))
         vocab.exact.update(exact)
         vocab.loose.update(_stem(_fold(w)) for w in exact)
+        # "600B" also supplies the number 600 to a paraphrase ("600 billion").
+        vocab.loose.update(n for w in exact if not w.isdigit() for n in re.findall(r"\d+", w))
         for span in _HYPHENATED.findall(text):
             parts = span.split("-")
             if any(p[:1].isupper() or any(c.isdigit() for c in p) for p in parts[1:]):
@@ -114,7 +120,9 @@ def _split(term: str) -> Tuple[Set[str], Set[str]]:
         token = raw.casefold()
         if token in _STOP:
             continue
-        if any(c.isdigit() for c in token) or len(token) <= 2 or (raw.isupper() and len(raw) > 1):
+        if token.isdigit():
+            words.add(token)
+        elif any(c.isdigit() for c in token) or len(token) <= 2 or (raw.isupper() and len(raw) > 1):
             identifiers.add(token)
         elif not raw.isascii() and not any(c.isascii() for c in raw):
             identifiers.add(token)  # unspaced scripts (CJK, Arabic): exact span below
@@ -134,7 +142,7 @@ def term_grounded(term: str, vocab: Vocabulary, *, subject: bool = False) -> boo
     compact = _compact(term)
     if len(identifiers) + len(words) > 1 and compact in vocab.exact:
         return True  # "Hash RAG" / "Hash-RAG" against "HashRAG"
-    if any(c.isdigit() for c in compact) and not any(compact in text for text in vocab.compact):
+    if _VERSIONED.search(term) and not any(compact in text for text in vocab.compact):
         return False  # versions and model ids as one span, in order
     for token in identifiers:
         if token not in vocab.exact and not (
@@ -142,7 +150,8 @@ def term_grounded(term: str, vocab: Vocabulary, *, subject: bool = False) -> boo
         ):
             return False
     missing = sum(w not in vocab.loose for w in words)
-    return missing == 0 or (len(words) >= 3 and missing == 1)
+    # A paraphrase may miss one of three plain words, a quarter of longer ones.
+    return missing <= (max(1, len(words) // 4) if len(words) >= 3 else 0)
 
 
 def triple_grounded(subject: str, obj: str, vocab: Vocabulary) -> bool:
