@@ -10,6 +10,7 @@ Summarization tiers and the retry model can be configured under ``models``.
 
 import json
 import logging
+import re
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -55,6 +56,7 @@ _SECTIONS_PREFIX = (
 # Section map: short JSON, so most of the window goes to passage text.
 _SECTION_MAX_TOKENS = 1024
 _SECTION_PREFIX = "Summarize these passages of one research paper:\n\n"
+_PLACEHOLDER_AUTHOR = re.compile(r"\s*(<[^<>]*>|author\s*\d+)\s*$", re.IGNORECASE)
 
 
 def input_budget_chars(
@@ -220,6 +222,11 @@ class SummarizerRole(BaseRole):
             )
             if not result or (isinstance(result, dict) and len(result) == 0):
                 raise ValueError(f"Empty summary from {model}")
+            if isinstance(result, dict) and isinstance(result.get("authors"), list):
+                # The schema's example authors ("Author 1") sometimes come back verbatim.
+                result["authors"] = [
+                    a for a in result["authors"] if not _PLACEHOLDER_AUTHOR.match(str(a))
+                ]
             return {"summary": result, "success": True, "model_used": model}
         except Exception as e:
             logger.error("Summarization failed with %s: %s", model, e)
