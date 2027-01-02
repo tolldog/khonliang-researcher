@@ -287,8 +287,9 @@ batch sequentially. Provide blob IDs or a Store registration filter (`project`,
 counts by content, orientation, typeface, recommended model and plan step.
 Private blobs follow the same origin restrictions as photo description.
 
-Triage makes one local vision call on an EXIF-oriented thumbnail of at most
-1024 px on its longest side. `triage.model` defaults to `gemma4:12b`;
+Triage classifies an EXIF-oriented thumbnail of at most 1024 px on its
+longest side with local vision. Near-uniform images without connected ink are
+labeled `blank` without a model call. `triage.model` defaults to `gemma4:12b`;
 `qwen3.5:9b` is also supported, subject to `photo_description.local_models`.
 The result includes these labels:
 
@@ -301,7 +302,13 @@ The result includes these labels:
 | `text_density` | `none`, `sparse`, `dense` |
 | `confidence` | `low`, `medium`, `high` |
 
-A near-uniform image is labeled `blank` regardless of the model's answer.
+The model reports which edge currently points up; triage converts that
+answer to a clockwise correction. For sideways text, triage compares OCR
+confidence on two rotated center crops. For sideways photos and sparsely
+inscribed mounts, it compares the two rotated previews in one vision request.
+`orientation_method` is `model` (no probe), `probe_ocr`, or `probe_pairwise`.
+`orientation_scores` gives the two probe scores on a 0–1 scale, or is empty
+when no probe runs. Close or missing probe scores set `needs_review`.
 `aspect_ratio` is the EXIF-oriented width divided by height before correction.
 Labels and aspect ratio are cached in Store by blob SHA, model, and
 `recipe_version`; `cached` indicates a reuse and `force: true` refreshes the

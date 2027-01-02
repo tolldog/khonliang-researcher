@@ -10,12 +10,12 @@ import pytest
 from khonliang_bus.context import _request_scope
 from PIL import Image, ImageDraw
 
-from researcher.ocr import OCRStore, OCRError
+from researcher.ocr import OCR, OCRStore, OCRError
 from researcher.triage import BlobClassifier, Labels, plan_for_labels
 
 
 _LABELS = {
-    "content": "photo_mount_back", "orientation": 90, "rotated_text_regions": False,
+    "content": "photo_mount_back", "orientation": 0, "rotated_text_regions": False,
     "margin_notes": False, "tables_or_forms": False, "typeface": "roman", "text_density": "sparse",
     "confidence": "high",
 }
@@ -30,7 +30,9 @@ def backend(tmp_path, monkeypatch):
     exif[274] = 6
     image.save(path, exif=exif)
     calls, dispatch, artifacts = [], [], []
-    state = {"path": path, "output": _LABELS.copy(), "sensitivity": "public"}
+    output = {key: value for key, value in _LABELS.items() if key != "orientation"}
+    state = {"path": path, "output": {**output, "text_top": "top"}, "sensitivity": "public",
+             "pair": {"image_1_score": 97, "image_2_score": 3}}
 
     async def request(*, agent_id, operation, args, timeout):
         assert agent_id == "store-primary"
@@ -64,7 +66,9 @@ def backend(tmp_path, monkeypatch):
         dispatch.append(json)
 
         async def response():
-            return {"locality": "gpu_local", "result": {"text": dumps(state["output"])}}
+            role = json["metadata"]["role"]
+            result = state["pair"] if role == "classify_blob_orientation" else state["output"]
+            return {"locality": "gpu_local", "result": {"text": dumps(result)}}
 
         yield SimpleNamespace(status=200, json=response)
 
@@ -90,7 +94,8 @@ def test_plan_for_each_content(content, steps):
 
 
 def test_plan_orders_rotation_and_flags_marginalia_fraktur_and_other_angles():
-    labels = Labels(**{**_LABELS, "typeface": "fraktur", "margin_notes": True, "rotated_text_regions": True})
+    labels = Labels(**{**_LABELS, "orientation": 90, "typeface": "fraktur",
+                      "margin_notes": True, "rotated_text_regions": True})
     plan, models, review = plan_for_labels(labels, ocr_model="same", photo_model="same")
     assert plan == [
         {"step": "rotate", "degrees": 90},
@@ -113,8 +118,9 @@ async def test_dispatch_schema_oriented_thumbnail_and_durable_cache(backend):
     assert request["requirements"] == {"locality_acceptable": ["gpu_local"]}
     assert request["options"]["num_ctx"] == 6144
     schema = request["format"]
-    assert set(schema["required"]) == set(_LABELS) and schema["additionalProperties"] is False
-    assert schema["properties"]["orientation"]["enum"] == [0, 90, 180, 270]
+    assert set(schema["required"]) == set(state["output"]) and schema["additionalProperties"] is False
+    assert schema["properties"]["text_top"]["enum"] == ["top", "right", "bottom", "left"]
+    assert "orientation" not in schema["properties"]
     assert schema["properties"]["margin_notes"]["type"] == "boolean"
     with Image.open(io.BytesIO(base64.b64decode(request["messages"][-1]["images"][0]))) as thumbnail:
         assert thumbnail.size == (512, 1024) and thumbnail.format == "JPEG"
@@ -128,9 +134,9 @@ async def test_dispatch_schema_oriented_thumbnail_and_durable_cache(backend):
     assert [operation for operation, _ in calls] == ["blob_metadata", "artifact_list", "artifact_get"]
     assert len(dispatch) == len(artifacts) == 1
 
-    state["output"]["orientation"] = 270
+    state["output"]["text_top"] = "bottom"
     refreshed = await restarted.classify_blob("a", force=True)
-    assert refreshed["labels"]["orientation"] == 270 and refreshed["cached"] is False
+    assert refreshed["labels"]["orientation"] == 180 and refreshed["cached"] is False
     assert (await restarted.classify_blob("a")) == {**refreshed, "cached": True}
     other_model = await restarted.classify_blob("a", "qwen3.5:9b")
     assert other_model["cached"] is False and other_model["model"] == "qwen3.5:9b"
@@ -138,7 +144,7 @@ async def test_dispatch_schema_oriented_thumbnail_and_durable_cache(backend):
 
 
 @pytest.mark.asyncio
-async def test_near_uniform_blank_overrides_model(backend):
+async def test_near_uniform_blank_skips_dispatch(backend):
     classifier, _, _, state, _, dispatch, _ = backend
     image = Image.new("RGB", (500, 800), "wheat")
     ImageDraw.Draw(image).point((4, 9), fill="black")
@@ -147,17 +153,79 @@ async def test_near_uniform_blank_overrides_model(backend):
     assert result["labels"] == {**_LABELS, "content": "blank", "orientation": 0, "typeface": "none",
                                 "text_density": "none"}
     assert result["plan"] == result["models_needed"] == []
+    assert not dispatch
+
+
+@pytest.mark.asyncio
+async def test_small_connected_pencil_mark_is_not_blank(backend):
+    classifier, _, _, state, _, dispatch, _ = backend
+    image = Image.new("RGB", (768, 1024), "wheat")
+    draw = ImageDraw.Draw(image)
+    draw.line((660, 960, 665, 956, 665, 964), fill="#a5967d", width=2)
+    draw.arc((668, 956, 674, 964), 0, 350, fill="#a5967d", width=2)
+    image.save(state["path"], quality=94)
+    result = await classifier.classify_blob("a")
+    assert result["labels"]["content"] == "photo_mount_back"
     assert len(dispatch) == 1
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("value", [True, "90", 45])
-async def test_invalid_orientation_is_not_cached(backend, value):
+@pytest.mark.parametrize("value", [True, "90", "up"])
+async def test_invalid_text_top_is_not_cached(backend, value):
     classifier, _, _, state, _, _, artifacts = backend
-    state["output"]["orientation"] = value
+    state["output"]["text_top"] = value
     with pytest.raises(OCRError, match="triage schema"):
         await classifier.classify_blob("a")
     assert not artifacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("text_top", "orientation"), [("top", 0), ("right", 270), ("bottom", 180), ("left", 90)])
+async def test_cardinal_mapping_without_probe(backend, text_top, orientation):
+    classifier, _, _, state, _, dispatch, _ = backend
+    state["output"].update(content="map_or_drawing", text_top=text_top)
+    result = await classifier.classify_blob("a")
+    assert result["labels"]["orientation"] == orientation
+    assert result["orientation_method"] == "model" and result["orientation_scores"] == {}
+    assert len(dispatch) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("first", "second", "review"), [(97, 3, False), (53, 47, True)])
+async def test_pairwise_probe_can_reverse_the_initial_direction_and_is_cached(backend, first, second, review):
+    classifier, _, _, state, _, dispatch, _ = backend
+    state["output"].update(content="photograph", text_top="right")
+    state["pair"] = {"image_1_score": first, "image_2_score": second}
+    result = await classifier.classify_blob("a")
+    assert result["labels"]["orientation"] == 90
+    assert result["orientation_method"] == "probe_pairwise"
+    assert result["orientation_scores"] == {"90": first / 100, "270": second / 100}
+    assert result["needs_review"] is review
+    _, probe = dispatch
+    assert probe["metadata"]["role"] == "classify_blob_orientation"
+    assert (await classifier.classify_blob("a")) == {**result, "cached": True}
+    assert len(dispatch) == 2
+
+
+@pytest.mark.asyncio
+async def test_probe_ocr_compares_both_crops_using_configured_model(backend, monkeypatch):
+    classifier, _, _, state, _, dispatch, _ = backend
+    state["output"].update(content="handwritten_text", text_top="left")
+    recognized = []
+
+    async def recognize(self, data, mode, rotation):
+        recognized.append((self.model, mode, rotation))
+        with Image.open(io.BytesIO(data)) as crop:
+            assert crop.size == (192, 384)
+        return "key", {"confidence": 0.91 if rotation == 270 else 0.90}, False
+
+    monkeypatch.setattr(OCR, "_recognize", recognize)
+    result = await classifier.classify_blob("a")
+    assert recognized == [("glm-ocr:custom", "text", 90), ("glm-ocr:custom", "text", 270)]
+    assert result["labels"]["orientation"] == 270 and result["needs_review"]
+    assert result["orientation_method"] == "probe_ocr"
+    assert result["orientation_scores"] == {"90": 0.90, "270": 0.91}
+    assert len(dispatch) == 1
 
 
 @pytest.mark.asyncio
@@ -184,10 +252,11 @@ async def test_private_origin_cannot_read_cached_result(backend):
 
 @pytest.mark.asyncio
 async def test_batch_paginates_and_summarizes_distinct_blobs(backend):
-    classifier, _, _, _, calls, _, _ = backend
+    classifier, _, _, state, calls, _, _ = backend
+    state["output"]["text_top"] = "bottom"
     report = await classifier.classify_blobs(project="project", collection="collection")
     assert [row["blob_id"] for row in report["results"]] == ["a", "b"]
-    assert report["summary"] == {"content": {"photo_mount_back": 2}, "orientation": {90: 2},
+    assert report["summary"] == {"content": {"photo_mount_back": 2}, "orientation": {180: 2},
                                  "typeface": {"roman": 2},
                                  "models_needed": {"glm-ocr:custom": 2, "qwen3.5:9b": 2},
                                  "steps": {"rotate": 2, "ocr": 2, "describe_photo": 2}}
