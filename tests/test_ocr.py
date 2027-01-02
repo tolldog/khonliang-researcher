@@ -523,7 +523,7 @@ async def test_low_word_rate_flags_page_even_above_mean_threshold(tmp_path, back
 @pytest.mark.asyncio
 async def test_word_offsets_and_confidence_exclude_removed_tile_overlap(tmp_path, backend, monkeypatch):
     encoded = base64.b64encode(page_image()).decode()
-    monkeypatch.setattr("researcher.ocr._tiles", lambda *_: (
+    monkeypatch.setattr("researcher.ocr._tiles", lambda *_, **_kwargs: (
         [_Tile(encoded, False), _Tile(encoded, True), _Tile(encoded, False)], {"unit": "px"}, "printed",
     ))
     backend.replies.extend([
@@ -599,16 +599,21 @@ async def test_nonlocal_dispatch_reply_is_rejected(tmp_path, backend):
         await service.ocr_page(image_base64=base64.b64encode(page_image()).decode())
 
 
-def test_dense_tiles_fit_dispatcher_budget_without_shrinking():
+@pytest.mark.parametrize("budget_mib, image_format", [(None, "JPEG"), (4, "PNG")])
+def test_dense_tiles_fit_dispatcher_budget_without_shrinking(budget_mib, image_format):
     width, height = 1560, 880
-    noise = Random(42).randbytes(width * height * 3)
-    image = Image.frombytes("RGB", (width, height), noise)
+    noise = Random(42).randbytes(width * height)
+    image = Image.frombytes("L", (width, height), noise)
     source = io.BytesIO()
     image.save(source, "PNG")
-    tiles, _, _ = _tiles(source.getvalue(), "table")
-    largest = max(tiles, key=lambda tile: len(tile.encoded))
-    assert len(largest.encoded) + 2048 < 1024 * 1024
-    with Image.open(io.BytesIO(base64.b64decode(largest.encoded))) as sent:
+    options = {"enabled": True}
+    if budget_mib is not None:
+        options["max_submit_bytes"] = budget_mib * 1024 * 1024
+    service = OCR.from_config({"ocr": options})
+    (tile,), _, _ = service._recognition_tiles(source.getvalue(), "table")
+    assert len(tile.encoded) + 2048 < (budget_mib or 1) * 1024 * 1024
+    with Image.open(io.BytesIO(base64.b64decode(tile.encoded))) as sent:
+        assert sent.format == image_format
         assert sent.width >= width and sent.height >= height
 
 

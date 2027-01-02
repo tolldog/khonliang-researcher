@@ -128,7 +128,9 @@ class _LocalInscriptionOCR(OCR):
         super().__init__(caller=caller, timeout_s=dispatch_timeout_s, **options)
 
     def _recognition_tiles(self, image: bytes, mode):
-        return _tiles(image, mode, single_tile=True, encode=_encode_local_jpeg)
+        return _tiles(
+            image, mode, single_tile=True, max_tile_bytes=self._max_tile_bytes, encode=_encode_local_jpeg,
+        )
 
 
 def _oriented_photo(data: bytes) -> Image.Image:

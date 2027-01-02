@@ -60,8 +60,10 @@ _OCR_FENCE = re.compile(
 )
 _OCR_MARKDOWN_WRAPPER = re.compile(r"<markdown>(?P<body>.*?)</markdown>", re.IGNORECASE | re.DOTALL)
 _MAX_PIXELS = 40_000_000
-# Allow room for base64 and the JSON envelope in the dispatcher's 1 MiB body limit.
-_MAX_TILE_BYTES = 700_000
+_DEFAULT_MAX_SUBMIT_BYTES = 1024 * 1024
+# Reserve room for the JSON envelope, preserving the default ~700 KB raw image budget.
+_SUBMIT_ENVELOPE_BYTES = 115_240
+_DEFAULT_MAX_TILE_BYTES = (_DEFAULT_MAX_SUBMIT_BYTES - _SUBMIT_ENVELOPE_BYTES) // 4 * 3
 _OLLAMA_QUEUE: deque[tuple[Future, bool]] = deque()
 _OLLAMA_QUEUE_LOCK = threading.Lock()
 # PyMuPDF does not support simultaneous execution on different threads.
@@ -334,30 +336,30 @@ def _script_hint(masks: list[Image.Image]) -> str:
     return "printed"
 
 
-def _encode_local_jpeg(image: Image.Image) -> str:
+def _encode_local_jpeg(image: Image.Image, max_tile_bytes: int = _DEFAULT_MAX_TILE_BYTES) -> str:
     with io.BytesIO() as encoded:
         for quality in (90, 75, 60):
             encoded.seek(0)
             encoded.truncate()
             image.save(encoded, "JPEG", quality=quality)
-            if encoded.tell() <= _MAX_TILE_BYTES:
+            if encoded.tell() <= max_tile_bytes:
                 return base64.b64encode(encoded.getbuffer()).decode("ascii")
         preview = image.copy()
         preview.thumbnail((1000, 1000), Image.Resampling.LANCZOS)
         encoded.seek(0)
         encoded.truncate()
         preview.save(encoded, "JPEG", quality=60)
-        if encoded.tell() > _MAX_TILE_BYTES:
+        if encoded.tell() > max_tile_bytes:
             raise OCRError("Image exceeds the local dispatcher request limit")
         return base64.b64encode(encoded.getbuffer()).decode("ascii")
 
 
-def _encode_image(image: Image.Image) -> str:
+def _encode_image(image: Image.Image, max_tile_bytes: int) -> str:
     with io.BytesIO() as encoded:
         image.save(encoded, format="PNG")
-        if encoded.tell() <= _MAX_TILE_BYTES:
+        if encoded.tell() <= max_tile_bytes:
             return base64.b64encode(encoded.getbuffer()).decode("ascii")
-    return _encode_local_jpeg(image)
+    return _encode_local_jpeg(image, max_tile_bytes)
 
 
 _Box = tuple[int, int, int, int]
@@ -804,8 +806,10 @@ def _margin_layout(
     return None
 
 
-def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False,
-           encode: Callable[[Image.Image], str] = _encode_image) -> tuple[list[_Tile], dict, str]:
+def _tiles(
+    data: bytes, mode: Mode, *, single_tile: bool = False, max_tile_bytes: int = _DEFAULT_MAX_TILE_BYTES,
+    encode: Callable[[Image.Image, int], str] = _encode_image,
+) -> tuple[list[_Tile], dict, str]:
     with Image.open(io.BytesIO(data)) as source:
         if source.width * source.height > _MAX_PIXELS:
             raise OCRError("image is too large for OCR")
@@ -828,7 +832,7 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False,
         if body_mask.getbbox() is None:
             return [], size, "printed"
         image.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        return [_Tile(encode(image), False)], size, _script_hint([body_mask])
+        return [_Tile(encode(image, max_tile_bytes), False)], size, _script_hint([body_mask])
     margin_layout = _margin_layout(preview, body_mask) if mode == "text" else None
     if margin_layout is None:
         mask, margins = body_mask, []
@@ -899,7 +903,8 @@ def _tiles(data: bytes, mode: Mode, *, single_tile: bool = False,
         # Keep adjacent regions out of the crop, but give tight text margins.
         # Bound dense high-DPI tiles without distorting their aspect ratio.
         crop.thumbnail((1780, 1480), Image.Resampling.LANCZOS)
-        tiles.append(_Tile(encode(ImageOps.expand(crop, border=10, fill="white")), overlaps, margin))
+        padded = ImageOps.expand(crop, border=10, fill="white")
+        tiles.append(_Tile(encode(padded, max_tile_bytes), overlaps, margin))
 
     def append_region(box: _Box, *, margin: bool = False) -> None:
         x0, y0, x1, y1 = box
@@ -1099,6 +1104,7 @@ class OCR:
     def __init__(
         self, *, model: str = "glm-ocr:q8_0", caller: str = "researcher-primary",
         dpi: int = 150, timeout_s: float = 180, max_pages: int = 20,
+        max_submit_bytes: int = _DEFAULT_MAX_SUBMIT_BYTES,
         cache_dir: str | Path = "data/ocr", allowed_roots: list[str | Path] | None = None,
         text_threshold: int = DEFAULT_TEXT_THRESHOLD,
         review_threshold: float = DEFAULT_REVIEW_THRESHOLD,
@@ -1108,6 +1114,10 @@ class OCR:
     ):
         if min(dpi, timeout_s, max_pages, text_threshold) <= 0:
             raise ValueError("OCR dpi, timeout_s, max_pages and text_threshold must be positive")
+        if type(max_submit_bytes) is not int or max_submit_bytes < _SUBMIT_ENVELOPE_BYTES + 4:
+            raise ValueError("ocr.max_submit_bytes must be an integer large enough for a dispatcher request")
+        # Base64 allocates four bytes for each block of up to three image bytes.
+        self._max_tile_bytes = (max_submit_bytes - _SUBMIT_ENVELOPE_BYTES) // 4 * 3
         thresholds = {
             "review_threshold": review_threshold, "word_confidence_threshold": word_confidence_threshold,
             "low_word_rate_threshold": low_word_rate_threshold,
@@ -1216,7 +1226,7 @@ class OCR:
         _atomic_write(entry, json.dumps(record, ensure_ascii=False) + "\n")
 
     def _recognition_tiles(self, image: bytes, mode: Mode) -> tuple[list[_Tile], dict, str]:
-        return _tiles(image, mode)
+        return _tiles(image, mode, max_tile_bytes=self._max_tile_bytes)
 
     async def _recognize(self, image: bytes, mode: Mode) -> tuple[str, dict, bool]:
         key = await asyncio.to_thread(self._cache_key, image, mode)

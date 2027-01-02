@@ -69,6 +69,7 @@ ocr:
   model: glm-ocr:q8_0
   dpi: 150
   timeout_s: 180  # per tile attempt, including dispatcher wait and model load
+  max_submit_bytes: 1048576  # OCR request body budget; do not exceed the dispatcher limit
   max_pages: 20  # per document chunk; max sparse pages attempted per ingest
   cache_dir: data/ocr
   text_threshold: 32  # native alphanumeric characters needed to skip OCR
