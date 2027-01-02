@@ -41,10 +41,10 @@ def edit_distance(expected: str, predicted: str) -> int:
 
 
 async def evaluate(args: argparse.Namespace) -> int:
-    options = {}
+    config = {}
     if args.config:
-        data = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
-        options.update(data.get("ocr") or {})
+        config = yaml.safe_load(args.config.read_text(encoding="utf-8")) or {}
+    options = dict(config.get("ocr") or {})
     if args.model:
         options["model"] = args.model
     font = args.script_font or SCRIPT_FONT
@@ -56,7 +56,8 @@ async def evaluate(args: argparse.Namespace) -> int:
         folder = Path(work)
         # Use a fresh cache so every run measures the current live backend.
         options.update(enabled=True, allowed_roots=[folder], cache_dir=folder / "cache")
-        service = OCR.from_config({"ocr": options})
+        config["ocr"] = options
+        service = OCR.from_config(config)
         make_samples = runpy.run_path(str(FIXTURES))["make_samples"]
         for sample in make_samples(folder, font):
             try:

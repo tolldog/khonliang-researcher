@@ -47,6 +47,7 @@ class FakeDispatcher:
         self.pdf = None
         self.status = 200
         self.locality = "gpu_local"
+        self.expected_localities = ["gpu_local", "cpu_local", "gpu_remote"]
         self.replies = deque()
         self.options = []
         monkeypatch.setattr("researcher.ocr.aiohttp.ClientSession", self.session)
@@ -64,7 +65,7 @@ class FakeDispatcher:
         assert url == "http://127.0.0.1:8790/v1/submit"
         assert not allow_redirects
         assert json["mode"] == "sync" and json["options"]["temperature"] == 0
-        assert json["requirements"] == {"locality_acceptable": ["gpu_local", "cpu_local"]}
+        assert json["requirements"] == {"locality_acceptable": self.expected_localities}
         assert json["logprobs"] is True and json["top_logprobs"] == 6
         message, = json["messages"]
         assert message["role"] == "user"
@@ -592,10 +593,27 @@ async def test_truncated_dispatch_tile_is_not_returned_as_a_transcription(tmp_pa
 
 
 @pytest.mark.asyncio
-async def test_nonlocal_dispatch_reply_is_rejected(tmp_path, backend):
+async def test_remote_gpu_dispatch_reply_is_accepted_by_default(tmp_path, backend):
     backend.locality = "gpu_remote"
     service = OCR(cache_dir=tmp_path / "cache")
-    with pytest.raises(_OCRBackendUnavailable, match="did not attest a local execution"):
+    result = await service.ocr_page(image_base64=base64.b64encode(page_image()).decode())
+    assert result["text"] == "Recognized original text"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("locality, allowed", [
+    ("cloud", None),
+    ("unknown", None),
+    ("gpu_remote", ["gpu_local", "cpu_local"]),
+])
+async def test_dispatch_reply_outside_locality_allowlist_is_rejected(tmp_path, backend, locality, allowed):
+    backend.locality = locality
+    config = {"ocr": {"enabled": True, "cache_dir": tmp_path / "cache"}}
+    if allowed is not None:
+        config["dispatch"] = {"locality_acceptable": allowed}
+        backend.expected_localities = allowed
+    service = OCR.from_config(config)
+    with pytest.raises(_OCRBackendUnavailable, match="did not attest an allowed execution locality"):
         await service.ocr_page(image_base64=base64.b64encode(page_image()).decode())
 
 
