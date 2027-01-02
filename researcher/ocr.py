@@ -1148,7 +1148,11 @@ class OCR:
     @classmethod
     def from_config(cls, config: dict, *, caller: str | None = None) -> OCR | None:
         options = config.get("ocr")
-        if not isinstance(options, dict) or not options.get("enabled", False):
+        if not isinstance(options, dict):
+            return None
+        if "url" in options:
+            raise ValueError("Remove ocr.url from the configuration; OCR now uses the local dispatcher.")
+        if not options.get("enabled", False):
             return None
         return cls(
             caller=caller or config.get("bus_agent_id") or "researcher-primary",

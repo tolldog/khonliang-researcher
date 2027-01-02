@@ -15,7 +15,7 @@ from pymupdf import mupdf
 
 from researcher.agent import _extend_with_native_handlers
 from researcher.fetcher import fetch_file, fetch_url, FetchNoContentError
-from researcher.ocr import OCR, OCRError, _Tile, _tiles
+from researcher.ocr import OCR, OCRError, _OCRBackendUnavailable, _Tile, _tiles
 
 
 class Reply:
@@ -46,6 +46,7 @@ class FakeDispatcher:
         self.answer = lambda _: "Recognized original text"
         self.pdf = None
         self.status = 200
+        self.locality = "gpu_local"
         self.replies = deque()
         self.options = []
         monkeypatch.setattr("researcher.ocr.aiohttp.ClientSession", self.session)
@@ -79,7 +80,7 @@ class FakeDispatcher:
                 reply = Reply({"text": answer} if isinstance(answer, str) else answer, status=self.status)
             if reply.status != 200:
                 return reply
-            return Reply({"locality": "gpu_local", "result": reply.data})
+            return Reply({"locality": self.locality, "result": reply.data})
 
     def get(self, url, **_):
         assert url == "https://example.test/scan.pdf"
@@ -590,6 +591,14 @@ async def test_truncated_dispatch_tile_is_not_returned_as_a_transcription(tmp_pa
     assert backend.options == [{"temperature": 0}]
 
 
+@pytest.mark.asyncio
+async def test_nonlocal_dispatch_reply_is_rejected(tmp_path, backend):
+    backend.locality = "gpu_remote"
+    service = OCR(cache_dir=tmp_path / "cache")
+    with pytest.raises(_OCRBackendUnavailable, match="did not attest a local execution"):
+        await service.ocr_page(image_base64=base64.b64encode(page_image()).decode())
+
+
 def test_dense_tiles_fit_dispatcher_budget_without_shrinking():
     width, height = 1560, 880
     noise = Random(42).randbytes(width * height * 3)
@@ -753,6 +762,12 @@ async def test_concurrent_identical_pages_share_one_inference(tmp_path, backend)
     assert first["text"] == second["text"] == "Recognized original text"
     assert first["cached"] != second["cached"]
     assert len(backend.calls) == 1
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_retired_ocr_url_names_the_key_to_remove(enabled):
+    with pytest.raises(ValueError, match=r"Remove ocr\.url from the configuration"):
+        OCR.from_config({"ocr": {"enabled": enabled, "url": "http://example.invalid"}})
 
 
 def test_malformed_string_roots_do_not_allow_the_filesystem():
