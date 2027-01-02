@@ -85,8 +85,8 @@ class _KnowledgeView:
             allowed = facets["sensitivity"] == "public"
         return allowed
 
-    def get(self, entry_id):
-        value = self._store.get(entry_id)
+    def get(self, entry_id, *, content=True):
+        value = self._store.get(entry_id, content=content)
         return value if value is not None and self._public(value) else None
 
     def search(self, query, scope=None, tier=None, limit=10):
@@ -217,6 +217,57 @@ class _TripleView:
         return self._store.remove_source(*args, **kwargs)
 
 
+class _PassageView:
+    """Passages of visible entries only: a passage is as private as its entry."""
+
+    def __init__(self, store, knowledge: _KnowledgeView):
+        self._store = store
+        self._knowledge = knowledge
+
+    def __getattr__(self, key):
+        # Writes (sync, remove) pass through; every read is defined below.
+        return getattr(self._store, key)
+
+    def _visible(self, entry_id):
+        return self._knowledge.get(entry_id, content=False) is not None
+
+    def get_passage(self, passage_id):
+        passage = self._store.get_passage(passage_id)
+        return passage if passage is not None and self._visible(passage.entry_id) else None
+
+    def get_passages(self, entry_id, *args, **kwargs):
+        return self._store.get_passages(entry_id, *args, **kwargs) if self._visible(entry_id) else []
+
+    def search_passages(self, query, limit=10, *, entry_id=None):
+        if limit <= 0:
+            return []
+        hits = self._store.search_passages(query, limit=_MAX_SEARCH_HITS, entry_id=entry_id)
+        visible = {}
+        return [
+            p for p in hits
+            if visible.setdefault(p.entry_id, self._visible(p.entry_id))
+        ][:limit]
+
+    def near_duplicates(self, passage_id, *args, **kwargs):
+        if self.get_passage(passage_id) is None:
+            return []
+        return [(p, d) for p, d in self._store.near_duplicates(passage_id, *args, **kwargs)
+                if self._visible(p.entry_id)]
+
+
+class _TriplePassageView:
+    def __init__(self, store, passages: _PassageView):
+        self._store = store
+        self._passages = passages
+
+    def __getattr__(self, key):
+        return getattr(self._store, key)
+
+    def passages_for(self, concept, limit):
+        return [(e, p) for e, p in self._store.passages_for(concept, _MAX_TRIPLES)
+                if self._passages._visible(e)][:limit]
+
+
 class _DigestView:
     def __init__(self, store, knowledge: _KnowledgeView):
         self._store = store
@@ -285,6 +336,12 @@ class CorpusVisibility:
             pipeline.knowledge = _KnowledgeView(pipeline.knowledge, await self._public_blobs())
             pipeline.triples = _TripleView(pipeline.triples, pipeline.knowledge)
             pipeline.digest = _DigestView(pipeline.digest, pipeline.knowledge)
+            if getattr(pipeline, "passages", None) is not None:
+                pipeline.passages = _PassageView(pipeline.passages, pipeline.knowledge)
+            if getattr(pipeline, "triple_passages", None) is not None:
+                pipeline.triple_passages = _TriplePassageView(
+                    pipeline.triple_passages, pipeline.passages
+                )
             token = self._view.set(pipeline)
             try:
                 result = fn(*args, **kwargs)

@@ -2673,7 +2673,7 @@ Most tools accept detail="compact|brief|full":
         "paper_context", "paper_digest", "score_relevance", "ingest_idea", "research_idea",
         "research_capabilities", "consume_research_request",
         "link_paper_to_idea", "brief_idea", "concept_matrix", "concept_tree", "concept_index",
-        "concept_expand", "concept_path", "concept_taxonomy", "investigation_workspace",
+        "concept_expand", "concept_path", "concept_taxonomy", "investigation_workspace", "get_passage",
         "concepts_for_project", "concept_map_freshness", "synergize_concepts", "synergize",
         "synergize_compare", "evaluate_capability", "synthesize_topic", "synthesize_project",
         "synthesize_landscape", "brief_on", "project_capabilities", "project_landscape",
