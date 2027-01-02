@@ -27,6 +27,7 @@ import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from statistics import median
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -38,6 +39,10 @@ from typing import (
     Optional,
     Tuple,
 )
+
+from khonliang.dispatch_hints import dispatch_hints
+
+from researcher.dispatch import dispatch_queue
 
 if TYPE_CHECKING:  # pragma: no cover
     from researcher.pipeline import ResearchPipeline
@@ -86,6 +91,8 @@ PENDING, ACTIVE, OK, FAILED, SKIPPED = "pending", "running", "ok", "failed", "sk
 DEFER_SECS = 60.0
 # Progress events go out every this many finished items.
 PROGRESS_EVERY = 25
+
+_DEFAULT_EST_S = {"distill": 20.0, "reextract_triples": 8.0, "reassess": 8.0}
 
 _PAPER_HAS_SUMMARY = "EXISTS (SELECT 1 FROM knowledge s WHERE s.id = k.id || '_summary')"
 
@@ -452,16 +459,35 @@ class BatchStore:
                 conn.execute("UPDATE batches SET updated_at = ? WHERE id = ?", (now, item.batch_id))
         return bool(finished)
 
+    def _estimate_seconds(self, operation: str) -> float:
+        with self._connect() as conn:
+            history = [
+                row[0] for row in conn.execute(
+                    "SELECT i.secs FROM batch_items i JOIN batches b ON b.id = i.batch_id "
+                    "WHERE b.operation = ? AND i.status = ? AND i.secs > 0 "
+                    "ORDER BY i.finished_at DESC, i.batch_id, i.seq LIMIT 21",
+                    (operation, OK),
+                )
+            ]
+        return median(history) if history else _DEFAULT_EST_S[operation]
+
     async def run(self, pipeline: "ResearchPipeline", item: BatchItem) -> Outcome:
         """Run one claimed item and record it; publishes progress/completion."""
-        started = time.monotonic()
         if not self.still_matches(item.selector, item.params, item.entry_id):
+            started = time.monotonic()
             outcome = Outcome(SKIPPED, "no longer matches the selector")
             before = after = None
         else:
             before = self.triple_count(item.entry_id)
+            estimate = self._estimate_seconds(item.operation)
+            started = time.monotonic()
             try:
-                outcome = await OPERATIONS[item.operation](pipeline, item.entry_id)
+                with dispatch_hints(
+                    queue=dispatch_queue(pipeline.config, "batch"),
+                    logical_job_id=item.batch_id,
+                    est_s=estimate,
+                ):
+                    outcome = await OPERATIONS[item.operation](pipeline, item.entry_id)
             except Exception as exc:  # recorded on the item; the batch moves on
                 logger.warning("batch %s item %s failed", item.batch_id, item.entry_id,
                                exc_info=True)

@@ -1,10 +1,18 @@
 """Local-only synchronous chat through the dispatcher admission queue."""
 
 import aiohttp
+from khonliang.dispatch_hints import current_dispatch_hints
 
 
 LOCALITIES = ("gpu_local", "cpu_local")
 SUBMIT_URL = "http://127.0.0.1:8790/v1/submit"
+
+_DISPATCH_QUEUES = {"batch": "batch", "ingest": "default", "interactive": "default"}
+
+
+def dispatch_queue(config: dict, kind: str) -> str:
+    """Resolve a workload's dispatcher queue, including partial overrides."""
+    return (config.get("dispatch_queues") or {}).get(kind, _DISPATCH_QUEUES[kind])
 
 
 class DispatchError(RuntimeError):
@@ -23,12 +31,19 @@ async def submit_local_chat(
     messages: list[dict], timeout_s: float, schema: dict | None = None,
     options: dict | None = None, top_logprobs: int | None = None,
 ) -> dict:
+    hints = current_dispatch_hints()
+    metadata = {"role": role}
+    if hints and hints.logical_job_id:
+        metadata["logical_job_id"] = hints.logical_job_id
     payload = {
         "model": model, "messages": messages, "caller": caller,
-        "metadata": {"role": role}, "mode": "sync", "queue": "default",
+        "metadata": metadata, "mode": "sync",
+        "queue": (hints.queue if hints else None) or "default",
         "timeout_s": timeout_s, "requirements": {"locality_acceptable": list(LOCALITIES)},
         "options": {"temperature": 0, **(options or {})},
     }
+    if hints and hints.est_s is not None:
+        payload["est_s"] = hints.est_s
     if schema is not None:
         payload["format"] = schema
     if top_logprobs is not None:
