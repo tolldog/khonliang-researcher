@@ -39,16 +39,32 @@ def test_copied_example_entities_are_dropped_and_paraphrases_kept():
     ("Llama 3.2", "Llama 3.1 baseline", False),
     ("C", "written in Rust", False),
     ("C", "written in C", True),
+    # round 2: layered matching must not merge distinct identifiers
+    ("X100S", "the X100 camera", False),
+    ("SAR", "SARS outbreak", False),
+    ("GPT-4o-mini", "compared with GPT-4o", False),
+    ("Llama 1.3", "Llama 3.1 baseline", False),
+    ("GPT-4", "GPT-3 results in Table 4", False),
+    ("Llama 3.1", "the Llama 3.1 baseline", True),
+    ("resign", "we re-sign the contract", False),
+    ("Go", "an algorithm in Rust", False),
+    ("new model", "a new model", False),
+    ("機械翻訳", "本研究は画像分類を扱う", False),
+    ("画像分類", "本研究は画像分類を扱う", True),
+    ("<B, C>", "the pair <B, C> commutes", True),
+    ("retrieval", "dense retrie-\n\nval over passages", False),
 ])
 def test_adversarial_terms(term, text, grounded):
     assert term_grounded(term, vocabulary(text)) is grounded
 
 
 def test_summary_keys_and_escapes_are_not_evidence():
-    summary = '{"keywords": ["x"], "authors": ["Sch\\u00fcnemann"]}'
+    summary = '{"keywords": ["x [P12]"], "authors": ["Sch\\u00fcnemann"], "year": 1852}'
     vocab = vocabulary(*summary_texts(summary))
     assert term_grounded("Schünemann", vocab)
+    assert term_grounded("1852", vocab)  # numeric values count
     assert not term_grounded("keywords", vocab)
+    assert not term_grounded("P12", vocab)  # citation labels do not
 
 
 def test_paper_is_a_subject_not_an_object():

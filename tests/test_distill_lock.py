@@ -365,11 +365,19 @@ async def test_cancelled_redistill_keeps_the_previous_distillation(tmp_path):
     assert pipeline.knowledge.get("p1_summary") is not None and _subjects(pipeline) == ["Alpha"]
 
 
-@pytest.mark.parametrize("storing, kept", [(False, True), (True, False)])
+@pytest.mark.parametrize("redistill, storing, kept", [
+    (True, False, True),    # re-distill killed before storing: output complete
+    (True, True, False),    # killed while storing: output may be partial
+    (False, False, False),  # no marker (e.g. an orphan from before the fix): clear
+])
 @pytest.mark.asyncio
-async def test_recovery_after_a_kill_keeps_output_unless_storing_began(tmp_path, storing, kept):
+async def test_recovery_after_a_kill_keeps_output_only_when_known_complete(
+    tmp_path, redistill, storing, kept
+):
     # A hard kill skips every handler: the row is PROCESSING with a dead lock.
     pipeline = await _distilled(tmp_path)
+    if redistill:
+        pipeline._set_distill_markers(pipeline.knowledge.get("p1"), True)
     if storing:
         pipeline._set_distill_storing("p1")
     pipeline.knowledge.set_status("p1", EntryStatus.PROCESSING)
@@ -379,7 +387,63 @@ async def test_recovery_after_a_kill_keeps_output_unless_storing_began(tmp_path,
     entry = pipeline.knowledge.get("p1")
     assert entry.status == (EntryStatus.DISTILLED if kept else EntryStatus.INGESTED)
     assert (pipeline.knowledge.get("p1_summary") is not None) is kept
-    assert "distill_storing" not in entry.metadata
+    assert not {"distill_storing", "distill_previous"} & set(entry.metadata)
+
+
+@pytest.mark.asyncio
+async def test_a_stale_storing_mark_does_not_doom_the_next_killed_redistill(tmp_path):
+    pipeline = await _distilled(tmp_path)
+    pipeline._set_distill_storing("p1")  # left behind, e.g. a kill right after storing
+    assert pipeline.knowledge.get("p1").status == EntryStatus.DISTILLED
+
+    async def hang(*a, **k):
+        await asyncio.sleep(60)
+    pipeline.summarizer = SimpleNamespace(handle=hang)
+    task = asyncio.create_task(pipeline.distill("p1"))
+    await asyncio.sleep(0.05)
+    # Simulate a hard kill: the row stays PROCESSING and the owner is dead.
+    pipeline.knowledge.set_status("p1", EntryStatus.PROCESSING)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    pipeline.knowledge.set_status("p1", EntryStatus.PROCESSING)
+    _inject_lock(pipeline.knowledge.db_path, "p1", DEAD_OWNER)
+
+    pipeline.recover_stalled_processing()
+    assert pipeline.knowledge.get("p1").status == EntryStatus.DISTILLED
+    assert pipeline.knowledge.get("p1_summary") is not None
+
+
+@pytest.mark.asyncio
+async def test_a_db_error_reading_under_the_claim_releases_the_lock(tmp_path):
+    pipeline = await _distilled(tmp_path)
+    real_get = pipeline.knowledge.get
+
+    def flaky_get(entry_id, *a, **k):
+        if pipeline.locks.is_locked_live("p1"):
+            raise sqlite3.OperationalError("database is locked")
+        return real_get(entry_id, *a, **k)
+    pipeline.knowledge.get = flaky_get
+
+    result = await pipeline.distill("p1")
+    pipeline.knowledge.get = real_get
+    assert result.errored is True
+    assert pipeline.locks.is_locked_live("p1") is False
+
+
+@pytest.mark.asyncio
+async def test_a_reclaimed_crashed_run_with_an_unsuccessful_summary_is_cleared(tmp_path):
+    pipeline = create_pipeline(_make_config(tmp_path))
+    _add(pipeline, "p1", EntryStatus.PROCESSING)  # crashed mid-store, lock owner dead
+    pipeline.triples.add("A", "relates_to", "B", confidence=0.7, source="paper:p1")
+
+    async def unsuccessful(*a, **k):
+        return {"success": False, "error": "model fell over"}
+    pipeline.summarizer = SimpleNamespace(handle=unsuccessful)
+    await pipeline.distill("p1")
+
+    assert pipeline.knowledge.get("p1").status == EntryStatus.FAILED
+    assert _subjects(pipeline) == []
 
 
 @pytest.mark.asyncio

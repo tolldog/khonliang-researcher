@@ -1299,6 +1299,7 @@ class ResearchPipeline:
         if entry is not None:
             meta = dict(entry.metadata or {})
             meta.pop("distill_storing", None)
+            meta.pop("distill_previous", None)
             if previous == EntryStatus.DISTILLED:
                 meta["last_redistill_error"] = str(error)[:500]
                 meta["last_redistill_failed_at"] = time.time()
@@ -1321,7 +1322,8 @@ class ResearchPipeline:
             entry = self.knowledge.get(entry_id)
             meta = dict((entry.metadata or {}) if entry else {})
             keys = ("distill_attempts", "last_distill_error", "last_distill_failed_at",
-                    "last_redistill_error", "last_redistill_failed_at", "distill_storing")
+                    "last_redistill_error", "last_redistill_failed_at", "distill_storing",
+                    "distill_previous")
             if entry is None or not any(key in meta for key in keys):
                 return
             for key in keys:
@@ -1462,8 +1464,14 @@ class ResearchPipeline:
             result.skipped = True
             return result
 
-        claimed_entry = self.knowledge.get(entry_id, content=False)
         try:
+            # Read under the claim: another drainer may have changed it since
+            # our first read. DISTILLED means intact output a failed run keeps;
+            # the durable marker says so to orphan recovery after a kill (and
+            # drops any stale storing mark: that store finished).
+            claimed_entry = self.knowledge.get(entry_id)
+            previous = (claimed_entry or entry).status
+            self._set_distill_markers(claimed_entry, previous == EntryStatus.DISTILLED)
             still_exists = self.knowledge.set_status(entry_id, EntryStatus.PROCESSING)
         except sqlite3.OperationalError as exc:
             if not _is_transient_sqlite_error(exc):
@@ -1481,9 +1489,6 @@ class ResearchPipeline:
             result.not_found = True
             result.stuck = not released
             return result
-        # Read under the claim: another drainer may have changed it since our read.
-        # DISTILLED means the paper has intact output that a failed run must keep.
-        previous = entry.status if claimed_entry is None else claimed_entry.status
 
         try:
             # Step 1: Summarize (must complete before extraction/assessment).
@@ -1515,6 +1520,9 @@ class ResearchPipeline:
                     "Summarization failed for %s%s",
                     entry_id, f": {result.error}" if result.error else "",
                 )
+                if previous != EntryStatus.DISTILLED:
+                    # A reclaimed crashed run may have left partial output.
+                    self._clear_distillation_artifacts(entry_id)
                 self._mark_distill_failed(
                     entry_id,
                     result.error or summary_resp.get("error") or "summarization failed",
@@ -1809,6 +1817,19 @@ class ResearchPipeline:
         entry = self.knowledge.get(entry_id)
         if entry is not None:
             entry.metadata = {**(entry.metadata or {}), "distill_storing": True}
+            self.knowledge.add(entry)
+
+    def _set_distill_markers(self, entry: Optional[KnowledgeEntry], distilled: bool) -> None:
+        """At claim: ``distill_previous`` records that the paper had complete
+        output when this run began; a leftover ``distill_storing`` is dropped."""
+        if entry is None:
+            return
+        meta = {k: v for k, v in (entry.metadata or {}).items()
+                if k not in ("distill_storing", "distill_previous")}
+        if distilled:
+            meta["distill_previous"] = "distilled"
+        if meta != (entry.metadata or {}):
+            entry.metadata = meta
             self.knowledge.add(entry)
 
     def _set_passage_summaries(self, entry_id: str, summaries: Dict[str, str]) -> None:
@@ -2115,20 +2136,23 @@ class ResearchPipeline:
                 fresh = self.knowledge.get(entry.id)
                 if fresh is None or fresh.status != EntryStatus.PROCESSING:
                     continue
-                # Genuine orphan. If it died before storing (no durable
-                # ``distill_storing`` mark) a re-distill's earlier output is
-                # intact: keep it. Otherwise a crash mid-_store may have
-                # persisted PARTIAL artifacts (some paper:<id> triples / a
-                # summary); clear them so the retry starts clean.
-                if (not (fresh.metadata or {}).get("distill_storing")
-                        and self.knowledge.get(f"{entry.id}_summary", content=False) is not None):
+                # Genuine orphan. A re-distill that had complete output when it
+                # began (``distill_previous``) and died before storing
+                # (no ``distill_storing``) keeps that output. Anything else may
+                # hold PARTIAL artifacts (some paper:<id> triples / a summary),
+                # including orphans from before these marks existed: clear them
+                # so the retry starts clean.
+                meta = fresh.metadata or {}
+                markers = ("distill_storing", "distill_previous")
+                if any(k in meta for k in markers):
+                    fresh.metadata = {k: v for k, v in meta.items() if k not in markers}
+                    self.knowledge.add(fresh)
+                if meta.get("distill_previous") == "distilled" and not meta.get("distill_storing"):
+                    # A re-distill killed before storing: its output is complete.
                     self.knowledge.set_status(entry.id, EntryStatus.DISTILLED)
                     count += 1
                     continue
                 self._clear_distillation_artifacts(entry.id)
-                if (fresh.metadata or {}).get("distill_storing"):
-                    fresh.metadata = {k: v for k, v in fresh.metadata.items() if k != "distill_storing"}
-                    self.knowledge.add(fresh)
                 self.knowledge.set_status(entry.id, EntryStatus.INGESTED)
                 count += 1
             finally:

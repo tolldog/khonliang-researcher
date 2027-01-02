@@ -1,20 +1,23 @@
 """Keep only triples whose terms occur in what the extractor read.
 
 The extractor sometimes copies its prompt's example entities into a paper
-(``X evaluates_on HumanEval`` for papers that never mention HumanEval). A term
-is grounded when every significant word of it occurs in the paper's text or
-summary; a term of three or more distinct significant words may miss one, so
-a paraphrase such as "traditional annotation methods" survives.
+(``X evaluates_on HumanEval`` for papers that never mention HumanEval). This
+check proves a triple's entities are mentioned in the paper's text or
+summary. It does not prove the paper asserts the relation between them.
 
-This is a necessary check, not a sufficient one: it proves the entities are
-mentioned, not that the paper asserts the relation between them.
+A term is split into identifiers and plain words:
 
-Matching folds case and accents (Schünemann = Schunemann), repairs PDF line-wrap
-hyphens, treats a hyphenated pair as its joined word too (Human-Eval =
-HumanEval), drops a plural ``s``, and keeps identifiers: words with digits and
-short upper-case words (C, R, GPT-5) count. Literal ``<placeholder>`` values and
-a bare ``paper`` object are never grounded; ``paper`` as a subject is the
-document itself.
+- identifiers (any token with a digit, an upper-case acronym, a word of at most
+  two letters) must appear exactly, unstemmed; a term with a digit must also
+  appear as one contiguous span (``Llama 3.1`` is not ``Llama 1.3``);
+- plain words may match after accent folding and plural stripping, and a
+  term of three or more distinct plain words may miss one (a paraphrase).
+
+A term with no token at all ("new model", "++") is never grounded. Neither is
+a prompt placeholder (``<benchmark named in the summary>``) or ``paper`` as an
+object; ``paper`` as a subject is the document itself. PDF line-wrap hyphens
+are repaired within a paragraph, and hyphenated identifiers (Hash-RAG,
+Human-Eval) also match their joined form.
 """
 
 from __future__ import annotations
@@ -22,17 +25,23 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from dataclasses import dataclass, field
 from typing import Any, Dict, Iterable, Iterator, List, Set, Tuple
 
-_WORD = re.compile(r"[a-z0-9]+")
-_HYPHEN_PAIR = re.compile(r"([a-z0-9]+)-([a-z0-9]+)")
-_WRAP = re.compile(r"(\w)-\s*\n\s*(\w)")
-_PLACEHOLDER = re.compile(r"\s*<[^<>]*>\s*$")
+_TOKEN = re.compile(r"[^\W_]+")
+_WRAP = re.compile(r"(\w)-[ \t]*\n[ \t]*(\w)")  # one line break, not a paragraph
+_HYPHENATED = re.compile(r"[^\W_]+(?:-[^\W_]+)+")
+_CITATION = re.compile(r"\[P\d+(?:\s*,\s*P\d+)*\]")
+_PLACEHOLDER = re.compile(r"\s*<\s*[A-Za-z]+(?:\s+[A-Za-z]+){2,}\s*>\s*$")
 _STOP = frozenset({
     "the", "and", "for", "with", "from", "into", "via", "its", "their", "this", "that",
     "are", "was", "use", "using", "based", "new", "paper", "approach", "method",
     "methods", "model", "models",
 })
+
+
+def _nfc(text: str) -> str:
+    return unicodedata.normalize("NFC", text).casefold()
 
 
 def _fold(text: str) -> str:
@@ -44,29 +53,50 @@ def _stem(word: str) -> str:
     return word[:-1] if len(word) > 3 and word.endswith("s") and not word.endswith("ss") else word
 
 
-def vocabulary(*texts: str) -> Set[str]:
-    words: Set[str] = set()
+def _compact(text: str) -> str:
+    return "".join(_TOKEN.findall(_nfc(text)))
+
+
+@dataclass
+class Vocabulary:
+    exact: Set[str] = field(default_factory=set)    # NFC tokens, for identifiers
+    loose: Set[str] = field(default_factory=set)    # folded + stemmed, for plain words
+    compact: List[str] = field(default_factory=list)  # separator-free text, for spans
+
+
+def vocabulary(*texts: str) -> Vocabulary:
+    vocab = Vocabulary()
     for text in texts:
         if not text:
             continue
-        folded = _fold(_WRAP.sub(r"\1\2", text))
-        words.update(_stem(w) for w in _WORD.findall(folded))
-        words.update(a + b for a, b in _HYPHEN_PAIR.findall(folded))
-    return words
+        text = _WRAP.sub(r"\1\2", text)
+        exact = _TOKEN.findall(_nfc(text))
+        vocab.exact.update(exact)
+        vocab.loose.update(_stem(_fold(w)) for w in exact)
+        for span in _HYPHENATED.findall(text):
+            parts = span.split("-")
+            if any(p[:1].isupper() or any(c.isdigit() for c in p) for p in parts[1:]):
+                joined = _nfc("".join(parts))  # Hash-RAG -> hashrag
+                vocab.exact.add(joined)
+                vocab.loose.add(_stem(_fold(joined)))
+        vocab.compact.append(_compact(text))
+    return vocab
 
 
 def summary_texts(summary: Any) -> List[str]:
-    """The string values of a summary (dict, or its JSON text): never its keys,
-    and with JSON escapes decoded, so neither counts as evidence."""
+    """The values of a summary (dict, or its JSON text) as text: never its
+    keys or ``[P#]`` citation labels, and with JSON escapes decoded."""
     if isinstance(summary, str):
         try:
             summary = json.loads(summary)
         except ValueError:
-            return [summary]
+            return [_CITATION.sub(" ", summary)]
 
     def walk(value: Any) -> Iterator[str]:
         if isinstance(value, str):
-            yield value
+            yield _CITATION.sub(" ", value)
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            yield str(value)
         elif isinstance(value, dict):
             for v in value.values():
                 yield from walk(v)
@@ -77,43 +107,50 @@ def summary_texts(summary: Any) -> List[str]:
     return list(walk(summary))
 
 
-def _significant(term: str) -> Tuple[Set[str], Set[str]]:
-    """``(words, identifiers)``: identifiers (digits, short upper-case words)
-    count however short and must always match."""
-    words, identifiers = set(), set()
-    for raw in re.findall(r"[^\W_]+", unicodedata.normalize("NFKC", term)):
-        for word in _WORD.findall(_fold(raw)):
-            word = _stem(word)
-            if word in _STOP:
-                continue
-            if any(c.isdigit() for c in word) or (len(word) <= 2 and raw.isupper()):
-                identifiers.add(word)
-            elif len(word) > 2:
-                words.add(word)
-    return words, identifiers
+def _split(term: str) -> Tuple[Set[str], Set[str]]:
+    """``(identifiers, words)`` of a term."""
+    identifiers, words = set(), set()
+    for raw in _TOKEN.findall(unicodedata.normalize("NFC", term)):
+        token = raw.casefold()
+        if token in _STOP:
+            continue
+        if any(c.isdigit() for c in token) or len(token) <= 2 or (raw.isupper() and len(raw) > 1):
+            identifiers.add(token)
+        elif not raw.isascii() and not any(c.isascii() for c in raw):
+            identifiers.add(token)  # unspaced scripts (CJK, Arabic): exact span below
+        else:
+            words.add(_stem(_fold(token)))
+    return identifiers, words
 
 
-def term_grounded(term: str, vocab: Set[str], *, subject: bool = False) -> bool:
+def term_grounded(term: str, vocab: Vocabulary, *, subject: bool = False) -> bool:
     if not term.strip() or _PLACEHOLDER.match(term):
         return False
     if term.strip().casefold() == "paper":
         return subject
-    words, identifiers = _significant(term)
-    if any(i not in vocab for i in identifiers):
-        return False
-    joined = _stem("".join(_WORD.findall(_fold(term))))
-    if len(words) + len(identifiers) > 1 and joined in vocab:
+    identifiers, words = _split(term)
+    if not identifiers and not words:
+        return False  # nothing to find: "new model", "++"
+    compact = _compact(term)
+    if len(identifiers) + len(words) > 1 and compact in vocab.exact:
         return True  # "Hash RAG" / "Hash-RAG" against "HashRAG"
-    missing = sum(w not in vocab for w in words)
+    if any(c.isdigit() for c in compact) and not any(compact in text for text in vocab.compact):
+        return False  # versions and model ids as one span, in order
+    for token in identifiers:
+        if token not in vocab.exact and not (
+            not token.isascii() and any(token in text for text in vocab.compact)
+        ):
+            return False
+    missing = sum(w not in vocab.loose for w in words)
     return missing == 0 or (len(words) >= 3 and missing == 1)
 
 
-def triple_grounded(subject: str, obj: str, vocab: Set[str]) -> bool:
+def triple_grounded(subject: str, obj: str, vocab: Vocabulary) -> bool:
     return term_grounded(subject, vocab, subject=True) and term_grounded(obj, vocab)
 
 
 def ground_triples(
-    triples: Iterable[Dict[str, Any]], vocab: Set[str]
+    triples: Iterable[Dict[str, Any]], vocab: Vocabulary
 ) -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]]:
     """``(kept, dropped)``: a triple is dropped if its subject or object is ungrounded."""
     kept, dropped = [], []
