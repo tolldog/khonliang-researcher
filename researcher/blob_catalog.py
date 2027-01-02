@@ -326,14 +326,19 @@ class BlobCatalog:
             raise BlobIndexError("Blob catalog record not found")
         facets = record.facets
         blob_id = facets["source_blob"]
-        blob = await self.store.call("blob_metadata", {"blob_id": blob_id})
+        selector = {"blob_id": blob_id}
+        blob = await self.store.blob_metadata(selector)
+        if "error" in blob:
+            return {"error": blob["error"]}
         if not any(reg["project"] == project for reg in blob["registrations"]):
             raise BlobIndexError("Source blob is no longer registered in this project")
         if not origin_is_trusted() and blob.get("sensitivity") != "public":
             ids = {key: facets[key] for key in ("document_id", "version_id", "artifact_id", "page") if key in facets}
             return {"record_id": record_id, "blob_id": blob_id, "kind": record.kind, **ids,
                     "excerpt": None, "url": None, "sensitivity": "private", "redacted": "private"}
-        location = await self.store.call("blob_locate", {"blob_id": blob_id})
+        location = await self.store.locate(selector, field="url")
+        if "error" in location:
+            return {"error": location["error"]}
         if record.kind == "ocr_page":
             source = await self.store.call("artifact_excerpt", {
                 "mode": "section", "project": project, **{key: facets[key] for key in (

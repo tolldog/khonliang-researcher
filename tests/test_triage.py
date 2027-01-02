@@ -40,7 +40,7 @@ def backend(tmp_path, monkeypatch):
             result = {"mime": "image/jpeg", "sensitivity": state["sensitivity"],
                       "sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
         elif operation == "blob_locate":
-            result = {"path": str(path)}
+            result = state.get("location_result", {"path": str(path)})
         elif operation == "artifact_list":
             items = [item for item in reversed(artifacts) if all(
                 item["metadata"].get(key) == value for key, value in args["metadata"].items()
@@ -49,8 +49,11 @@ def backend(tmp_path, monkeypatch):
         elif operation == "artifact_get":
             result = {"text": artifacts[int(args["id"])]["content"]}
         elif operation == "artifact_create":
-            result = {"id": str(len(artifacts)), **args}
-            artifacts.append(result)
+            if code := state.get("publish_error"):
+                result = {"error": {"code": code, "message": "Store refused triage publication"}}
+            else:
+                result = {"id": str(len(artifacts)), **args}
+                artifacts.append(result)
         elif operation == "blob_search":
             result = ({"hits": [{"blob_id": "b"}, {"blob_id": "a"}], "truncated": False}
                       if "cursor" in args else {"hits": [{"blob_id": "a"}], "truncated": True,
@@ -144,6 +147,39 @@ async def test_dispatch_schema_oriented_thumbnail_and_durable_cache(backend):
     other_model = await restarted.classify_blob("a", "qwen3.5:9b")
     assert other_model["cached"] is False and other_model["model"] == "qwen3.5:9b"
     assert len(dispatch) == len(artifacts) == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("location", "code"), [
+    ({"path": None}, "forbidden"),
+    ({}, "forbidden"),
+    ({"error": {"code": "not_found", "message": "No such blob"}}, "not_found"),
+    ({"error": {"code": "forbidden", "message": "Blob is not accessible"}}, "forbidden"),
+])
+async def test_triage_returns_location_error_without_classifying(backend, location, code):
+    classifier, _, _, state, _, dispatch, artifacts = backend
+    state["location_result"] = location
+    with _request_scope({"origin": "mcp"}, from_websocket=True):
+        result = await classifier.classify_blob("a")
+    assert result["error"]["code"] == code
+    assert not dispatch and not artifacts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("origin", "code"), [("mcp", "forbidden"), ("agent", "forbidden"), ("mcp", "unavailable")])
+async def test_triage_keeps_public_labels_only_on_untrusted_write_denial(backend, origin, code):
+    classifier, _, _, state, _, _, artifacts = backend
+    state["publish_error"] = code
+    with _request_scope({"origin": origin}, from_websocket=True):
+        if origin == "mcp" and code == "forbidden":
+            result = await classifier.classify_blob("a")
+            assert result["persisted"] is False and result["cached"] is False
+            assert result["labels"] == _LABELS
+            assert [step["step"] for step in result["plan"]] == ["ocr", "describe_photo"]
+        else:
+            with pytest.raises(OCRError, match="Store refused triage publication"):
+                await classifier.classify_blob("a")
+    assert not artifacts
 
 
 @pytest.mark.asyncio

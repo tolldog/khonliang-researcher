@@ -315,9 +315,12 @@ class BlobClassifier:
         if type(force) is not bool:
             raise ValueError("force must be a boolean")
         selector = {"blob_id": blob_id}
-        metadata = await self.store.call("blob_metadata", selector)
+        metadata = await self.store.blob_metadata(selector)
+        if "error" in metadata:
+            return {**selector, "error": metadata["error"]}
         sensitivity = metadata["sensitivity"]
-        if not origin_is_trusted() and sensitivity != "public":
+        untrusted = not origin_is_trusted()
+        if untrusted and sensitivity != "public":
             return {**selector, "sensitivity": "private", "redacted": "private"}
         if not metadata["mime"].startswith("image/"):
             raise ValueError("classify_blob requires an image blob")
@@ -330,6 +333,7 @@ class BlobClassifier:
                 "kind": _ARTIFACT_KIND, "producer": self.caller, "metadata": cache_key, "limit": 1,
             })
             existing = found["artifacts"]
+        persistence = {}
         if existing:
             artifact = await self.store.call("artifact_get", {"id": existing[0]["id"]})
             try:
@@ -337,18 +341,22 @@ class BlobClassifier:
             except ValidationError:
                 raise OCRError("Stored triage result is incomplete") from None
         else:
-            location = await self.store.call("blob_locate", selector)
+            location = await self.store.locate(selector, field="path")
+            if "error" in location:
+                return {**selector, "error": location["error"]}
             data = await asyncio.to_thread(_verified_bytes, location["path"], cache_key["blob_sha256"])
             record = await self._infer(data, model)
             # Store artifacts are immutable. A forced run publishes a new
             # result under the same cache key, selected by the latest lookup.
-            await self.store.call("artifact_create", {
+            written = await self.store.call("artifact_create", {
                 "kind": _ARTIFACT_KIND, "title": f"Blob triage ({model})", "producer": self.caller,
                 "content": record.model_dump_json(),
                 "content_type": "application/json", "metadata": {**cache_key, "source_blob": blob_id},
-            })
+            }, accept_errors=("forbidden",) if untrusted else ())
+            if "error" in written:
+                persistence["persisted"] = False
         plan, models, review = plan_for_labels(record.labels, ocr_model=self.ocr_model, photo_model=self.photo_model)
-        return {**selector, **record.model_dump(exclude={"orientation_needs_review"}),
+        return {**selector, **record.model_dump(exclude={"orientation_needs_review"}), **persistence,
                 "plan": plan, "models_needed": models, "needs_review": review or record.orientation_needs_review,
                 "model": model,
                 "recipe_version": RECIPE_VERSION, "cached": bool(existing)}
