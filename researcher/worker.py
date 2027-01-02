@@ -25,11 +25,13 @@ import sys
 import time
 from typing import Optional
 
+from khonliang.dispatch_hints import dispatch_hints
 from khonliang.knowledge.store import EntryStatus, Tier
 from khonliang_researcher import BaseQueueWorker
 from khonliang_researcher.worker import SKIP
 
 from researcher.batches import DEFER, BatchItem
+from researcher.dispatch import dispatch_queue
 from researcher.pipeline import ResearchPipeline, create_pipeline
 
 logger = logging.getLogger(__name__)
@@ -82,12 +84,13 @@ class DistillWorker(BaseQueueWorker):
             outcome = await self.pipeline.batches.run(self.pipeline, entry)
             logger.info("  batch %s: %s %s", entry.batch_id, outcome.status, outcome.error)
             return SKIP if outcome.status == DEFER else True
-        skipped = await self.pipeline.filter_irrelevant(entry.id)
-        if skipped:
-            logger.info("  SKIPPED (low relevance): %s", entry.title[:60])
-            return True
+        with dispatch_hints(queue=dispatch_queue(self.pipeline.config, "ingest")):
+            skipped = await self.pipeline.filter_irrelevant(entry.id)
+            if skipped:
+                logger.info("  SKIPPED (low relevance): %s", entry.title[:60])
+                return True
 
-        result = await self.pipeline.distill(entry.id)
+            result = await self.pipeline.distill(entry.id)
         if getattr(result, "skipped", False):
             # A live owner claimed the paper in the tiny window between get_next
             # (which already filters live-locked papers) and distill's claim.

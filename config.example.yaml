@@ -63,6 +63,13 @@ ollama_url: http://localhost:11435
 # Omit to disable fallback; dispatcher HTTP errors do not trigger it.
 ollama_fallback_url: http://localhost:11434
 
+# Dispatcher queue names. ingest and interactive can point at dedicated priority
+# queues when those queues are defined in the dispatcher.
+dispatch_queues:
+  batch: batch
+  ingest: default
+  interactive: default
+
 # Local OCR for bus skills and sparse PDF pages via dispatcher /v1/submit.
 ocr:
   enabled: false

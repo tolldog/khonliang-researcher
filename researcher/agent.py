@@ -32,11 +32,13 @@ import sys
 from contextlib import contextmanager, suppress
 from types import MethodType
 
+from khonliang.dispatch_hints import dispatch_hints
 from khonliang_bus import BaseAgent, Skill, Welcome, WelcomeEntryPoint
 from khonliang_bus.connector import BusConnector
 from khonliang_bus.context import origin_is_trusted
 
 from researcher.blob_catalog import BlobCatalog, BlobIndexError
+from researcher.dispatch import DispatchError, dispatch_queue
 from researcher.ingest_jobs import (
     IngestJobStore,
     IngestQueueFull,
@@ -44,12 +46,26 @@ from researcher.ingest_jobs import (
     run_ingest_job,
 )
 from researcher.ingest_watcher import IngestWatcherRegistry, IngestWatcherStore
-from researcher.dispatch import DispatchError
 from researcher.ocr import OCRError, OCRStore, fetch_options
 from researcher.photo import PhotoDescriber
 from researcher.self_catalog import entry_sensitivity_facets
 
 logger = logging.getLogger(__name__)
+
+# Both native skills and MCP tools bridged onto the bus use this dispatch path.
+# Graph/FTS-only reads (such as concept_expand) and batch control use no model.
+_MODEL_SKILLS = frozenset({
+    "brief_idea", "brief_on", "browse_feeds", "consume_research_request",
+    "describe_photo", "describe_photos", "distill_paper", "distill_paper_async",
+    "distill_pending", "distill_repo_docs", "embed_catalog_query",
+    "evaluate_capability", "fetch_paper", "fetch_papers_batch", "index_blob_catalog",
+    "ingest_file", "ingest_file_async", "ingest_from_artifact", "ingest_github",
+    "ingest_github_async", "ingest_idea", "ingest_idea_async", "ingest_url_with_body",
+    "ocr_document", "ocr_page", "research_capabilities", "research_idea",
+    "scan_codebase", "score_relevance", "synergize", "synergize_compare",
+    "synergize_concepts", "synthesize_landscape", "synthesize_project",
+    "synthesize_topic",
+})
 
 _MAX_UNTRUSTED_RESYNC_ROWS = 2000
 _CATALOG_PAGE_SIZE = 128
@@ -1824,6 +1840,12 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 status["result"].update(title=None, redacted="private")
         return status
 
+    async def dispatch_request(self, msg):
+        if msg.get("operation") not in _MODEL_SKILLS:
+            return await BaseAgent._dispatch_request(self, msg)
+        with dispatch_hints(queue=dispatch_queue(pipeline.config, "interactive")):
+            return await BaseAgent._dispatch_request(self, msg)
+
     async def start(self):
         skills = self._all_skills()
         collabs = self.register_collaborations()
@@ -2111,6 +2133,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
     agent._spawn_ingest_job = MethodType(_spawn_ingest_job, agent)
     agent._start_distill_worker = MethodType(_start_distill_worker, agent)
     agent._stop_distill_worker = MethodType(_stop_distill_worker, agent)
+    agent._dispatch_request = MethodType(dispatch_request, agent)
     agent.start = MethodType(start, agent)
     agent.shutdown = MethodType(shutdown, agent)
 
