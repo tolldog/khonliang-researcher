@@ -219,6 +219,29 @@ async def test_inscription_uses_existing_ocr_and_validates_studio(backend):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(("imprint", "candidate", "name"), [
+    ("PHOTOGRAPHIE\nVON\nH. SCHÜNEMANN", "photographie von h. schunemann", "H. SCHÜNEMANN"),
+    ("Photograph by M. O’Néill", "photograph by m. o’neill", "M. O’Néill"),
+    ("Photography of J. Évans", "photography of J. Evans", "J. Évans"),
+    ("Atelier d’Émile", "atelier d’Emile", "Émile"),
+    ("Studio of J. Évans — Photographer.", "studio of j. evans — photographer.", "J. Évans"),
+    ("S. Müller, Fotograf", "s. muller, fotograf", "S. Müller"),
+    ("S. Müller — Photographe", "s. muller — photographe", "S. Müller"),
+    ("Photographie von", "photographie von", None),
+])
+async def test_studio_name_omits_boilerplate_but_preserves_ocr_spelling(backend, imprint, candidate, name):
+    _, _, output, tokens, service = backend
+    output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
+    tokens.update(answer=imprint, studio={"name": candidate, "city": None, "address": None})
+
+    result = await service.describe_photo("blob_a")
+
+    assert result["studio"]["name"] == name
+    assert result["studio"]["provenance"] == ("imprint_ocr" if name else None)
+    assert result["inscriptions"][0]["text"] == imprint
+
+
+@pytest.mark.asyncio
 async def test_truncated_studio_attribution_keeps_imprint_text(backend):
     _, _, output, tokens, service = backend
     output["text_regions"] = [{"box": [320, 90, 455, 350], "kind": "studio_imprint"}]
@@ -305,6 +328,20 @@ def test_margin_finds_address_separate_from_the_logo():
     logo, address = photo._margin_regions(image)
     assert logo[0] <= 140 < logo[2] < 500
     assert 500 < address[0] <= 690 < address[2]
+
+
+def test_inscription_crop_keeps_edge_letters_outside_vision_box():
+    image = Image.new("RGB", (1000, 400), "white")
+    draw = ImageDraw.Draw(image)
+    draw.rectangle((648, 330, 659, 350), fill="black")
+    draw.rectangle((887, 330, 907, 350), fill="black")
+
+    crop = photo._inscription_crop(image, (570, 760, 844, 910))
+
+    assert crop is not None
+    with Image.open(io.BytesIO(crop)) as captured:
+        columns, _ = captured.convert("L").point(lambda value: 255 if value < 128 else 0).getprojection()
+    assert sum(ink and (x == 0 or not columns[x - 1]) for x, ink in enumerate(columns)) == 2
 
 
 def test_high_entropy_photo_crop_fits_dispatcher_request_limit():
