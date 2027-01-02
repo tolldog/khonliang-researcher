@@ -19,7 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_valida
 from researcher.dispatch import DispatchError, submit_local_chat
 from researcher.model_locality import is_cloud_alias, trusted_model_names
 from researcher.ocr import (
-    OCR, OCRError, OCRStore, _MAX_PIXELS, _encode_local_jpeg,
+    OCR, OCRError, OCRStore, _MAX_PIXELS, _OCRTruncated, _encode_local_jpeg,
     _ollama_slot, _runs, _tiles, _verified_bytes,
 )
 
@@ -131,6 +131,11 @@ class _LocalInscriptionOCR(OCR):
         return _tiles(
             image, mode, single_tile=True, max_tile_bytes=self._max_tile_bytes, encode=_encode_local_jpeg,
         )
+
+    def _generation_options(self, size: dict) -> dict:
+        # Give small imprints room for a few lines without letting false crops
+        # run to the model's context limit. Large crops still have a hard cap.
+        return {"num_predict": min(512, 64 + size["width"] * size["height"] // 2000)}
 
 
 def _oriented_photo(data: bytes) -> Image.Image:
@@ -391,6 +396,8 @@ class PhotoDescriber:
                 result = await submit_local_chat(
                     session, caller=self.caller, role="describe_photo", model=model, schema=_VISION_SCHEMA,
                     timeout_s=self.timeout_s,
+                    # The image and schema share the context with reasoning and JSON output.
+                    options={"num_ctx": 8192, "num_predict": 4096},
                     messages=[{"role": "user", "content": content, "images": [preview]}],
                 )
         try:
@@ -416,17 +423,20 @@ class PhotoDescriber:
                 continue
             boxes.append(box)
             crop = await asyncio.to_thread(_inscription_crop, photo, box)
-            if crop is None:
-                record = {}
-            else:
-                # _recognize takes its own slot; never nest it under the vision slot.
-                _, record, _ = await ocr._recognize(crop, "text")
+            record = {}
+            review_reason = "No legible text recognized."
+            if crop is not None:
+                try:
+                    # _recognize takes its own slot; never nest it under the vision slot.
+                    _, record, _ = await ocr._recognize(crop, "text")
+                except _OCRTruncated:
+                    review_reason = "OCR runaway/truncated"
             raw_text = record.get("text", "").strip()
             confidence, script = record.get("confidence"), record.get("script_hint", "indeterminate")
             inscriptions.append({
                 "text": raw_text[:500] or None, "kind": kind, "box": list(box),
                 "script_hint": script, "confidence": confidence, "inferred": True,
-                **({"review_reason": "No legible text recognized."} if not raw_text else {}),
+                **({"review_reason": review_reason} if not raw_text else {}),
                 "needs_review": not raw_text or len(raw_text) > 500 or kind == "handwriting"
                 or script not in {"printed", "typed"} or confidence is None
                 or confidence < ocr.review_threshold or record.get("needs_review", False),

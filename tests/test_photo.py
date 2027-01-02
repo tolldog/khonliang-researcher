@@ -94,6 +94,8 @@ def backend(tmp_path, monkeypatch):
             assert json["timeout_s"] == 40 and session.timeout.total > json["timeout_s"]
             answer = tokens.get("answer", "Example Studio, Testville")
             result = {"text": answer, "logprobs": [{"token": answer, "logprob": tokens["logprob"]}]}
+            if tokens.pop("truncate_next", False):
+                result["stop_reason"] = "length"
         response.body = {"locality": "gpu_local", "result": result}
         yield response
 
@@ -198,6 +200,33 @@ async def test_box_order_override_updates_prompt_and_bypasses_a_saved_recipe(bac
     assert result["artifacts"][0]["artifact_id"] != old["artifacts"][0]["artifact_id"]
     assert result["inscriptions"][0]["box"] == [90, 320, 350, 455]
     assert "[left, top, right, bottom]" in calls[-1]["messages"][0]["content"]
+
+
+@pytest.mark.asyncio
+async def test_truncated_inscription_keeps_the_photo_and_other_text(backend):
+    store, calls, output, tokens, service = backend
+    with Image.open(store.path) as image:
+        draw = ImageDraw.Draw(image)
+        for top in (108, 122, 136, 150):
+            for left in range(275, 370, 9):
+                draw.rectangle((left, top, left + 4, top + 7), fill="black")
+        image.save(store.path)
+    output["text_regions"] = [
+        {"kind": "handwriting", "box": [300, 90, 470, 320]},
+        {"kind": "studio_imprint", "box": [275, 500, 570, 810]},
+    ]
+    tokens["truncate_next"] = True
+
+    result = await service.describe_photo("blob_a")
+
+    first, second = result["inscriptions"]
+    assert first["text"] is None and first["needs_review"]
+    assert first["review_reason"] == "OCR runaway/truncated"
+    assert second["text"] == "Example Studio, Testville"
+    assert result["needs_review"] and result["description"]["people_count"] == 2
+    assert result["status"] == "created"
+    small_budget, large_budget = (call["options"]["num_predict"] for call in calls[1:])
+    assert 0 < small_budget < large_budget <= 512
 
 
 def test_margin_finds_address_separate_from_the_logo():
