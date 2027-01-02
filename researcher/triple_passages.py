@@ -68,6 +68,20 @@ class TriplePassageStore:
         finally:
             conn.close()
 
+    def remove_triple(self, entry_id: str, subject: str, predicate: str, obj: str) -> int:
+        """Drop ``entry_id``'s links for one triple (``predicate`` normalized)."""
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cur = conn.execute(
+                "DELETE FROM triple_passages WHERE entry_id = ? AND subject = ? "
+                "AND predicate = ? AND object = ?",
+                (entry_id, subject, predicate, obj),
+            )
+            conn.commit()
+            return cur.rowcount
+        finally:
+            conn.close()
+
     def passages_for(self, concept: str, limit: int) -> List[Tuple[str, str]]:
         """``(entry_id, passage_id)`` of passages stating a live triple about
         ``concept`` (as subject or object), highest triple confidence first."""

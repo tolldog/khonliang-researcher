@@ -5,7 +5,7 @@ import yaml
 from khonliang.knowledge.store import EntryStatus, KnowledgeEntry, Tier
 
 from researcher.batches import _op_reextract_triples
-from researcher.grounding import ground_triples, term_grounded, vocabulary
+from researcher.grounding import ground_triples, summary_texts, term_grounded, triple_grounded, vocabulary
 from researcher.pipeline import create_pipeline
 from researcher.roles import _PLACEHOLDER_AUTHOR
 
@@ -27,6 +27,36 @@ def test_copied_example_entities_are_dropped_and_paraphrases_kept():
     assert len(kept) == 3
 
 
+@pytest.mark.parametrize("term, text, grounded", [
+    # found by the red-team pass
+    ("<benchmark named in the summary>", "A benchmark named in the summary is HumanEval.", False),
+    ("retrieval", "dense retrie-\nval over passages", True),
+    ("Schünemann", "Heinrich Schunemann, farmer", True),
+    ("HumanEval", "evaluated on Human-Eval", True),
+    ("Transformer architectures", "a transformer architecture", True),
+    ("HashRAG", "we call it Hash-RAG", True),
+    ("GPT-5", "compared with GPT-4o", False),
+    ("Llama 3.2", "Llama 3.1 baseline", False),
+    ("C", "written in Rust", False),
+    ("C", "written in C", True),
+])
+def test_adversarial_terms(term, text, grounded):
+    assert term_grounded(term, vocabulary(text)) is grounded
+
+
+def test_summary_keys_and_escapes_are_not_evidence():
+    summary = '{"keywords": ["x"], "authors": ["Sch\\u00fcnemann"]}'
+    vocab = vocabulary(*summary_texts(summary))
+    assert term_grounded("Schünemann", vocab)
+    assert not term_grounded("keywords", vocab)
+
+
+def test_paper_is_a_subject_not_an_object():
+    vocab = vocabulary("AFlow is tested on MBPP")
+    assert triple_grounded("paper", "MBPP", vocab)
+    assert not triple_grounded("AFlow", "paper", vocab)
+
+
 def test_a_short_term_needs_every_word():
     vocab = vocabulary("graph neural networks")
     assert term_grounded("graph networks", vocab)
@@ -35,7 +65,7 @@ def test_a_short_term_needs_every_word():
 
 @pytest.mark.parametrize("name, placeholder", [
     ("Author 1", True), ("author2", True), ("<author name as written in the paper>", True),
-    ("Moses S. Charikar", False), ("Authorship Team", False),
+    ("Moses S. Charikar", False), ("Authorship Team", False), ("<b>J. Smith</b>", False),
 ])
 def test_placeholder_authors(name, placeholder):
     assert bool(_PLACEHOLDER_AUTHOR.match(name)) is placeholder
@@ -82,7 +112,10 @@ def test_prune_reports_then_removes_only_ungrounded_triples(pipeline):
     assert (report["ungrounded"], report["removed"]) == (1, 0)
     assert len(_papers_triples(pipeline)) == 2
 
+    pipeline.triple_passages.link("p1", "AFlow", "evaluates_on", "HumanEval", ["p1#0"])
     assert pipeline.prune_ungrounded_triples(apply=True)["removed"] == 1
     assert _papers_triples(pipeline) == [("AFlow", "MBPP")]
+    # The pruned paper's passage is no longer cited for the surviving fact.
+    assert pipeline.triple_passages.remove_entry("p1") == 0
     # Another paper's assertion of the same fact survives (that paper has no text here).
     assert _papers_triples(pipeline, "other") == [("AFlow", "HumanEval")]

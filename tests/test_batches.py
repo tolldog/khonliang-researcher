@@ -23,7 +23,7 @@ from researcher.server import create_research_server
 from researcher.worker import DistillWorker
 
 # Over the zero_triples 1000-char floor, and names what _extractor returns.
-BODY = "Hash-RAG uses deep hashing. " + "word " * 400
+BODY = "Hash-RAG uses deep hashing. A uses B. " + "word " * 400
 SUMMARY = {"title": "p", "key_findings": ["x"]}
 
 

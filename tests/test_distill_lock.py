@@ -282,14 +282,7 @@ async def test_distill_failure_clears_partial_artifacts(tmp_path):
 async def test_failed_redistill_keeps_the_previous_distillation(tmp_path, failure):
     # Re-distilling a DISTILLED paper and failing before anything is stored
     # must leave its summary and triples, not wipe a good result.
-    pipeline = create_pipeline(_make_config(tmp_path))
-    _add(pipeline, "p1", EntryStatus.INGESTED)
-    pipeline.summarizer = SimpleNamespace(handle=_ok_summary)
-
-    async def one_triple(*a, **k):
-        return {"success": True, "triples": [{"subject": "A", "predicate": "relates_to", "object": "B"}]}
-    pipeline.extractor = SimpleNamespace(handle=one_triple)
-    assert (await pipeline.distill("p1")).success
+    pipeline = await _distilled(tmp_path)
 
     async def bad_summary(*a, **k):
         if failure == "raises":
@@ -302,10 +295,123 @@ async def test_failed_redistill_keeps_the_previous_distillation(tmp_path, failur
     assert result.success is False
     entry = pipeline.knowledge.get("p1")
     assert entry.status == EntryStatus.DISTILLED
-    assert entry.metadata["distill_attempts"] == 1  # the failure is still recorded
+    # Recorded, but outside the first-distill retry budget.
+    assert "distill_attempts" not in entry.metadata and entry.metadata["last_redistill_error"]
     assert pipeline.knowledge.get("p1_summary") is not None
-    assert [t.subject for t in pipeline.triples.get(limit=None) if "paper:p1" in t.sources] == ["A"]
+    assert _subjects(pipeline) == ["Alpha"]
     assert pipeline.locks.is_locked_live("p1") is False
+
+
+async def _distilled(tmp_path, triples=(("Alpha", "Beta"),)):
+    pipeline = create_pipeline(_make_config(tmp_path))
+    pipeline.knowledge.add(KnowledgeEntry(
+        id="p1", tier=Tier.IMPORTED, title="p1", content="Alpha improves on Beta. Gamma uses Delta.",
+        scope="research", tags=["paper"], status=EntryStatus.INGESTED, metadata={"sensitivity": "public"},
+    ))
+    pipeline.summarizer = SimpleNamespace(handle=_ok_summary)
+
+    async def extract(*a, **k):
+        return {"success": True, "triples": [
+            {"subject": s, "predicate": "improves_on", "object": o} for s, o in triples]}
+    pipeline.extractor = SimpleNamespace(handle=extract)
+    assert (await pipeline.distill("p1")).success
+    return pipeline
+
+
+def _subjects(pipeline):
+    return sorted(t.subject for t in pipeline.triples.get(limit=None) if "paper:p1" in t.sources)
+
+
+@pytest.mark.asyncio
+async def test_repeated_failed_redistills_never_exhaust_a_later_crash(tmp_path):
+    pipeline = await _distilled(tmp_path)
+
+    async def bad_summary(*a, **k):
+        return {"success": False, "error": "ollama down"}
+    pipeline.summarizer = SimpleNamespace(handle=bad_summary)
+    for _ in range(3):
+        await pipeline.distill("p1")
+    assert pipeline.knowledge.get("p1").status == EntryStatus.DISTILLED
+    assert "distill_attempts" not in pipeline.knowledge.get("p1").metadata
+
+    pipeline.summarizer = SimpleNamespace(handle=_ok_summary)
+
+    def store_boom(entry, result):
+        raise RuntimeError("store crashed")
+    real_store = pipeline._store_distillation
+    pipeline._store_distillation = store_boom
+    await pipeline.distill("p1")
+    # First crash counts as attempt 1, so the queue retries it.
+    assert pipeline.knowledge.get("p1").metadata["distill_attempts"] == 1
+    pipeline._store_distillation = real_store
+    assert (await pipeline.distill("p1")).success
+
+
+@pytest.mark.asyncio
+async def test_cancelled_redistill_keeps_the_previous_distillation(tmp_path):
+    pipeline = await _distilled(tmp_path)
+
+    async def hang(*a, **k):
+        await asyncio.sleep(60)
+    pipeline.summarizer = SimpleNamespace(handle=hang)
+    task = asyncio.create_task(pipeline.distill("p1"))
+    await asyncio.sleep(0.05)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert pipeline.knowledge.get("p1").status == EntryStatus.DISTILLED
+    pipeline.recover_stalled_processing()
+    assert pipeline.knowledge.get("p1_summary") is not None and _subjects(pipeline) == ["Alpha"]
+
+
+@pytest.mark.parametrize("storing, kept", [(False, True), (True, False)])
+@pytest.mark.asyncio
+async def test_recovery_after_a_kill_keeps_output_unless_storing_began(tmp_path, storing, kept):
+    # A hard kill skips every handler: the row is PROCESSING with a dead lock.
+    pipeline = await _distilled(tmp_path)
+    if storing:
+        pipeline._set_distill_storing("p1")
+    pipeline.knowledge.set_status("p1", EntryStatus.PROCESSING)
+    _inject_lock(pipeline.knowledge.db_path, "p1", DEAD_OWNER)
+
+    assert pipeline.recover_stalled_processing() == 1
+    entry = pipeline.knowledge.get("p1")
+    assert entry.status == (EntryStatus.DISTILLED if kept else EntryStatus.INGESTED)
+    assert (pipeline.knowledge.get("p1_summary") is not None) is kept
+    assert "distill_storing" not in entry.metadata
+
+
+@pytest.mark.asyncio
+async def test_a_reclaimed_crashed_run_that_fails_again_is_cleared(tmp_path):
+    pipeline = create_pipeline(_make_config(tmp_path))
+    _add(pipeline, "p1", EntryStatus.PROCESSING)  # crashed mid-store, lock owner dead
+    pipeline.triples.add("A", "relates_to", "B", confidence=0.7, source="paper:p1")
+
+    async def timeout(*a, **k):
+        raise TimeoutError("summarizer timed out")
+    pipeline.summarizer = SimpleNamespace(handle=timeout)
+    await pipeline.distill("p1")
+
+    assert pipeline.knowledge.get("p1").status == EntryStatus.FAILED
+    assert _subjects(pipeline) == []
+
+
+@pytest.mark.asyncio
+async def test_redistill_replaces_the_previous_triples(tmp_path):
+    pipeline = await _distilled(tmp_path)  # Alpha -> Beta
+
+    async def extract(*a, **k):
+        return {"success": True, "triples": [
+            {"subject": "Gamma", "predicate": "uses_method", "object": "Delta"},
+            {"subject": "Gamma", "predicate": "evaluates_on", "object": "HumanEval"},  # copied example
+        ]}
+    pipeline.extractor = SimpleNamespace(handle=extract)
+    result = await pipeline.distill("p1")
+
+    assert _subjects(pipeline) == ["Gamma"]
+    # Consumers of the result (digest, MCP) see the stored set, not the raw one.
+    assert [t["object"] for t in result.triples] == ["Delta"]
 
 
 @pytest.mark.asyncio

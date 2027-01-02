@@ -56,7 +56,7 @@ _SECTIONS_PREFIX = (
 # Section map: short JSON, so most of the window goes to passage text.
 _SECTION_MAX_TOKENS = 1024
 _SECTION_PREFIX = "Summarize these passages of one research paper:\n\n"
-_PLACEHOLDER_AUTHOR = re.compile(r"\s*(<.*>|author\s*\d+)\s*$", re.IGNORECASE)
+_PLACEHOLDER_AUTHOR = re.compile(r"\s*(<[^<>]*>|author\s*\d+)\s*$", re.IGNORECASE)
 
 
 def input_budget_chars(

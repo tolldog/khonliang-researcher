@@ -215,10 +215,10 @@ async def _op_reextract_triples(pipeline: "ResearchPipeline", entry_id: str) -> 
     resp = await pipeline.extractor.handle(summary.content)
     if not resp.get("success"):
         return Outcome(FAILED, resp.get("error") or "extraction failed")
-    from researcher.grounding import ground_triples, vocabulary
+    from researcher.grounding import ground_triples, summary_texts, vocabulary
 
     paper = pipeline.knowledge.get(entry_id)
-    sources = (summary.content or "", (paper.content if paper else "") or "")
+    sources = ((paper.content if paper else "") or "", *summary_texts(summary.content or ""))
     triples, _ = ground_triples(
         (t for t in resp.get("triples") or [] if isinstance(t, dict)), vocabulary(*sources)
     )

@@ -23,7 +23,8 @@ Allowed predicates:
 - requires: X depends on or needs Y
 
 Rules:
-- 5-15 triples per paper
+- Up to 15 triples per paper; return {"triples": []} when the summary states
+  no such relationship. Never pad the list to reach a count.
 - Subject/object must be specific named entities or concepts taken from the
   summary, not generic terms ("previous approaches", "other frameworks")
 - Confidence 0.0-1.0 based on how explicitly the relationship is stated

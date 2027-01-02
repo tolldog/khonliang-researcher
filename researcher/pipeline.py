@@ -139,6 +139,9 @@ class DistillResult:
     # ``passage_summaries`` onto the paper's passages.
     summary_tree: Optional[Dict[str, Any]] = None
     passage_summaries: Dict[str, str] = field(default_factory=dict)
+    # Why a long paper fell back to one summarizer call (truncated, no
+    # passage citations), stored on the summary so such papers can be found.
+    summary_fallback: Optional[str] = None
     success: bool = False
     # True when distill was a no-op because a live owner already holds the lock
     # — a skip, NOT a failure (must not count against a worker's retry budget).
@@ -1289,14 +1292,20 @@ class ResearchPipeline:
         entry after a backoff until ``distill_retry.max_attempts``.
 
         ``previous`` DISTILLED means the failed run never touched the paper's
-        earlier summary and triples: the paper goes back to DISTILLED (the
-        attempt stays recorded) instead of FAILED over intact output."""
+        earlier summary and triples: the paper goes back to DISTILLED and the
+        failure is recorded as a re-distill failure, outside the retry budget
+        of first distills."""
         entry = self.knowledge.get(entry_id)
         if entry is not None:
             meta = dict(entry.metadata or {})
-            meta["distill_attempts"] = int(meta.get("distill_attempts") or 0) + 1
-            meta["last_distill_error"] = str(error)[:500]
-            meta["last_distill_failed_at"] = time.time()
+            meta.pop("distill_storing", None)
+            if previous == EntryStatus.DISTILLED:
+                meta["last_redistill_error"] = str(error)[:500]
+                meta["last_redistill_failed_at"] = time.time()
+            else:
+                meta["distill_attempts"] = int(meta.get("distill_attempts") or 0) + 1
+                meta["last_distill_error"] = str(error)[:500]
+                meta["last_distill_failed_at"] = time.time()
             entry.metadata = meta
             self.knowledge.add(entry)
         self.knowledge.set_status(
@@ -1311,9 +1320,11 @@ class ResearchPipeline:
         try:
             entry = self.knowledge.get(entry_id)
             meta = dict((entry.metadata or {}) if entry else {})
-            if entry is None or "distill_attempts" not in meta:
+            keys = ("distill_attempts", "last_distill_error", "last_distill_failed_at",
+                    "last_redistill_error", "last_redistill_failed_at", "distill_storing")
+            if entry is None or not any(key in meta for key in keys):
                 return
-            for key in ("distill_attempts", "last_distill_error", "last_distill_failed_at"):
+            for key in keys:
                 meta.pop(key, None)
             entry.metadata = meta
             self.knowledge.add(entry)
@@ -1428,7 +1439,6 @@ class ResearchPipeline:
             return DistillResult(entry_id=entry_id, title="NOT FOUND", not_found=True)
 
         result = DistillResult(entry_id=entry_id, title=entry.title)
-        previous = entry.status
         storing = False
 
         # Take the distill lock. If a LIVE owner already holds it, another drainer
@@ -1452,6 +1462,7 @@ class ResearchPipeline:
             result.skipped = True
             return result
 
+        claimed_entry = self.knowledge.get(entry_id, content=False)
         try:
             still_exists = self.knowledge.set_status(entry_id, EntryStatus.PROCESSING)
         except sqlite3.OperationalError as exc:
@@ -1470,12 +1481,24 @@ class ResearchPipeline:
             result.not_found = True
             result.stuck = not released
             return result
+        # Read under the claim: another drainer may have changed it since our read.
+        # DISTILLED means the paper has intact output that a failed run must keep.
+        previous = entry.status if claimed_entry is None else claimed_entry.status
 
         try:
             # Step 1: Summarize (must complete before extraction/assessment).
             # A paper one call can't read whole is summarized as a tree
             # over its passages; the summarizer then reads the top level.
-            tree = await self._summary_tree(entry)
+            from researcher.summary_tree import SummaryTreeError
+
+            try:
+                tree = await self._summary_tree(entry)
+            except SummaryTreeError as exc:
+                # One section the model would not summarize must not fail the
+                # paper: summarize it in one call (truncated, no passage citations).
+                logger.warning("Summary tree failed for %s, summarizing in one call: %s", entry_id, exc)
+                result.summary_fallback = str(exc)[:500]
+                tree = None
             if tree is None:
                 summary_resp = await self.summarizer.handle(entry.content)
             else:
@@ -1544,27 +1567,41 @@ class ResearchPipeline:
             for r in results[1:]:
                 if isinstance(r, tuple) and r[1] is not None:
                     result.assessments[r[0]] = r[1]
+            # Every consumer (store, digest, MCP result) sees the same grounded set.
+            result.triples = self._grounded(entry, result.summary, result.triples)
 
-            # Store results — marks the source entry DISTILLED
+            # Store results — marks the source entry DISTILLED. The durable
+            # mark tells orphan recovery a kill from here on may have left
+            # partial output (before it, the previous output is intact).
+            self._set_distill_storing(entry_id)
             storing = True
             self._store_distillation(entry, result)
             self._clear_distill_failures(entry_id)
         except Exception as exc:
             # An unhandled error (e.g. summarizer timeout) must set a terminal
-            # status, not leave the row PROCESSING. CancelledError is
-            # BaseException on 3.11+, so a shutdown/kill still propagates and
-            # leaves PROCESSING — reclaimed via the lock when the dead owner is
-            # noticed.
+            # status, not leave the row PROCESSING.
             logger.warning("Distillation failed for %s", entry_id, exc_info=True)
-            if storing:
-                # A mid-_store crash may have persisted partial summary/triples;
-                # clear them so a FAILED row leaves no stale artifacts behind.
+            if storing or previous != EntryStatus.DISTILLED:
+                # A mid-_store crash (or an earlier crashed run this one
+                # reclaimed) may have left partial summary/triples; clear them
+                # so a FAILED row leaves no stale artifacts behind.
                 self._clear_distillation_artifacts(entry_id)
                 self._mark_distill_failed(entry_id, repr(exc))
             else:
                 # Nothing was written: a re-distill keeps the previous output.
                 self._mark_distill_failed(entry_id, repr(exc), previous=previous)
             return result
+        except BaseException:
+            # Cancelled (shutdown, a cancelled job). Before storing, a
+            # re-distill's previous output is intact: say so now rather than
+            # leave PROCESSING for orphan recovery to scrub. Once storing
+            # started, stay PROCESSING so recovery clears the partial output.
+            if not storing and previous == EntryStatus.DISTILLED:
+                try:
+                    self.knowledge.set_status(entry_id, EntryStatus.DISTILLED)
+                except Exception:
+                    logger.warning("could not restore %s after cancel", entry_id, exc_info=True)
+            raise
         finally:
             # Runs before the enclosing return actually hands control back, so
             # mutating ``result`` here is visible on both the success path
@@ -1637,10 +1674,8 @@ class ResearchPipeline:
             (t for t in triples if isinstance(t, dict)), vocabulary(*source_texts)
         )
         if dropped:
-            logger.info(
-                "Dropped %d ungrounded triple(s) for %s: %s", len(dropped), entry_id,
-                "; ".join(f"{t.get('subject')} {t.get('predicate')} {t.get('object')}" for t in dropped[:5]),
-            )
+            # Counts only: entity names of private documents stay out of logs.
+            logger.info("Dropped %d ungrounded triple(s) for %s", len(dropped), entry_id)
         links = getattr(self, "triple_passages", None)
         if links is not None:
             links.remove_entry(entry_id)
@@ -1672,10 +1707,12 @@ class ResearchPipeline:
         source also asserts survives. Papers without stored text are skipped."""
         from collections import Counter
 
-        from researcher.grounding import term_grounded, vocabulary
+        from researcher.grounding import summary_texts, triple_grounded, vocabulary
+        from researcher.self_catalog import entry_sensitivity_facets
 
         stats: Dict[str, Any] = {"papers": 0, "triples": 0, "ungrounded": 0,
-                                 "papers_affected": 0, "removed": 0}
+                                 "papers_affected": 0, "removed": 0, "private_withheld": 0}
+        links = getattr(self, "triple_passages", None)
         top: Counter = Counter()
         rows: Dict[str, List[tuple]] = {}
         for subject, predicate, obj, src in self._triples_for_sources_like("paper:"):
@@ -1685,19 +1722,26 @@ class ResearchPipeline:
             if paper is None or not paper.content:
                 continue
             summary = self.knowledge.get(f"{entry_id}_summary")
-            vocab = vocabulary(paper.content, summary.content if summary else "")
+            vocab = vocabulary(paper.content, *summary_texts(summary.content if summary else ""))
             stats["papers"] += 1
             stats["triples"] += len(triples)
-            bad = [t for t in triples if not (term_grounded(t[0], vocab) and term_grounded(t[2], vocab))]
+            bad = [t for t in triples if not triple_grounded(t[0], t[2], vocab)]
             if not bad:
                 continue
             stats["ungrounded"] += len(bad)
             stats["papers_affected"] += 1
-            top.update((s, o) for s, _, o, _ in bad)
+            facets = entry_sensitivity_facets(paper)
+            if facets.get("source_blob") or facets.get("sensitivity") != "public":
+                stats["private_withheld"] += len(bad)  # never print private entity names
+            else:
+                top.update((s, o) for s, _, o, _ in bad)
             if apply:
                 # remove_source is True only when the triple itself goes; count tokens retracted.
-                for t in bad:
-                    self.triples.remove_source(*t)
+                for subject, predicate, obj, src in bad:
+                    self.triples.remove_source(subject, predicate, obj, src)
+                    if links is not None:
+                        links.remove_triple(entry_id, subject,
+                                            normalize_predicate(predicate, self.triples.predicate_aliases), obj)
                 stats["removed"] += len(bad)
         stats["top"] = top.most_common(15)
         return stats
@@ -1738,20 +1782,34 @@ class ResearchPipeline:
         stored = passages.get_passages(entry.id)
         if len(stored) < 2 or content_length <= self.summarizer.input_chars(content_length):
             return None
-        from researcher.summary_tree import SummaryTreeError, build_summary_tree
+        from researcher.summary_tree import build_summary_tree
 
-        try:
-            return await build_summary_tree(
-                stored,
-                section,
-                reduce_chars=self.summarizer.input_chars(content_length, sections=True),
-                slots=self._distill_llm_slots(),
-            )
-        except SummaryTreeError as exc:
-            # One section the model would not summarize must not fail the
-            # paper: summarize it in one call (truncated, no passage citations).
-            logger.warning("Summary tree failed for %s, summarizing in one call: %s", entry.id, exc)
-            return None
+        return await build_summary_tree(
+            stored,
+            section,
+            reduce_chars=self.summarizer.input_chars(content_length, sections=True),
+            slots=self._distill_llm_slots(),
+        )
+
+    def _grounded(self, entry: KnowledgeEntry, summary: Any, triples: List[Any]) -> List[Dict[str, Any]]:
+        """The extractor triples grounded in the paper's text and summary."""
+        from researcher.grounding import ground_triples, summary_texts, vocabulary
+
+        kept, dropped = ground_triples(
+            (t for t in triples or [] if isinstance(t, dict)),
+            vocabulary(entry.content or "", *summary_texts(summary)),
+        )
+        if dropped:
+            # Counts only: entity names of private documents stay out of logs.
+            logger.info("Dropped %d of %d extracted triple(s) for %s as ungrounded",
+                        len(dropped), len(dropped) + len(kept), entry.id)
+        return kept
+
+    def _set_distill_storing(self, entry_id: str) -> None:
+        entry = self.knowledge.get(entry_id)
+        if entry is not None:
+            entry.metadata = {**(entry.metadata or {}), "distill_storing": True}
+            self.knowledge.add(entry)
 
     def _set_passage_summaries(self, entry_id: str, summaries: Dict[str, str]) -> None:
         """Make ``summaries`` the paper's passage summaries; clears the rest."""
@@ -1775,6 +1833,8 @@ class ResearchPipeline:
             }
             if result.summary_tree is not None:
                 metadata["summary_tree"] = result.summary_tree
+            if result.summary_fallback:
+                metadata["summary_fallback"] = result.summary_fallback
             summary_entry = KnowledgeEntry(
                 id=f"{entry.id}_summary",
                 tier=Tier.DERIVED,
@@ -1788,9 +1848,15 @@ class ResearchPipeline:
             )
             self.knowledge.add(summary_entry)
 
+        from researcher.grounding import summary_texts
+
+        if result.triples:
+            # Replace, not add to, the previous run's triples (copied prompt
+            # examples among them). No new triples keeps the old ones.
+            self.clear_paper_triples(entry.id)
         self.store_paper_triples(
             entry.id, result.triples,
-            source_texts=(json.dumps(result.summary or {}), entry.content or ""),
+            source_texts=(entry.content or "", *summary_texts(result.summary)),
         )
 
         # Mark original entry as distilled — the terminal, persisted state.
@@ -2049,10 +2115,20 @@ class ResearchPipeline:
                 fresh = self.knowledge.get(entry.id)
                 if fresh is None or fresh.status != EntryStatus.PROCESSING:
                     continue
-                # Genuine orphan. A crash mid-_store may have persisted PARTIAL
-                # artifacts (some paper:<id> triples / a summary); clear them so
-                # the retry starts clean and stale facts don't accumulate.
+                # Genuine orphan. If it died before storing (no durable
+                # ``distill_storing`` mark) a re-distill's earlier output is
+                # intact: keep it. Otherwise a crash mid-_store may have
+                # persisted PARTIAL artifacts (some paper:<id> triples / a
+                # summary); clear them so the retry starts clean.
+                if (not (fresh.metadata or {}).get("distill_storing")
+                        and self.knowledge.get(f"{entry.id}_summary", content=False) is not None):
+                    self.knowledge.set_status(entry.id, EntryStatus.DISTILLED)
+                    count += 1
+                    continue
                 self._clear_distillation_artifacts(entry.id)
+                if (fresh.metadata or {}).get("distill_storing"):
+                    fresh.metadata = {k: v for k, v in fresh.metadata.items() if k != "distill_storing"}
+                    self.knowledge.add(fresh)
                 self.knowledge.set_status(entry.id, EntryStatus.INGESTED)
                 count += 1
             finally:
