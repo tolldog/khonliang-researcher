@@ -44,6 +44,32 @@ _CHARS_PER_TOKEN = 3
 # Prompt template, JSON instruction appended by generate_json, rounding.
 _PROMPT_OVERHEAD_TOKENS = 64
 _PROMPT_PREFIX = "Summarize this research paper:\n\n"
+# Summary-tree reduce: the paper summarizer reads section summaries whose
+# points carry passage labels, and cites them back (researcher/summary_tree.py).
+_SECTIONS_PREFIX = (
+    "Summarize this research paper from its section summaries. Each point ends "
+    "with the passage labels it came from, like [P3, P7]. End every entry of "
+    "key_findings, methods, results and limitations with the labels of the "
+    "points it rests on, in the same [P#] form.\n\n"
+)
+# Section map: short JSON, so most of the window goes to passage text.
+_SECTION_MAX_TOKENS = 1024
+_SECTION_PREFIX = "Summarize these passages of one research paper:\n\n"
+
+
+def input_budget_chars(
+    client, model: str, system_prompt: str, prefix: str, max_tokens: int
+) -> Tuple[int, int]:
+    """``(input_chars, max_tokens)`` that fit ``model``'s context window.
+
+    The output reserve is ``max_tokens`` capped at half the window; the rest,
+    less the system prompt, prompt prefix and JSON instruction, is input.
+    """
+    num_ctx = client.num_ctx_for(model) or _DEFAULT_NUM_CTX
+    max_tokens = min(max_tokens, num_ctx // 2)
+    overhead = (len(system_prompt) + len(prefix)) // _CHARS_PER_TOKEN
+    budget = (num_ctx - max_tokens - overhead - _PROMPT_OVERHEAD_TOKENS) * _CHARS_PER_TOKEN
+    return budget, max_tokens
 
 
 def parse_model_num_ctx(value: Any) -> Dict[str, int]:
@@ -132,39 +158,56 @@ class SummarizerRole(BaseRole):
             **kwargs,
         )
 
+    def _tier(self, content_length: int) -> Tuple[str, int]:
+        for max_chars, model, ctx_limit in self._tiers:
+            if max_chars is None or content_length <= max_chars:
+                break
+        return model, ctx_limit
+
+    def input_chars(self, content_length: int, *, sections: bool = False) -> int:
+        """Chars of a ``content_length`` input the first attempt would send.
+
+        A paper longer than this would be cut, so distill summarizes it as a
+        tree instead; ``sections=True`` is the budget for that tree's reduce
+        input. Measured on cleaned text, which is never longer than raw.
+        """
+        model, ctx_limit = self._tier(content_length)
+        prefix = _SECTIONS_PREFIX if sections else _PROMPT_PREFIX
+        budget, _ = input_budget_chars(
+            self.client, model, self.system_prompt, prefix, _SUMMARY_MAX_TOKENS
+        )
+        return max(min(ctx_limit, budget), 0)
+
     async def handle(
         self, message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         content_length = len(message)
         is_retry = context.get("retry", False) if context else False
+        prefix = _SECTIONS_PREFIX if context and context.get("sections") else _PROMPT_PREFIX
 
         if is_retry:
             model = self._fallback_model
             ctx_limit = _FALLBACK_INPUT_LIMIT
             logger.info("Retry with fallback model %s", model)
         else:
-            for max_chars, model, ctx_limit in self._tiers:
-                if max_chars is None or content_length <= max_chars:
-                    break
+            model, ctx_limit = self._tier(content_length)
 
         client = self.client
-        num_ctx = client.num_ctx_for(model) or _DEFAULT_NUM_CTX
-        max_tokens = min(_SUMMARY_MAX_TOKENS, num_ctx // 2)
-        overhead = (len(self.system_prompt) + len(_PROMPT_PREFIX)) // _CHARS_PER_TOKEN
-        budget_chars = (num_ctx - max_tokens - overhead - _PROMPT_OVERHEAD_TOKENS) * _CHARS_PER_TOKEN
+        budget_chars, max_tokens = input_budget_chars(
+            client, model, self.system_prompt, prefix, _SUMMARY_MAX_TOKENS
+        )
 
         text = _clean_for_json(message[:ctx_limit])[:max(budget_chars, 0)]
-        prompt = f"{_PROMPT_PREFIX}{text}"
+        prompt = f"{prefix}{text}"
 
         logger.debug(
-            "Summarizing %d chars with %s (sending %d, context %d)",
-            content_length, model, len(text), num_ctx,
+            "Summarizing %d chars with %s (sending %d)", content_length, model, len(text),
         )
 
         try:
             if budget_chars <= 0:
                 raise ValueError(
-                    f"Context window {num_ctx} for {model} leaves no room for the paper; "
+                    f"Context window for {model} leaves no room for the paper; "
                     "raise model_num_ctx for it"
                 )
             result = await client.generate_json(
@@ -201,6 +244,57 @@ class SummarizerRole(BaseRole):
             if isinstance(e, LLMModelNotFoundError):
                 failure["http_status"] = e.status_code
             return failure
+
+
+class SectionSummarizerRole(BaseRole):
+    """Summarize a run of labelled passages (or of lower-level section
+    summaries) into a gist plus points that cite passage labels.
+
+    The map and intermediate-reduce step of the summary tree
+    (researcher/summary_tree.py). Model: the ``section_summarizer`` pool
+    role, which defaults to the summarizer's model.
+    """
+
+    def __init__(self, model_pool, domain_rules: Optional[str] = None, **kwargs):
+        super().__init__(
+            role="section_summarizer",
+            model_pool=model_pool,
+            system_prompt=_build_system_prompt("section_summarizer.md", domain_rules),
+            **kwargs,
+        )
+
+    def input_chars(self) -> int:
+        budget, _ = input_budget_chars(
+            self.client, self.client.model, self.system_prompt, _SECTION_PREFIX,
+            _SECTION_MAX_TOKENS,
+        )
+        return max(budget, 0)
+
+    async def handle(
+        self, message: str, session_id: str = "", context: Optional[Dict[str, Any]] = None
+    ) -> Dict[str, Any]:
+        _, max_tokens = input_budget_chars(
+            self.client, self.client.model, self.system_prompt, _SECTION_PREFIX,
+            _SECTION_MAX_TOKENS,
+        )
+        try:
+            result = await self.client.generate_json(
+                prompt=f"{_SECTION_PREFIX}{message}",
+                system=self.system_prompt,
+                temperature=0.2,
+                max_tokens=max_tokens,
+            )
+            if not isinstance(result, dict) or not str(result.get("summary") or "").strip():
+                raise ValueError("section summary missing 'summary'")
+            points = result.get("points")
+            return {
+                "summary": str(result["summary"]).strip(),
+                "points": points if isinstance(points, list) else [],
+                "success": True,
+            }
+        except Exception as e:
+            logger.error("Section summarization failed: %s", e)
+            return {"success": False, "error": str(e)}
 
 
 class ExtractorRole(BaseRole):

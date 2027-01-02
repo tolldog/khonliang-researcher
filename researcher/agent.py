@@ -1728,6 +1728,7 @@ def _extend_with_native_handlers(agent: BaseAgent, pipeline) -> None:
                 },
             )
             pipeline.knowledge.add(entry)
+            pipeline.sync_passages(entry)
             return {"entry_id": entry_id, "title": entry.title, "format": result.format.value}
 
         job_args = {"path": path}

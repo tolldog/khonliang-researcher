@@ -65,6 +65,53 @@ async def test_mcp_corpus_readers_use_only_visible_sources(tmp_path, monkeypatch
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("origin", ["agent", "mcp", "unknown", None])
+async def test_passages_of_private_sources_stay_hidden(tmp_path, origin):
+    config = tmp_path / "config.yaml"
+    config.write_text(yaml.safe_dump({"db_path": str(tmp_path / "researcher.db"), "projects": {}}))
+    pipeline = create_pipeline(str(config))
+    passage_ids = {}
+    for entry_id, phrase, source, metadata in (
+        ("public", "Visible marker", "https://example.test/paper", {}),
+        # OCR'd family document: private through its source blob alone.
+        ("private", "Hidden marker", "blob:scan", {"source_blob": "scan"}),
+    ):
+        entry = KnowledgeEntry(entry_id, Tier.IMPORTED, f"Zorblax {phrase}",
+                               f"Zorblax finding. {phrase} in this paragraph.", "research", source,
+                               metadata=metadata)
+        pipeline.knowledge.add(entry)
+        pipeline.sync_passages(entry)
+        passage_ids[entry_id] = pipeline.passages.get_passages(entry_id)[0].passage_id
+        pipeline.store_paper_triples(entry_id, [
+            {"subject": "Zorblax", "predicate": "covers", "object": phrase,
+             "passages": [passage_ids[entry_id]]},
+        ])
+
+    server = create_research_server(pipeline)
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
+        expanded = (await server.call_tool("concept_expand", {"ids": "Zorblax"}))[-1]["result"]
+        public = (await server.call_tool("get_passage", {"passage_id": passage_ids["public"]}))[-1]["result"]
+        private = (await server.call_tool("get_passage", {"passage_id": passage_ids["private"]}))[-1]["result"]
+        missing = (await server.call_tool("get_passage", {"passage_id": "nonexistent"}))[-1]["result"]
+
+    assert "Visible marker" in expanded and "Visible marker" in public
+    if origin == "agent":
+        assert "Hidden marker" in expanded and "Hidden marker" in private
+    else:
+        assert "Hidden marker" not in expanded and passage_ids["private"] not in expanded
+        assert expanded.endswith("Some sources may be withheld.")
+        # Indistinguishable from an id that does not exist.
+        assert private == missing.replace("nonexistent", passage_ids["private"])
+
+    pipeline.knowledge.add(KnowledgeEntry("fresh", Tier.IMPORTED, "Fresh", "Fresh paragraph.", "research",
+                                          "https://example.test/fresh", tags=["paper"],
+                                          metadata={"url": "https://example.test/fresh"}))
+    with _request_scope({"origin": origin, "trace_id": "trace"}, from_websocket=True) if origin else nullcontext():
+        backfill = (await server.call_tool("backfill_passages", {}))[-1]["result"]
+    assert bool(pipeline.passages.get_passages("fresh")) == (origin == "agent"), backfill
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("sensitivity", [None, "public"])
 async def test_plain_file_ingest_persists_sensitivity(tmp_path, sensitivity):
     config = tmp_path / "config.yaml"

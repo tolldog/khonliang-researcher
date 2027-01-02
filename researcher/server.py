@@ -414,6 +414,7 @@ Most tools accept detail="compact|brief|full":
                 },
             )
             pipeline.knowledge.add(entry)
+            pipeline.sync_passages(entry)
             if sensitivity == "private" and not origin_is_trusted():
                 return f"Ingested file. Entry ID: {entry_id}\n1 private source withheld."
             return f"Ingested: {result.title} ({result.format.value})\nEntry ID: {entry_id}"
@@ -1450,6 +1451,42 @@ Most tools accept detail="compact|brief|full":
             suffix = f"  {' '.join(tags)}" if tags else ""
             lines.append(f"{e['id']} | {e['description']}{suffix}")
         return "\n".join(lines)
+
+    @mcp.tool()
+    async def get_passage(passage_id: str) -> str:
+        """One stored passage by id — the paragraph a ``paper:<id>#<passage_id>`` citation points at.
+
+        Returns the passage text with its paper, section path and offsets;
+        never the whole paper. Orphaned passages (text no longer in the
+        current version of the paper) are returned and marked.
+        """
+        p = pipeline.passages.get_passage(passage_id.strip())
+        if p is None:
+            return f"No passage {passage_id}"
+        parent = pipeline.knowledge.get(p.entry_id, content=False)
+        title = parent.title if parent else p.entry_id
+        status = "" if p.status == "active" else f" [{p.status}]"
+        return (
+            f"{title} § {p.path}{status}\n"
+            f"paper:{p.entry_id}#{p.passage_id} chars {p.char_start}-{p.char_end}\n\n"
+            f"{p.text}"
+        )
+
+    @mcp.tool()
+    async def backfill_passages(force: bool = False, limit: int = 0) -> str:
+        """Split stored papers into addressable passages.
+
+        By default only papers without passages; ``force`` re-syncs every
+        paper (existing passage ids are kept). ``limit`` > 0 caps how many
+        papers are processed in this call. Trusted origins only.
+        """
+        if not origin_is_trusted():
+            return "Only a trusted origin can backfill passages."
+        stats = pipeline.backfill_passages(force=force, limit=limit or None)
+        return (
+            f"papers {stats['papers']} | skipped {stats['skipped']} | passages {stats['passages']} "
+            f"| new {stats['minted']} | orphaned {stats['orphaned']}"
+        )
 
     @mcp.tool()
     async def concept_expand(ids: str, depth: int = 1) -> str:
@@ -2638,7 +2675,7 @@ Most tools accept detail="compact|brief|full":
         "paper_context", "paper_digest", "score_relevance", "ingest_idea", "research_idea",
         "research_capabilities", "consume_research_request",
         "link_paper_to_idea", "brief_idea", "concept_matrix", "concept_tree", "concept_index",
-        "concept_expand", "concept_path", "concept_taxonomy", "investigation_workspace",
+        "concept_expand", "concept_path", "concept_taxonomy", "investigation_workspace", "get_passage",
         "concepts_for_project", "concept_map_freshness", "synergize_concepts", "synergize",
         "synergize_compare", "evaluate_capability", "synthesize_topic", "synthesize_project",
         "synthesize_landscape", "brief_on", "project_capabilities", "project_landscape",

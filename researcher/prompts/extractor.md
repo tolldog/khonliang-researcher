@@ -25,3 +25,6 @@ Rules:
 - Subject/object should be specific named entities or concepts, not generic terms
 - Confidence 0.0-1.0 based on how explicitly the relationship is stated
 - Prefer concrete relationships over vague ones
+- If the summary's statements end with passage labels like [P3, P7], add
+  "cite": ["P3", "P7"] to each triple drawn from such a statement, using only
+  labels from that statement. Without labels in the summary, omit "cite".

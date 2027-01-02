@@ -178,7 +178,7 @@ def make_agent(ocr, stored=None):
     agent = SimpleNamespace(register_skills=lambda: [], _handlers={})
     agent.publish = MethodType(publish, agent)
     knowledge = SimpleNamespace(add=(stored if stored is not None else []).append)
-    pipeline = SimpleNamespace(config={}, ocr=ocr, knowledge=knowledge)
+    pipeline = SimpleNamespace(config={}, ocr=ocr, knowledge=knowledge, sync_passages=lambda entry: None)
     _extend_with_native_handlers(agent, pipeline)
     return agent
 

@@ -521,6 +521,8 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     # Track what the pipeline's knowledge store was asked to add.
     added: list = []
     pipeline.knowledge = SimpleNamespace(add=lambda entry: added.append(entry))
+    synced: list = []
+    pipeline.sync_passages = lambda entry: synced.append(entry)
 
     agent = _build_fake_agent(pipeline)
 
@@ -557,6 +559,8 @@ async def test_file_async_happy_path_reaches_done_with_entry_id(monkeypatch):
     assert len(added) == 1
     assert added[0].title == "test.md"
     assert added[0].metadata["sensitivity"] == "private"
+    # ...and the stored file was split into passages.
+    assert synced == added
 
 
 # ---------------------------------------------------------------------------

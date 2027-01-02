@@ -129,9 +129,13 @@ class ConceptGraphAdapter:
         min_confidence: float = 0.5,
         max_branches: int = 3,
         search_scope: Optional[str] = None,
+        passages: Any = None,
+        triple_passages: Any = None,
     ) -> None:
         self.knowledge = knowledge
         self.triples = triples
+        self.passages = passages
+        self.triple_passages = triple_passages
         self.min_confidence = min_confidence
         self.max_branches = max_branches
         self.search_scope = search_scope
@@ -206,17 +210,57 @@ class ConceptGraphAdapter:
         return out
 
     def _sections_for(self, concept: str) -> str:
-        """Matching KnowledgeStore sections for a concept (the RAG detail)."""
-        entries = self.knowledge.search(
-            concept, scope=self.search_scope, limit=_DETAIL_SECTION_LIMIT
-        )
-        if not entries:
-            return ""
+        """The RAG detail for a concept: its passages first, then entries.
+
+        Passages a triple about the concept was drawn from come first, then
+        full-text passage hits. Each is cited as
+        ``paper:<entry_id>#<passage_id>`` so a caller can fetch exactly that
+        passage (``get_passage``). Entries without passages (ideas,
+        summaries) fill the remaining slots, skipping any entry a passage
+        hit already came from.
+        """
         parts: List[str] = []
-        for e in entries:
-            content = (e.content or "")[:_DETAIL_SECTION_CHARS]
-            title = getattr(e, "title", "") or e.id
-            parts.append(f"[{title}] {content}")
+        seen_entries: set = set()
+        if self.passages is not None:
+            linked = []
+            if self.triple_passages is not None:
+                linked = [
+                    p for _, pid in self.triple_passages.passages_for(
+                        concept, _DETAIL_SECTION_LIMIT
+                    )
+                    if (p := self.passages.get_passage(pid)) is not None
+                ]
+            shown = {p.passage_id for p in linked}
+            searched = [
+                p for p in self.passages.search_passages(concept, limit=_DETAIL_SECTION_LIMIT)
+                if p.passage_id not in shown
+            ]
+            for p in linked + searched:
+                if len(parts) >= _DETAIL_SECTION_LIMIT:
+                    break
+                parent = self.knowledge.get(p.entry_id, content=False)
+                title = (parent.title if parent else "") or p.entry_id
+                if self.search_scope and parent is not None and parent.scope not in (
+                    self.search_scope, "global"
+                ):
+                    continue
+                seen_entries.add(p.entry_id)
+                parts.append(
+                    f"[{title} § {p.path}] (paper:{p.entry_id}#{p.passage_id}) "
+                    f"{p.text[:_DETAIL_SECTION_CHARS]}"
+                )
+        if len(parts) < _DETAIL_SECTION_LIMIT:
+            entries = self.knowledge.search(
+                concept, scope=self.search_scope, limit=_DETAIL_SECTION_LIMIT
+            )
+            for e in entries:
+                if len(parts) >= _DETAIL_SECTION_LIMIT:
+                    break
+                if e.id in seen_entries:
+                    continue
+                content = (e.content or "")[:_DETAIL_SECTION_CHARS]
+                title = getattr(e, "title", "") or e.id
+                parts.append(f"[{title}] {content}")
         return "\n\n".join(parts)
 
     def _neighbors(
@@ -294,6 +338,8 @@ def build_concept_registry(
     max_index: int = 200,
     max_depth: int = 3,
     search_scope: Optional[str] = None,
+    passages: Any = None,
+    triple_passages: Any = None,
 ) -> DescribedRegistry:
     """Wire a ``DescribedRegistry`` over the concept graph."""
     adapter = ConceptGraphAdapter(
@@ -302,5 +348,7 @@ def build_concept_registry(
         min_confidence=min_confidence,
         max_branches=max_branches,
         search_scope=search_scope,
+        passages=passages,
+        triple_passages=triple_passages,
     )
     return DescribedRegistry(adapter, max_index=max_index, max_depth=max_depth)

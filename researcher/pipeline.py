@@ -23,8 +23,9 @@ from typing import Any, Awaitable, Callable, Dict, List, Optional, Sequence
 
 import yaml
 
+from khonliang.knowledge.passages import PassageStore
 from khonliang.knowledge.store import KnowledgeStore, KnowledgeEntry, Tier, EntryStatus
-from khonliang.knowledge.triples import TripleStore
+from khonliang.knowledge.triples import TripleStore, normalize_predicate
 from khonliang.digest.store import DigestStore
 from khonliang.pool import ModelPool
 from khonliang.research.pool import ResearchPool
@@ -63,7 +64,8 @@ from researcher.queue import PaperFetcher, ListParser
 from researcher.idea import IdeaParserRole
 from researcher.relevance import RelevanceScorer
 from researcher.roles import (
-    SummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx, parse_summarizer_models,
+    SummarizerRole, SectionSummarizerRole, ExtractorRole, AssessorRole, parse_model_num_ctx,
+    parse_summarizer_models,
 )
 from researcher.batches import BatchStore
 from researcher.distill_lock import DistillLockStore
@@ -132,6 +134,11 @@ class DistillResult:
     summary: Optional[Dict[str, Any]] = None
     triples: List[Dict[str, Any]] = field(default_factory=list)
     assessments: Dict[str, Any] = field(default_factory=dict)
+    # Set when the paper was summarized as a tree (researcher/summary_tree.py):
+    # ``summary_tree`` goes to the summary entry's metadata and
+    # ``passage_summaries`` onto the paper's passages.
+    summary_tree: Optional[Dict[str, Any]] = None
+    passage_summaries: Dict[str, str] = field(default_factory=dict)
     success: bool = False
     # True when distill was a no-op because a live owner already holds the lock
     # — a skip, NOT a failure (must not count against a worker's retry budget).
@@ -509,6 +516,7 @@ class ResearchPipeline:
         self.summarizer = SummarizerRole(
             pool, domain_rules=domain_rules_text, models=self.config.get("models"),
         )
+        self.section_summarizer = SectionSummarizerRole(pool, domain_rules=domain_rules_text)
         self.extractor = ExtractorRole(pool, domain_rules=domain_rules_text)
         self.assessor = AssessorRole(pool, domain_rules=domain_rules_text)
         self.idea_parser = IdeaParserRole(pool)
@@ -540,6 +548,15 @@ class ResearchPipeline:
         # failure must never break ingest/distill (see the try/excepts around
         # every `_catalog_upsert_*` call site below).
         self.catalog = build_self_catalog(self.config)
+
+        # Addressable passages of stored papers, in the knowledge db
+        # (fr_khonliang-researcher_349a59d3). Written at ingest, re-anchored
+        # on re-ingest, removed on strike.
+        self.passages = PassageStore(self.knowledge.db_path)
+        # Which passages each triple was drawn from (summary-tree distills).
+        from researcher.triple_passages import TriplePassageStore
+
+        self.triple_passages = TriplePassageStore(self.knowledge.db_path)
 
         # Research pool for threaded fetching. Thread the readability-fallback
         # config through so worker-mode URL ingestion matches ingest_paper.
@@ -919,6 +936,7 @@ class ResearchPipeline:
             },
         )
         self.knowledge.add(entry)
+        self.sync_passages(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
@@ -1037,6 +1055,7 @@ class ResearchPipeline:
             },
         )
         self.knowledge.add(entry)
+        self.sync_passages(entry)
         self._url_index[canonical_url] = entry_id
         if url != canonical_url:
             self._url_index[url] = entry_id
@@ -1442,8 +1461,16 @@ class ResearchPipeline:
             return result
 
         try:
-            # Step 1: Summarize (must complete before extraction/assessment)
-            summary_resp = await self.summarizer.handle(entry.content)
+            # Step 1: Summarize (must complete before extraction/assessment).
+            # A paper one call can't read whole is summarized as a tree
+            # over its passages; the summarizer then reads the top level.
+            tree = await self._summary_tree(entry)
+            if tree is None:
+                summary_resp = await self.summarizer.handle(entry.content)
+            else:
+                summary_resp = await self.summarizer.handle(
+                    tree.reduce_input, context={"sections": True}
+                )
             if not summary_resp.get("success"):
                 if "http_status" in summary_resp:
                     result.error = (
@@ -1460,6 +1487,19 @@ class ResearchPipeline:
                 )
                 return result
             result.summary = summary_resp["summary"]
+            # The extractor reads the summary with its [P#] labels still in
+            # place, so each triple can cite the passages it came from.
+            cited_text = None
+            if tree is not None:
+                from researcher.summary_tree import split_citations
+
+                cited_text = json.dumps(result.summary, indent=2)
+                citations = (
+                    split_citations(result.summary, tree.labels)
+                    if isinstance(result.summary, dict) else {}
+                )
+                result.summary_tree = tree.metadata(citations)
+                result.passage_summaries = tree.passage_summaries()
 
             # Step 2: Extract triples + assess the relevant projects, at
             # most ``distill_llm_concurrency`` LLM calls at a time (all of
@@ -1470,7 +1510,7 @@ class ResearchPipeline:
 
             async def _extract():
                 async with llm_slots:
-                    resp = await self.extractor.handle(summary_text)
+                    resp = await self.extractor.handle(cited_text or summary_text)
                 return resp.get("triples", []) if resp.get("success") else []
 
             tasks = [_extract()]
@@ -1481,6 +1521,14 @@ class ResearchPipeline:
 
             # Collect results
             result.triples = results[0] if not isinstance(results[0], Exception) else []
+            labels = tree.labels if tree is not None else {}
+            for triple in result.triples:
+                if isinstance(triple, dict):
+                    cite = triple.pop("cite", None)
+                    cite = cite if isinstance(cite, list) else []
+                    triple["passages"] = list(dict.fromkeys(
+                        labels[c] for c in (str(x).strip() for x in cite) if c in labels
+                    ))
             for r in results[1:]:
                 if isinstance(r, tuple) and r[1] is not None:
                     result.assessments[r[0]] = r[1]
@@ -1559,16 +1607,29 @@ class ResearchPipeline:
         self._catalog_upsert_paper(entry, result)
 
     def store_paper_triples(self, entry_id: str, triples: List[Dict[str, Any]]) -> None:
-        """Add extractor triples under the paper's ``paper:<id>`` source."""
+        """Add extractor triples under the paper's ``paper:<id>`` source, and
+        link each to the passages it was drawn from (replacing old links)."""
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         for triple in triples:
             if isinstance(triple, dict) and triple.get("subject") and triple.get("object"):
+                predicate = triple.get("predicate", "related_to")
                 self.triples.add(
                     subject=triple["subject"],
-                    predicate=triple.get("predicate", "related_to"),
+                    predicate=predicate,
                     obj=triple["object"],
                     confidence=float(triple.get("confidence", 0.7)),
                     source=f"paper:{entry_id}",
                 )
+                if links is not None and triple.get("passages"):
+                    links.link(
+                        entry_id,
+                        triple["subject"],
+                        normalize_predicate(predicate, self.triples.predicate_aliases),
+                        triple["object"],
+                        triple["passages"],
+                    )
 
     def clear_paper_triples(self, entry_id: str) -> int:
         """Drop the paper's ``paper:<id>`` source from its triples; a fact
@@ -1577,12 +1638,53 @@ class ResearchPipeline:
         for subject, predicate, obj, src in self._triples_for_sources((f"paper:{entry_id}",)):
             if self.triples.remove_source(subject, predicate, obj, src):
                 removed += 1
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         return removed
+
+    async def _summary_tree(self, entry: KnowledgeEntry):
+        """The paper's summary tree, or None when one summarizer call reads
+        it whole (or it has no passages to build one from)."""
+        passages = getattr(self, "passages", None)
+        section = getattr(self, "section_summarizer", None)
+        if passages is None or section is None:
+            return None
+        content_length = len(entry.content or "")
+        stored = passages.get_passages(entry.id)
+        if len(stored) < 2 or content_length <= self.summarizer.input_chars(content_length):
+            return None
+        from researcher.summary_tree import build_summary_tree
+
+        return await build_summary_tree(
+            stored,
+            section,
+            reduce_chars=self.summarizer.input_chars(content_length, sections=True),
+            slots=self._distill_llm_slots(),
+        )
+
+    def _set_passage_summaries(self, entry_id: str, summaries: Dict[str, str]) -> None:
+        """Make ``summaries`` the paper's passage summaries; clears the rest."""
+        passages = getattr(self, "passages", None)
+        if passages is None:
+            return
+        for p in passages.get_passages(entry_id):
+            want = summaries.get(p.passage_id)
+            if p.summary != want:
+                passages.set_summary(p.passage_id, want)
 
     def _store_distillation(self, entry: KnowledgeEntry, result: DistillResult):
         """Persist distillation results to knowledge + triple stores."""
+        self._set_passage_summaries(entry.id, result.passage_summaries)
         # Store summary as Tier 3
         if result.summary:
+            metadata = {
+                "parent_id": entry.id,
+                "url": entry.metadata.get("url", ""),
+                "assessments": result.assessments,
+            }
+            if result.summary_tree is not None:
+                metadata["summary_tree"] = result.summary_tree
             summary_entry = KnowledgeEntry(
                 id=f"{entry.id}_summary",
                 tier=Tier.DERIVED,
@@ -1592,11 +1694,7 @@ class ResearchPipeline:
                 scope="research",
                 tags=["summary"],
                 status=EntryStatus.DISTILLED,
-                metadata={
-                    "parent_id": entry.id,
-                    "url": entry.metadata.get("url", ""),
-                    "assessments": result.assessments,
-                },
+                metadata=metadata,
             )
             self.knowledge.add(summary_entry)
 
@@ -1680,6 +1778,50 @@ class ResearchPipeline:
                 catalog.upsert(record)
         except Exception:
             logger.warning("self_catalog upsert failed for idea %s", entry.id, exc_info=True)
+
+    def sync_passages(self, entry: KnowledgeEntry) -> None:
+        """Split a stored paper into passages and sync them (best-effort).
+
+        Same ``getattr`` convention as ``_catalog_upsert_paper`` for
+        ``__new__``-built test pipelines. A failure leaves the paper stored
+        without (or with stale) passages; ``backfill_passages`` repairs it.
+        """
+        passages = getattr(self, "passages", None)
+        if passages is None:
+            return
+        from researcher.passages import split_passages
+
+        try:
+            passages.sync_passages(entry.id, split_passages(entry.content or ""))
+        except sqlite3.Error:
+            logger.warning("passage sync failed for %s", entry.id, exc_info=True)
+
+    def backfill_passages(self, *, force: bool = False, limit: Optional[int] = None) -> Dict[str, Any]:
+        """Split stored papers that have no passages yet (all papers with ``force``).
+
+        Re-syncing an already-split paper is safe: ``sync_passages`` keeps
+        every unchanged passage's id. Bodies are read one paper at a time.
+        """
+        from researcher.passages import split_passages
+
+        stats = {"papers": 0, "skipped": 0, "passages": 0, "minted": 0, "orphaned": 0}
+        for meta in self.knowledge.get_by_tier(Tier.IMPORTED, content=False):
+            if limit is not None and stats["papers"] >= limit:
+                break
+            if not is_paper_entry(meta):
+                continue
+            if not force and self.passages.get_passages(meta.id, 0, 1):
+                stats["skipped"] += 1
+                continue
+            entry = self.knowledge.get(meta.id)
+            if entry is None:
+                continue
+            result = self.passages.sync_passages(entry.id, split_passages(entry.content or ""))
+            stats["papers"] += 1
+            stats["passages"] += len(result.passage_ids)
+            stats["minted"] += result.minted
+            stats["orphaned"] += len(result.orphaned)
+        return stats
 
     def _catalog_delete(self, entry_id: str) -> None:
         """Remove ALL of an entry's index cards from the SelfCatalog (best-effort).
@@ -1839,6 +1981,10 @@ class ResearchPipeline:
         if self.knowledge.get(summary_id):
             self.knowledge.remove(summary_id)
             removed["summary"] = 1
+        self._set_passage_summaries(entry_id, {})
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
         # Find exactly this paper's triples via a READ-ONLY query on the
         # triple_sources side-table. TripleStore.get() is NOT read-only — it bumps
         # access_count and commits per row — so scanning it here would rewrite the
@@ -1933,9 +2079,15 @@ class ResearchPipeline:
             if self.triples.remove_source(subject, predicate, obj, src):
                 removed["triples"] += 1
 
-        # Remove the paper itself
+        # Remove the paper itself, and its passages
         self.knowledge.remove(entry_id)
         removed["paper"] = True
+        passages = getattr(self, "passages", None)
+        if passages is not None:
+            removed["passages"] = passages.remove_passages(entry_id)
+        links = getattr(self, "triple_passages", None)
+        if links is not None:
+            links.remove_entry(entry_id)
 
         # Self-catalog: drop the index card too, so a struck paper stops
         # surfacing via catalog_query/catalog_search (best-effort — see
@@ -3632,6 +3784,8 @@ Respond with JSON only. The "claims" array must contain capabilities found in th
             self.triples,
             min_confidence=min_confidence,
             max_branches=max_branches,
+            passages=getattr(self, "passages", None),
+            triple_passages=getattr(self, "triple_passages", None),
         )
 
     async def concept_index(
@@ -4162,6 +4316,10 @@ def create_pipeline(
     _models_cfg = config.get("models", {})
     role_model_map = {
         "summarizer": _models_cfg.get("summarizer", "qwen2.5:7b"),
+        # Summary-tree section calls (researcher/summary_tree.py).
+        "section_summarizer": _models_cfg.get(
+            "section_summarizer", _models_cfg.get("summarizer", "qwen2.5:7b")
+        ),
         "extractor": _models_cfg.get("extractor", "llama3.2:3b"),
         "assessor": _models_cfg.get("assessor", "llama3.2:3b"),
         "idea_parser": _models_cfg.get("idea_parser", "llama3.2:3b"),
